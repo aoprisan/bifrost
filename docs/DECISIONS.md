@@ -3,6 +3,29 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-15: M6 simulation without norn (github.com/aoprisan/norn was not reachable
+  from this environment). `host.Sim` is `std.Io.failing` (no files, network or
+  concurrency) with a seeded PRNG and a clock moved only by `advance` or `sleep`. Tests
+  drive `App.handle` on it, so the transport (http.zig sockets) is not simulated;
+  swap Sim for norn's `Io` when available. `bf.testing.Harness` always runs on Sim
+  (seed from `-Dsim-seed`, default 0); `bifrost test --sim` reruns the suite on seeds
+  1..8. SQLite stays outside `Io` (`:memory:` does no I/O).
+- 2026-12-15: Trace document: `{trace, op, mode (live|plan|commit), input (or input_raw
+  when the body is not JSON), idempotency_key, id_seed, replayable, reads, decision,
+  effects, started_at, duration_ms}`. `reads` lists what each `get` (`{table, id,
+  version, record}`, record null when absent) and `list` (`{table, limit, records[]}`)
+  saw, records embedded as JSON; list reads omit records the call wrote itself.
+  `decision` is `{status, ok, data}` or `{status, ok, code}`, plus `replayed: true` for
+  an idempotent replay. `id_seed` is kept so keyless calls replay to the same ids.
+- 2026-12-15: Traces are recorded for operation calls that reach the store lock (HTTP
+  run and commit, MCP tools/call), including domain errors, invalid input and
+  idempotent replays; refusals before that (404, 405, 428, bad `?mode`) are not, and
+  their trace ids answer 404 `trace_not_found`. The newest 10000 are kept, in the app
+  database. Traces hold inputs and read records and the endpoint has no auth, like the
+  rest of the surface for now. Commit and idempotent-replay traces are not replayable
+  (`replayable: false`): a commit's decision comes from a stored plan, not a handler.
+- 2026-12-15: Replay compares the decision only (status, ok, data or code), not trace
+  ids, tokens or timestamps.
 - 2026-12-15: M5 author tooling is a separate `bifrost` executable (`src/cli/`, std
   only) that drives `zig` as a child process; app-specific output (`contract`,
   `agents-md`) comes from the app binary through `bf.run`, because only the app knows

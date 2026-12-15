@@ -15,7 +15,8 @@ src/host/root.zig   bifrost_host: App.handle (routing, envelope, plan/commit, id
 src/host/store.zig  SQLite records, Tx (reads, writes, derived ids), plans, idempotency rows
 src/host/sqlite.zig hand-declared SQLite binding (amalgamation compiled by build.zig)
 src/host/http.zig   host.Transport on http.zig; the only file that imports httpz
-src/testing.zig     bf.testing.Harness: call/commit/replay ops without a socket
+src/host/sim.zig    host.Sim: simulated std.Io (no files/network, seeded entropy, manual clock)
+src/testing.zig     bf.testing.Harness: call/commit/replay ops and traces on host.Sim
 src/cli/            the `bifrost` CLI: check, test, new op, contract diff (std only)
 examples/invoicing  reference app from agent-contract/reference-app/invoicing.md
 ```
@@ -46,6 +47,7 @@ examples/invoicing  reference app from agent-contract/reference-app/invoicing.md
 | `just check` | `zig build` + `zig fmt --check` + `bifrost check` (op-file rules). |
 | `just check-json` | `bifrost check --json`: one diagnostic per line, `{"file","line","col","rule","message","fix"}`. |
 | `just test` | Unit tests for both modules, the CLI and the example. |
+| `just test-sim` | `bifrost test --json --sim --seeds 8`: the suite on 8 simulation seeds. |
 | `just test-json` | `bifrost test --json`: `fail` lines, then a `summary` line. |
 | `just drift` | Regenerates `examples/invoicing/AGENTS.md`; fails if it changed. |
 | `just contract-diff` | `bifrost contract diff` against `examples/invoicing/contract.json`. |
@@ -89,8 +91,12 @@ either failing.
       fixture run by `Harness.replay`), `bifrost contract diff` (`.breaking` text or
       `--allow-removal` acknowledges), generated app `AGENTS.md` via
       `<app> agents-md --write` (checked 2026-12-15).
-- [ ] **M6: traces and simulation.** `/_agent/trace/{id}`; `bifrost test --sim` boots the
-      server on norn's simulated `Io`; replay a recorded trace in a test.
+- [x] **M6: traces and simulation.** Every op call (HTTP and MCP) records a trace
+      served at `/_agent/trace/{id}`; `host.replay` / `Harness.replayTrace` rerun it on
+      exactly what it read and compare decisions, and the example replays three traces
+      recorded from a running server. Tests run on `host.Sim`, a simulated `Io`;
+      `bifrost test --sim` sweeps seeds (checked 2026-12-15). norn was unreachable, so
+      Sim stands in for it and covers `App.handle`, not the socket transport.
 - [ ] **M7: untrusted text.** `bf.Untrusted([]const u8)` type serialised as
       `{"untrusted": …}` with `x-untrusted` in the schema. Full suite passes; tag v0.1.0.
 
