@@ -11,7 +11,8 @@ src/root.zig        public API: op(), Ctx, serve(), Effect, Idempotency
 src/schema.zig      comptime JSON Schema generation from Zig types
 src/contract.zig    op descriptors, OpenAPI, MCP tools, agent card, llms.txt (generated)
 src/plan.zig        effect recording, commit tokens, plan_stale detection
-src/host/root.zig   bifrost_host: transport adapter, SQLite store, idempotency, traces
+src/host/root.zig   bifrost_host: App.handle (routing, envelope), store, idempotency, traces
+src/host/http.zig   host.Transport on http.zig; the only file that imports httpz
 examples/invoicing  reference app from agent-contract/reference-app/invoicing.md
 ```
 
@@ -52,10 +53,10 @@ either failing.
       (checked 2026-12-15). `examples/invoicing` exits with `error.NotImplemented` from
       `host.serve`, which is expected until M1. When changing Zig versions, record it in
       `docs/DECISIONS.md` and bump `minimum_zig_version` and the CI pin together.
-- [ ] **M1: transport.** Add http.zig with `zig fetch --save git+https://github.com/karlseguin/http.zig#master`
-      (master targets Zig 0.17). Wrap it behind `host.Transport` so it can be swapped
-      for fourneau later. `POST /op/{name}` decodes input with unknown-field rejection
-      and returns the envelope.
+- [x] **M1: transport.** http.zig master (pinned commit, Zig 0.17) behind
+      `host.Transport`. `POST /op/{name}` decodes input with unknown-field rejection
+      and returns the envelope; routing and the envelope live in transport-neutral
+      `host.App.handle`, which the tests drive without a socket (checked 2026-12-15).
 - [ ] **M2: errors.** Zig error sets become problem+json with `code` = snake_case of the
       error name, `type` = `urn:op:{name}:{code}`, and the `.next` hints. Framework errors
       from spec section 4. Conformance file `04-errors.hurl` passes.

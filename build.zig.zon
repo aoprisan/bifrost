@@ -3,7 +3,13 @@
     .version = "0.0.1",
     .fingerprint = 0x690b25d7879c0c21,
     .minimum_zig_version = "0.17.1",
-    .dependencies = .{},
+    .dependencies = .{
+        // http.zig master (targets Zig 0.17). Bump by commit; see docs/DECISIONS.md.
+        .httpz = .{
+            .url = "git+https://github.com/karlseguin/http.zig#f9ee9988b066a57b8dc4721608792118ae9f9901",
+            .hash = "httpz-0.0.0-PNVzrMzmCQDHFmxiWh8u5GoGs7hdt9rvnE92QCQBZmNj",
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",

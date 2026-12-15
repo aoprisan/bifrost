@@ -3,6 +3,19 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-15: M1 framework problems use `type` = `urn:agent-contract:{code}`; the contract
+  only shows the `urn:op:{name}:{code}` form for domain errors. Provisional until M2.
+  Responses the contract does not list: 404 `not_found` (path outside the surface),
+  405 `method_not_allowed` (non-POST on `/op/*`), 501 `not_implemented` (commit, until
+  M3), and 400 `invalid_input` with `path: "?mode"` for a bad `mode`. The envelope omits
+  `cost` until budgets land.
+- 2026-12-15: Routing and the envelope live in `host.App.handle(arena, Request) Response`,
+  free of any transport, so galdr shares them and tests need no socket. `host.Transport`
+  is a module offering `serve(io, gpa, *const App, ServeOptions)`; `src/host/http.zig` is
+  the only file importing httpz. bifrost builds the `[]Route` table at comptime
+  (`bifrost.routes`), and each route decodes with `ignore_unknown_fields = false`.
+- 2026-12-15: http.zig pinned to a master commit (f9ee998), which targets Zig 0.17.
+  Zig 0.17 unpacks dependencies into a project-local `zig-pkg/` (gitignored).
 - 2026-12-15: Target Zig 0.17.1 instead of 0.16.0, before any public API shipped. 0.17
   keeps `std.Io` and `std.process.Init`, and http.zig master targets it (its 0.16 branch
   is frozen). Port: `@typeInfo` structs/enums now expose `field_names`/`field_types`/

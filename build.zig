@@ -4,11 +4,14 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const httpz = b.dependency("httpz", .{ .target = target, .optimize = optimize }).module("httpz");
+
     // Shared host core, also consumed by galdr. Must not import `bifrost`.
     const host = b.addModule("bifrost_host", .{
         .root_source_file = b.path("src/host/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{.{ .name = "httpz", .module = httpz }},
     });
 
     const bifrost = b.addModule("bifrost", .{
