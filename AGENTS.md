@@ -15,6 +15,8 @@ src/host/root.zig   bifrost_host: App.handle (routing, envelope, plan/commit, id
 src/host/store.zig  SQLite records, Tx (reads, writes, derived ids), plans, idempotency rows
 src/host/sqlite.zig hand-declared SQLite binding (amalgamation compiled by build.zig)
 src/host/http.zig   host.Transport on http.zig; the only file that imports httpz
+src/testing.zig     bf.testing.Harness: call/commit/replay ops without a socket
+src/cli/            the `bifrost` CLI: check, test, new op, contract diff (std only)
 examples/invoicing  reference app from agent-contract/reference-app/invoicing.md
 ```
 
@@ -41,8 +43,12 @@ examples/invoicing  reference app from agent-contract/reference-app/invoicing.md
 
 | Command | Does |
 | --- | --- |
-| `just check` | `zig build` + `zig fmt --check`; diagnostics as JSON once M5 lands. |
-| `just test` | Unit tests for both modules. |
+| `just check` | `zig build` + `zig fmt --check` + `bifrost check` (op-file rules). |
+| `just check-json` | `bifrost check --json`: one diagnostic per line, `{"file","line","col","rule","message","fix"}`. |
+| `just test` | Unit tests for both modules, the CLI and the example. |
+| `just test-json` | `bifrost test --json`: `fail` lines, then a `summary` line. |
+| `just drift` | Regenerates `examples/invoicing/AGENTS.md`; fails if it changed. |
+| `just contract-diff` | `bifrost contract diff` against `examples/invoicing/contract.json`. |
 | `just example` | Runs the invoicing reference app on :8080. |
 | `just conformance` | Runs the agent-contract Hurl suite against the example. |
 
@@ -77,8 +83,12 @@ either failing.
       tools/list, tools/call; Origin checked; GET 405), all generated from the
       declarations; MCP verified with the official Python SDK (checked 2026-12-15).
       Rule mcp-reserved-field. `02-discovery.hurl` not yet run (contract repo unreachable).
-- [ ] **M5: author tooling.** `bifrost check --json`, `bifrost new op <name>`,
-      `bifrost contract diff`, generated app `AGENTS.md`.
+- [x] **M5: author tooling.** `bifrost check --json` (compiler rule errors located at
+      the op declaration, `zig fmt`, lints handler-io and one-op-per-file),
+      `bifrost test --json`, `bifrost new op <name>` (op file, plan-mode test, replay
+      fixture run by `Harness.replay`), `bifrost contract diff` (`.breaking` text or
+      `--allow-removal` acknowledges), generated app `AGENTS.md` via
+      `<app> agents-md --write` (checked 2026-12-15).
 - [ ] **M6: traces and simulation.** `/_agent/trace/{id}`; `bifrost test --sim` boots the
       server on norn's simulated `Io`; replay a recorded trace in a test.
 - [ ] **M7: untrusted text.** `bf.Untrusted([]const u8)` type serialised as

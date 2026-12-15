@@ -3,6 +3,27 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-15: M5 author tooling is a separate `bifrost` executable (`src/cli/`, std
+  only) that drives `zig` as a child process; app-specific output (`contract`,
+  `agents-md`) comes from the app binary through `bf.run`, because only the app knows
+  its ops. `check` reports a bifrost rule error at the first `note:` outside the
+  framework (the author's `bf.op` call), not inside `src/root.zig`. handler-io is a
+  textual lint over files under an `ops/` directory (std.net, std.fs, std.http,
+  std.process, std.posix, std.os, std.Io.Dir/File/net, @cImport; comments ignored).
+- 2026-12-15: `test --json` lines: `{"event":"fail","test","message","file","line"}`,
+  `{"event":"diagnostic",...}` for compile errors, and a final `{"event":"summary",
+  "passed","failed","skipped","total","cached","ok"}`. Zig does not rerun unchanged test
+  binaries, so their tests are counted in `cached` (binaries), not in `passed`.
+- 2026-12-15: Replay fixtures (`<app>/fixtures/<op>.json`, `{"calls":[{op, input, mode
+  (live|plan|commit), key, expect{status, code, replayed}}]}`) are a provisional format
+  until M6 records real traces; `Harness.replay` runs them through `App.handle`.
+- 2026-12-15: `contract diff` input is `<app> contract` output. Breaking: op removed;
+  input field removed, required field added, field made required, enum value removed,
+  null no longer accepted; output field removed, field no longer required, enum value
+  added, null now possible; any type change; effect kind added; idempotency none →
+  key_required. Non-breaking: op/optional field/error added, effects or errors removed.
+  An op's breaking changes are acknowledged when its `.breaking` text is set and differs
+  from the old one; removed ops by `--allow-removal`.
 - 2026-12-15: M4 op descriptor fields (the contract's op-descriptor schema was not
   available): `name, doc, effects, idempotency, cost?, input, output, errors[{code,
   type, title, status, path?, next}], http{call, plan, commit?, headers?}, mcp{tool,
