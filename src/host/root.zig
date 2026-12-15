@@ -27,6 +27,32 @@ pub const Effect = struct {
 /// Mode a request runs in. In `.plan`, writes and external calls are recorded, not applied.
 pub const Mode = enum { live, plan };
 
+/// Who the app is, for OpenAPI `info`, the agent card, llms.txt and MCP `serverInfo`.
+pub const Info = struct {
+    name: []const u8 = "bifrost app",
+    description: []const u8 = "",
+    version: []const u8 = "0.0.0",
+    /// Absolute base URL for the agent card; null means unknown.
+    public_url: ?[]const u8 = null,
+};
+
+/// One op descriptor (JSON), served at `/_agent/ops/{name}`.
+pub const Descriptor = struct { name: []const u8, json: []const u8 };
+
+/// Discovery documents the host serves verbatim. Built by the framework from its op
+/// declarations (bifrost: `bifrost.contract.build`).
+pub const Docs = struct {
+    info: Info = .{},
+    /// `{"ops":[descriptor, ...]}`.
+    ops_index: []const u8 = "{\"ops\":[]}",
+    descriptors: []const Descriptor = &.{},
+    openapi: []const u8 = "{}",
+    llms: []const u8 = "",
+    agent_card: []const u8 = "{}",
+    /// JSON array of MCP tools, one per operation, in the same order as the routes.
+    mcp_tools: []const u8 = "[]",
+};
+
 pub const ServeOptions = struct {
     /// IPv4 or IPv6 literal to bind.
     address: []const u8 = "127.0.0.1",
@@ -34,9 +60,14 @@ pub const ServeOptions = struct {
     db_path: []const u8 = "app.sqlite",
     /// Set by the conformance suite; never in production.
     auto_approve: bool = false,
+    info: Info = .{},
+    /// Browser origins allowed to call `/mcp` besides localhost ones (MCP requires
+    /// Origin validation against DNS rebinding), e.g. "https://app.example.com".
+    allowed_origins: []const []const u8 = &.{},
 };
 
 const store_mod = @import("store.zig");
+const mcp = @import("mcp.zig");
 /// The SQLite-backed record store, plans and idempotency records.
 pub const Store = store_mod.Store;
 /// The store as one operation call sees it; see `Call.tx`.
@@ -55,6 +86,8 @@ pub const Request = struct {
     query: []const u8 = "",
     body: []const u8 = "",
     idempotency_key: ?[]const u8 = null,
+    /// The `Origin` header, if any.
+    origin: ?[]const u8 = null,
 
     pub const Method = enum { GET, POST, other };
 };
@@ -124,6 +157,8 @@ pub const App = struct {
     io: std.Io,
     routes: []const Route,
     store: *Store,
+    docs: Docs = .{},
+    allowed_origins: []const []const u8 = &.{},
 
     /// Answer one request. Never fails: an internal failure becomes a 500 envelope.
     pub fn handle(app: *const App, arena: std.mem.Allocator, req: Request) Response {
@@ -138,9 +173,15 @@ pub const App = struct {
     }
 
     fn route(app: *const App, arena: std.mem.Allocator, req: Request, trace: []const u8) !Response {
+        if (std.mem.eql(u8, req.path, "/mcp")) return mcp.handle(app, arena, req, trace);
+        if (req.method == .GET) {
+            if (try app.document(arena, req.path, trace)) |res| return res;
+        }
         const prefix = "/op/";
         if (!std.mem.startsWith(u8, req.path, prefix)) {
-            return problemResponse(arena, trace, Problem.framework(404, "not_found", "No such endpoint"));
+            var p = Problem.framework(404, "not_found", "No such endpoint");
+            p.detail = "operations are at POST /op/{name}; see GET /llms.txt or /_agent/ops";
+            return problemResponse(arena, trace, p);
         }
         var name = req.path[prefix.len..];
         const is_commit = std.mem.endsWith(u8, name, "/commit");
@@ -172,8 +213,14 @@ pub const App = struct {
             p.path = "?mode";
             return problemResponse(arena, trace, p);
         };
+        return app.run(arena, r, mode, req.body, key, trace);
+    }
 
-        const input_hash = try store_mod.hashHex(arena, req.body);
+    /// Run one operation call end to end: idempotency replay, transaction, handler,
+    /// plan or commit. Shared by `POST /op/{name}` and MCP `tools/call`. `key` must be
+    /// non-null when the route requires one.
+    pub fn run(app: *const App, arena: std.mem.Allocator, r: Route, mode: Mode, body: []const u8, key: ?[]const u8, trace: []const u8) !Response {
+        const input_hash = try store_mod.hashHex(arena, body);
         app.store.mutex.lockUncancelable(app.io);
         defer app.store.mutex.unlock(app.io);
 
@@ -195,7 +242,7 @@ pub const App = struct {
             .op = r.name,
             .id_seed = key orelse try app.randomHex(arena, 16),
         };
-        const call: Call = .{ .arena = arena, .mode = mode, .body = req.body, .idempotency_key = key, .tx = &tx };
+        const call: Call = .{ .arena = arena, .mode = mode, .body = body, .idempotency_key = key, .tx = &tx };
         const data = switch (r.call(&call)) {
             .err => |p| return problemResponse(arena, trace, p),
             .ok => |ok| ok.data,
@@ -203,12 +250,12 @@ pub const App = struct {
 
         switch (mode) {
             .live => {
-                const body = try okEnvelope(arena, trace, data, null);
+                const envelope = try okEnvelope(arena, trace, data, null);
                 if (r.idempotency_key_required)
-                    try app.store.remember(r.name, key.?, .{ .input_hash = input_hash, .status = 200, .response = body });
+                    try app.store.remember(r.name, key.?, .{ .input_hash = input_hash, .status = 200, .response = envelope });
                 try app.store.commit();
                 done = true;
-                return .{ .status = 200, .body = body };
+                return .{ .status = 200, .body = envelope };
             },
             .plan => {
                 const token = try std.fmt.allocPrint(arena, "ct_{s}", .{try app.randomHex(arena, 16)});
@@ -299,13 +346,35 @@ pub const App = struct {
         return std.fmt.allocPrint(arena, "{x}", .{&bytes});
     }
 
-    fn find(app: *const App, name: []const u8) ?Route {
+    /// GET discovery documents; null when `path` is not one.
+    fn document(app: *const App, arena: std.mem.Allocator, path: []const u8, trace: []const u8) !?Response {
+        const d = app.docs;
+        if (std.mem.eql(u8, path, "/openapi.json")) return .{ .status = 200, .body = d.openapi };
+        if (std.mem.eql(u8, path, "/llms.txt")) return .{ .status = 200, .body = d.llms, .content_type = "text/plain; charset=utf-8" };
+        if (std.mem.eql(u8, path, "/.well-known/agent-card.json")) return .{ .status = 200, .body = d.agent_card };
+        if (std.mem.eql(u8, path, "/_agent/ops")) return .{ .status = 200, .body = d.ops_index };
+        const prefix = "/_agent/ops/";
+        if (std.mem.startsWith(u8, path, prefix)) {
+            const name = path[prefix.len..];
+            for (d.descriptors) |desc| {
+                if (std.mem.eql(u8, desc.name, name)) return .{ .status = 200, .body = desc.json };
+            }
+            var p = Problem.framework(404, "unknown_op", "Unknown operation");
+            p.detail = try std.fmt.allocPrint(arena, "no operation named \"{s}\"", .{name});
+            p.next = try app.closeNames(arena, name);
+            return try problemResponse(arena, trace, p);
+        }
+        return null;
+    }
+
+    /// The route named `name`, if served.
+    pub fn find(app: *const App, name: []const u8) ?Route {
         for (app.routes) |r| if (std.mem.eql(u8, r.name, name)) return r;
         return null;
     }
 
     /// Up to three operation names that are probably what the caller meant.
-    fn closeNames(app: *const App, arena: std.mem.Allocator, name: []const u8) ![]const Next {
+    pub fn closeNames(app: *const App, arena: std.mem.Allocator, name: []const u8) ![]const Next {
         var out: std.ArrayList(Next) = .empty;
         const resource = name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
         for (app.routes) |r| {
@@ -369,7 +438,7 @@ fn parseMode(query: []const u8) ?Mode {
     return mode;
 }
 
-fn okEnvelope(arena: std.mem.Allocator, trace: []const u8, data: []const u8, plan: ?[]const u8) ![]const u8 {
+pub fn okEnvelope(arena: std.mem.Allocator, trace: []const u8, data: []const u8, plan: ?[]const u8) ![]const u8 {
     var aw: std.Io.Writer.Allocating = .init(arena);
     const w = &aw.writer;
     try w.writeAll("{\"ok\":true,\"data\":");
@@ -384,7 +453,7 @@ fn okEnvelope(arena: std.mem.Allocator, trace: []const u8, data: []const u8, pla
     return aw.written();
 }
 
-fn problemResponse(arena: std.mem.Allocator, trace: []const u8, p: Problem) !Response {
+pub fn problemResponse(arena: std.mem.Allocator, trace: []const u8, p: Problem) !Response {
     var aw: std.Io.Writer.Allocating = .init(arena);
     const w = &aw.writer;
     try w.writeAll("{\"ok\":false,\"trace\":");
@@ -574,6 +643,7 @@ test {
     _ = Transport;
     _ = sqlite;
     _ = store_mod;
+    _ = mcp;
 }
 
 test "rfc3339" {

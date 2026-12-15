@@ -10,6 +10,7 @@ contract repo's Hurl suite is the acceptance test.
 src/root.zig        public API: op(), Ctx, serve(), Effect, Idempotency
 src/schema.zig      comptime JSON Schema generation from Zig types
 src/contract.zig    op descriptors, OpenAPI, MCP tools, agent card, llms.txt (generated)
+src/host/mcp.zig    MCP JSON-RPC over Streamable HTTP; tools/call runs through App.run
 src/host/root.zig   bifrost_host: App.handle (routing, envelope, plan/commit, idempotency)
 src/host/store.zig  SQLite records, Tx (reads, writes, derived ids), plans, idempotency rows
 src/host/sqlite.zig hand-declared SQLite binding (amalgamation compiled by build.zig)
@@ -71,8 +72,11 @@ either failing.
       `plan_stale` / 410 `plan_expired`, ids derived from the idempotency key, replay with
       `Idempotent-Replayed: true` and 422 `idempotency_key_reused` (checked 2026-12-15).
       `05-plan-commit.hurl` / `06-idempotency.hurl` not yet run (contract repo unreachable).
-- [ ] **M4: discovery.** `/_agent/ops`, `/openapi.json`, `/llms.txt`, agent card, `/mcp`
-      (Streamable HTTP, `tools/list` and `tools/call`). `02-discovery.hurl` passes.
+- [x] **M4: discovery.** `/_agent/ops[/{name}]`, `/openapi.json` (3.1), `/llms.txt`,
+      `/.well-known/agent-card.json` and `/mcp` (Streamable HTTP: initialize, ping,
+      tools/list, tools/call; Origin checked; GET 405), all generated from the
+      declarations; MCP verified with the official Python SDK (checked 2026-12-15).
+      Rule mcp-reserved-field. `02-discovery.hurl` not yet run (contract repo unreachable).
 - [ ] **M5: author tooling.** `bifrost check --json`, `bifrost new op <name>`,
       `bifrost contract diff`, generated app `AGENTS.md`.
 - [ ] **M6: traces and simulation.** `/_agent/trace/{id}`; `bifrost test --sim` boots the

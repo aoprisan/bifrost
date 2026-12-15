@@ -1,0 +1,245 @@
+//! Discovery documents, generated from op declarations (contract sections 1 and 2).
+//!
+//! Everything per operation (descriptor, OpenAPI path item, MCP tool, agent-card skill,
+//! llms.txt line) is a comptime string built from the `op(...)` type. `build` joins them
+//! with the app's runtime `Info` once, at startup.
+
+const std = @import("std");
+const host = @import("bifrost_host");
+const schema = @import("schema.zig");
+
+/// The MCP tool argument that carries the Idempotency-Key for ops that need one.
+pub const mcp_key_argument = "idempotency_key";
+
+/// A JSON string literal (with quotes) for comptime text.
+pub fn str(comptime s: []const u8) []const u8 {
+    comptime {
+        @setEvalBranchQuota(100_000 + s.len * 100);
+        var out: []const u8 = "\"";
+        for (s) |c| {
+            out = out ++ switch (c) {
+                '"' => "\\\"",
+                '\\' => "\\\\",
+                '\n' => "\\n",
+                '\r' => "\\r",
+                '\t' => "\\t",
+                0...8, 11, 12, 14...0x1f => std.fmt.comptimePrint("\\u{x:0>4}", .{c}),
+                else => &[_]u8{c},
+            };
+        }
+        return out ++ "\"";
+    }
+}
+
+fn effectsJson(comptime O: type) []const u8 {
+    comptime {
+        var out: []const u8 = "[";
+        for (O.declared_effects, 0..) |e, i| out = out ++ (if (i > 0) "," else "") ++ "\"" ++ @tagName(e) ++ "\"";
+        return out ++ "]";
+    }
+}
+
+fn has(comptime O: type, comptime e: anytype) bool {
+    comptime {
+        for (O.declared_effects) |d| if (d == e) return true;
+        return false;
+    }
+}
+
+fn errorNames(comptime O: type) []const [:0]const u8 {
+    return @typeInfo(O.Errors).error_set.error_names orelse &.{};
+}
+
+fn errorsJson(comptime O: type) []const u8 {
+    comptime {
+        var out: []const u8 = "[";
+        for (errorNames(O), 0..) |n, i| {
+            const code = host.errorCode(n);
+            var next: []const u8 = "[";
+            for (O.hints(n), 0..) |h, j| next = next ++ (if (j > 0) "," else "") ++
+                "{\"op\":" ++ str(h.op) ++ ",\"why\":" ++ str(h.why) ++ "}";
+            next = next ++ "]";
+            out = out ++ (if (i > 0) "," else "") ++ "{\"code\":\"" ++ code ++ "\",\"type\":\"urn:op:" ++ O.name ++ ":" ++ code ++
+                "\",\"title\":" ++ str(host.errorTitle(n)) ++ ",\"status\":422" ++
+                (if (O.errorPath(n)) |p| ",\"path\":" ++ str(p) else "") ++ ",\"next\":" ++ next ++ "}";
+        }
+        return out ++ "]";
+    }
+}
+
+/// The op descriptor served at `/_agent/ops/{name}`.
+pub fn descriptor(comptime O: type) []const u8 {
+    comptime {
+        const keyed = O.idempotency_mode == .key_required;
+        return "{\"name\":" ++ str(O.name) ++
+            ",\"doc\":" ++ str(O.doc) ++
+            ",\"effects\":" ++ effectsJson(O) ++
+            ",\"idempotency\":\"" ++ @tagName(O.idempotency_mode) ++ "\"" ++
+            (if (O.cost) |c| std.fmt.comptimePrint(",\"cost\":{d}", .{c}) else "") ++
+            ",\"input\":" ++ O.input_schema ++
+            ",\"output\":" ++ O.output_schema ++
+            ",\"errors\":" ++ errorsJson(O) ++
+            ",\"http\":{\"call\":\"POST /op/" ++ O.name ++ "\",\"plan\":\"POST /op/" ++ O.name ++ "?mode=plan\"" ++
+            (if (keyed) ",\"commit\":\"POST /op/" ++ O.name ++ "/commit\",\"headers\":{\"Idempotency-Key\":\"required\"}" else "") ++ "}" ++
+            ",\"mcp\":{\"tool\":" ++ str(O.name) ++ (if (keyed) ",\"key_argument\":\"" ++ mcp_key_argument ++ "\"" else "") ++ "}" ++
+            "}";
+    }
+}
+
+/// The MCP tool for `O` (`tools/list`). Ops that need an Idempotency-Key take it as the
+/// `idempotency_key` argument; nothing else is added to the op's input.
+pub fn mcpTool(comptime O: type) []const u8 {
+    comptime {
+        const keyed = O.idempotency_mode == .key_required;
+        if (keyed and @hasField(O.Input, mcp_key_argument))
+            @compileError("bifrost: op \"" ++ O.name ++ "\" has an input field named " ++ mcp_key_argument ++
+                ", which MCP uses for the Idempotency-Key (rule mcp-reserved-field)");
+        const input = if (keyed) schema.objectSchema(O.Input, &.{.{
+            .name = mcp_key_argument,
+            .schema = "{\"type\":\"string\",\"minLength\":1,\"description\":\"Unique per intended change; reuse it to retry safely.\"}",
+        }}) else O.input_schema;
+        const read_only = !has(O, .write) and !has(O, .external) and !has(O, .money) and !has(O, .irreversible);
+        return "{\"name\":" ++ str(O.name) ++
+            ",\"description\":" ++ str(O.doc) ++
+            ",\"inputSchema\":" ++ input ++
+            ",\"outputSchema\":" ++ O.output_schema ++
+            ",\"annotations\":{\"readOnlyHint\":" ++ (if (read_only) "true" else "false") ++
+            ",\"destructiveHint\":" ++ (if (has(O, .irreversible)) "true" else "false") ++
+            ",\"idempotentHint\":" ++ (if (read_only or keyed) "true" else "false") ++
+            ",\"openWorldHint\":" ++ (if (has(O, .external) or has(O, .money)) "true" else "false") ++ "}}";
+    }
+}
+
+const envelope_ok = "{\"$ref\":\"#/components/schemas/Success\"}";
+
+/// OpenAPI 3.1 path items for `O` (without surrounding braces).
+pub fn openapiPaths(comptime O: type) []const u8 {
+    comptime {
+        const keyed = O.idempotency_mode == .key_required;
+        const key_param = ",{\"name\":\"Idempotency-Key\",\"in\":\"header\",\"required\":" ++
+            (if (keyed) "true" else "false") ++ ",\"schema\":{\"type\":\"string\"}}";
+        const ok = "\"200\":{\"description\":\"Success envelope; `data` is the output\",\"content\":{\"application/json\":{\"schema\":{\"allOf\":[" ++
+            envelope_ok ++ ",{\"type\":\"object\",\"properties\":{\"data\":" ++ O.output_schema ++ "}}]}}}}";
+        const failures = ",\"default\":{\"description\":\"Failure envelope (problem+json in `error`)\",\"content\":{\"application/json\":{\"schema\":{\"$ref\":\"#/components/schemas/Failure\"}}}}";
+        const common = ",\"description\":" ++ str(O.doc) ++ ",\"x-effects\":" ++ effectsJson(O) ++
+            ",\"x-idempotency\":\"" ++ @tagName(O.idempotency_mode) ++ "\"";
+        var out: []const u8 = "\"/op/" ++ O.name ++ "\":{\"post\":{\"operationId\":" ++ str(O.name) ++ common ++
+            ",\"parameters\":[{\"name\":\"mode\",\"in\":\"query\",\"required\":false,\"schema\":{\"type\":\"string\",\"enum\":[\"live\",\"plan\"],\"default\":\"live\"}}" ++ key_param ++ "]" ++
+            ",\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":" ++ O.input_schema ++ "}}}" ++
+            ",\"responses\":{" ++ ok ++ failures ++ "}}}";
+        if (keyed) out = out ++ ",\"/op/" ++ O.name ++ "/commit\":{\"post\":{\"operationId\":" ++ str(O.name ++ ".commit") ++
+            ",\"description\":\"Apply a plan made with ?mode=plan. Send the same Idempotency-Key.\"" ++
+            ",\"parameters\":[{\"name\":\"Idempotency-Key\",\"in\":\"header\",\"required\":true,\"schema\":{\"type\":\"string\"}}]" ++
+            ",\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":{\"type\":\"object\",\"properties\":{\"commit_token\":{\"type\":\"string\"}},\"required\":[\"commit_token\"],\"additionalProperties\":false}}}}" ++
+            ",\"responses\":{" ++ ok ++ failures ++ "}}}";
+        return out;
+    }
+}
+
+/// One A2A agent-card skill for `O`.
+pub fn skill(comptime O: type) []const u8 {
+    comptime {
+        return "{\"id\":" ++ str(O.name) ++ ",\"name\":" ++ str(O.name) ++ ",\"description\":" ++ str(O.doc) ++
+            ",\"tags\":" ++ effectsJson(O) ++
+            ",\"inputModes\":[\"application/json\"],\"outputModes\":[\"application/json\"]}";
+    }
+}
+
+/// One llms.txt line for `O`: a link to its descriptor and its doc on one line.
+pub fn llmsLine(comptime O: type) []const u8 {
+    comptime {
+        var doc: [O.doc.len]u8 = O.doc[0..O.doc.len].*;
+        for (&doc) |*c| if (c.* == '\n' or c.* == '\r') {
+            c.* = ' ';
+        };
+        const flat = doc;
+        return "- [" ++ O.name ++ "](/_agent/ops/" ++ O.name ++ "): " ++ &flat ++ "\n";
+    }
+}
+
+fn joined(comptime ops: anytype, comptime f: fn (type) []const u8, comptime sep: []const u8) []const u8 {
+    comptime {
+        var out: []const u8 = "";
+        for (ops, 0..) |pair, i| out = out ++ (if (i > 0) sep else "") ++ f(pair[0]);
+        return out;
+    }
+}
+
+/// Per-op descriptors, in declaration order.
+pub fn descriptors(comptime ops: anytype) [ops.len]host.Descriptor {
+    comptime {
+        var out: [ops.len]host.Descriptor = undefined;
+        for (ops, 0..) |pair, i| out[i] = .{ .name = pair[0].name, .json = descriptor(pair[0]) };
+        const final = out;
+        return final;
+    }
+}
+
+const components =
+    \\"components":{"schemas":{
+    \\"Success":{"type":"object","required":["ok","data","trace","truncated"],"properties":{"ok":{"const":true},"data":{},"trace":{"type":"string"},"truncated":{"type":"boolean"},"plan":{"$ref":"#/components/schemas/Plan"}}},
+    \\"Plan":{"type":"object","required":["effects","commit_token","expires_at"],"properties":{"effects":{"type":"array","items":{"type":"object","required":["kind","target","summary"],"properties":{"kind":{"type":"string"},"target":{"type":"string"},"summary":{"type":"string"}}}},"commit_token":{"type":"string"},"expires_at":{"type":"string","format":"date-time"}}},
+    \\"Failure":{"type":"object","required":["ok","trace","error"],"properties":{"ok":{"const":false},"trace":{"type":"string"},"error":{"$ref":"#/components/schemas/Problem"}}},
+    \\"Problem":{"type":"object","required":["type","code","title","retryable","next"],"properties":{"type":{"type":"string"},"code":{"type":"string"},"title":{"type":"string"},"detail":{"type":"string"},"path":{"type":"string"},"retryable":{"type":"boolean"},"next":{"type":"array","items":{"type":"object","required":["op","why"],"properties":{"op":{"type":"string"},"why":{"type":"string"}}}}}}
+    \\}}
+;
+
+/// All discovery documents for `ops`. Per-op parts are comptime; `info` is spliced in
+/// once. Allocated with `gpa` for the life of the server.
+pub fn build(gpa: std.mem.Allocator, comptime ops: anytype, info: host.Info, descs: []const host.Descriptor) !host.Docs {
+    const ops_index = comptime "{\"ops\":[" ++ joined(ops, descriptor, ",") ++ "]}";
+    const mcp_tools = comptime "[" ++ joined(ops, mcpTool, ",") ++ "]";
+    const paths = comptime joined(ops, openapiPaths, ",");
+    const skills = comptime joined(ops, skill, ",");
+    const lines = comptime joined(ops, llmsLine, "");
+
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+
+    try w.writeAll("{\"openapi\":\"3.1.0\",\"info\":{\"title\":");
+    try std.json.Stringify.value(info.name, .{}, w);
+    try w.writeAll(",\"version\":");
+    try std.json.Stringify.value(info.version, .{}, w);
+    try w.writeAll(",\"description\":");
+    try std.json.Stringify.value(info.description, .{}, w);
+    try w.writeAll("},\"paths\":{" ++ paths ++ "}," ++ components ++ "}");
+    const openapi = try aw.toOwnedSlice();
+
+    try w.writeAll("{\"protocolVersion\":\"0.3.0\",\"name\":");
+    try std.json.Stringify.value(info.name, .{}, w);
+    try w.writeAll(",\"description\":");
+    try std.json.Stringify.value(info.description, .{}, w);
+    try w.writeAll(",\"version\":");
+    try std.json.Stringify.value(info.version, .{}, w);
+    try w.writeAll(",\"url\":");
+    try std.json.Stringify.value(info.public_url, .{}, w);
+    try w.writeAll(",\"preferredTransport\":\"JSONRPC\",\"additionalInterfaces\":[],\"capabilities\":{\"streaming\":false,\"pushNotifications\":false}" ++
+        ",\"defaultInputModes\":[\"application/json\"],\"defaultOutputModes\":[\"application/json\"],\"skills\":[" ++ skills ++ "]}");
+    const agent_card = try aw.toOwnedSlice();
+
+    try w.print("# {s}\n\n", .{info.name});
+    if (info.description.len > 0) try w.print("> {s}\n\n", .{info.description});
+    try w.writeAll("Call an operation with `POST /op/{name}` and a JSON body; add `?mode=plan` for a dry run " ++
+        "and `Idempotency-Key` for any operation with side effects.\n\n## Operations\n\n" ++ lines ++
+        "\n## Discovery\n\n- [Op descriptors](/_agent/ops)\n- [OpenAPI](/openapi.json)\n- [MCP](/mcp): Streamable HTTP, one tool per operation\n" ++
+        "- [Agent card](/.well-known/agent-card.json)\n");
+    const llms = try aw.toOwnedSlice();
+
+    return .{
+        .info = info,
+        .ops_index = ops_index,
+        .descriptors = descs,
+        .openapi = openapi,
+        .llms = llms,
+        .agent_card = agent_card,
+        .mcp_tools = mcp_tools,
+    };
+}
+
+/// Free what `build` allocated.
+pub fn free(gpa: std.mem.Allocator, docs: host.Docs) void {
+    gpa.free(docs.openapi);
+    gpa.free(docs.agent_card);
+    gpa.free(docs.llms);
+}

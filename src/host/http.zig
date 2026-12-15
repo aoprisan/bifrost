@@ -44,6 +44,7 @@ fn toHost(req: *httpz.Request) host.Request {
         .query = req.url.query,
         .body = req.body() orelse "",
         .idempotency_key = req.header("idempotency-key"),
+        .origin = req.header("origin"),
     };
 }
 

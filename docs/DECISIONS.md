@@ -3,6 +3,28 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-15: M4 op descriptor fields (the contract's op-descriptor schema was not
+  available): `name, doc, effects, idempotency, cost?, input, output, errors[{code,
+  type, title, status, path?, next}], http{call, plan, commit?, headers?}, mcp{tool,
+  key_argument?}`. `/_agent/ops` is `{"ops":[descriptor...]}`. Provisional until checked
+  against `schemas/op-descriptor.schema.json` and `02-discovery.hurl`.
+- 2026-12-15: Per-op fragments are comptime strings; the documents are joined with the
+  runtime `ServeOptions.info` (name, description, version, public_url) once at startup.
+  OpenAPI declares responses as the envelope (`Success` with `data` = output,
+  `default` = `Failure`), plus a `/op/{name}/commit` path for `key_required` ops.
+- 2026-12-15: MCP: tool names are the op names (dots are allowed by MCP 2025-11-25 but
+  some clients only accept `[A-Za-z0-9_-]`; revisit if one rejects them). Tools that need
+  an Idempotency-Key take it as an `idempotency_key` argument (rule mcp-reserved-field
+  keeps it free); tools/call runs live only (no plan mode over MCP yet). Results carry
+  the output as `structuredContent` (matching `outputSchema`) and as text; failures set
+  `isError` with the problem as text. Responses are plain JSON, never SSE; `GET /mcp` is
+  405, notifications get 202, batches are rejected. Origins other than localhost and
+  `ServeOptions.allowed_origins` get 403 (MCP's DNS-rebinding rule).
+- 2026-12-15: JSON Schemas now render optionals as `anyOf [T, null]`; strict clients
+  (the MCP SDK validates `structuredContent`) rejected `null` under the old `T` schema.
+- 2026-12-15: Agent card follows A2A 0.3 field names (`protocolVersion`, `url`,
+  `preferredTransport`, `skills[]`), one skill per operation tagged with its effects.
+  `url` defaults to `http://{address}:{port}`.
 - 2026-12-15: M3 store API. `Ctx.write(kind, value)` from the skeleton is replaced by
   `read/list/insert/update/delete(T, ...)` (allowed: public names freeze when M3 ships).
   Records are JSON in one `records(tbl, id, version, body)` table; the table name is a

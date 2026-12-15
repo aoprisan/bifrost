@@ -8,6 +8,8 @@ const std = @import("std");
 pub const host = @import("bifrost_host");
 pub const schema = @import("schema.zig");
 pub const schemaOf = schema.schemaOf;
+/// Discovery documents generated from op declarations (descriptors, OpenAPI, MCP, ...).
+pub const contract = @import("contract.zig");
 
 /// Effect classes an operation may declare (contract section 1).
 pub const Effect = enum { read, write, external, money, irreversible };
@@ -29,6 +31,7 @@ pub const FrameworkError = error{ OutOfMemory, StoreFailed, ExternalFailed, Effe
 ///   alongside this one (rule next-unknown-op).
 /// - `paths` (optional): per error name, the JSON Pointer of the input field it is
 ///   about, e.g. `.CustomerNotFound = "/customer_id"` (rule path-unknown-field).
+/// - `cost` (optional): abstract cost units per call, published in descriptors.
 pub fn op(comptime spec: anytype) type {
     const S = @TypeOf(spec);
     const effects: []const Effect = spec.effects;
@@ -67,6 +70,7 @@ pub fn op(comptime spec: anytype) type {
         pub const input_schema = schemaOf(Input);
         pub const output_schema = schemaOf(Output);
         pub const next = if (@hasField(S, "next")) spec.next else .{};
+        pub const cost: ?u32 = if (@hasField(S, "cost")) spec.cost else null;
 
         /// The `next` hints declared for domain error `err` (by name).
         pub fn hints(comptime err: []const u8) []const host.Next {
@@ -233,7 +237,10 @@ fn decodeRecord(comptime T: type, arena: std.mem.Allocator, body: []const u8) Fr
 }
 
 /// Serve the given operations over HTTP until the process stops, storing records in
-/// the SQLite database at `options.db_path` (created if missing). `ops` is a tuple of
+/// the SQLite database at `options.db_path` (created if missing). Besides
+/// `POST /op/{name}` this serves the discovery surface generated from the declarations:
+/// `/_agent/ops[/{name}]`, `/openapi.json`, `/llms.txt`,
+/// `/.well-known/agent-card.json` and MCP at `/mcp`. `options.info` names the app. `ops` is a tuple of
 /// `.{ OpType, handlerFn }` pairs; each becomes `POST /op/{OpType.name}`.
 pub fn serve(io: std.Io, gpa: std.mem.Allocator, comptime ops: anytype, options: host.ServeOptions) !void {
     const table = comptime routes(ops);
@@ -241,7 +248,13 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, comptime ops: anytype, options:
     defer gpa.free(path);
     var store = try host.Store.open(path);
     defer store.close();
-    const app: host.App = .{ .io = io, .routes = &table, .store = &store };
+    const descs = comptime contract.descriptors(ops);
+    var info = options.info;
+    var url_buf: [128]u8 = undefined;
+    if (info.public_url == null) info.public_url = std.fmt.bufPrint(&url_buf, "http://{s}:{d}", .{ options.address, options.port }) catch null;
+    const docs = try contract.build(gpa, ops, info, &descs);
+    defer contract.free(gpa, docs);
+    const app: host.App = .{ .io = io, .routes = &table, .store = &store, .docs = docs, .allowed_origins = options.allowed_origins };
     return host.Transport.serve(io, gpa, &app, options);
 }
 
@@ -737,4 +750,155 @@ test "domain errors are not stored for replay; undeclared writes are 500" {
     const s = try h.post("/op/counter.sneaky", "", null, "{}");
     try expectEqual(@as(u16, 500), s.status);
     try std.testing.expect(!s.env.get("error").?.object.get("retryable").?.bool);
+}
+
+fn expectJson(arena: std.mem.Allocator, text: []const u8) !std.json.Value {
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| {
+        std.debug.print("invalid JSON ({s}):\n{s}\n", .{ @errorName(err), text });
+        return err;
+    };
+}
+
+test "contract: per-op documents are valid JSON with the declared facts" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const G = test_app.Greet;
+
+    const d = (try expectJson(arena, comptime contract.descriptor(G))).object;
+    try expectEqualStrings("greet.say", d.get("name").?.string);
+    try expectEqualStrings("none", d.get("idempotency").?.string);
+    const err0 = d.get("errors").?.array.items[0].object;
+    try expectEqualStrings("name_too_long", err0.get("code").?.string);
+    try expectEqualStrings("/name", err0.get("path").?.string);
+    try expectEqualStrings("greet.shorten", err0.get("next").?.array.items[0].object.get("op").?.string);
+    try std.testing.expect(d.get("http").?.object.get("commit") == null);
+
+    const keyed = (try expectJson(arena, comptime contract.mcpTool(counter_app.Bump))).object;
+    const req = keyed.get("inputSchema").?.object.get("required").?.array.items;
+    try expectEqualStrings("idempotency_key", req[req.len - 1].string);
+    try std.testing.expect(!keyed.get("annotations").?.object.get("readOnlyHint").?.bool);
+    const ro = (try expectJson(arena, comptime contract.mcpTool(counter_app.Get))).object;
+    try std.testing.expect(ro.get("annotations").?.object.get("readOnlyHint").?.bool);
+    try std.testing.expect(ro.get("inputSchema").?.object.get("properties").?.object.get("idempotency_key") == null);
+
+    _ = try expectJson(arena, comptime "{" ++ contract.openapiPaths(counter_app.Bump) ++ "}");
+    _ = try expectJson(arena, comptime contract.skill(G));
+    try expectEqualStrings("\"a\\\"b\\\\c\\nd\\u0001\"", comptime contract.str("a\"b\\c\nd\x01"));
+}
+
+test "contract.build: OpenAPI, agent card, llms.txt and MCP tools" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ops = .{ .{ counter_app.Create, counter_app.create }, .{ counter_app.Bump, counter_app.bump } };
+    const descs = comptime contract.descriptors(ops);
+    const docs = try contract.build(std.testing.allocator, ops, .{ .name = "Count \"er\"", .description = "Counts.", .public_url = "http://x" }, &descs);
+    defer contract.free(std.testing.allocator, docs);
+
+    const oa = (try expectJson(arena, docs.openapi)).object;
+    try expectEqualStrings("3.1.0", oa.get("openapi").?.string);
+    try expectEqualStrings("Count \"er\"", oa.get("info").?.object.get("title").?.string);
+    const paths = oa.get("paths").?.object;
+    try std.testing.expect(paths.get("/op/counter.bump") != null);
+    try std.testing.expect(paths.get("/op/counter.bump/commit") != null);
+
+    const card = (try expectJson(arena, docs.agent_card)).object;
+    try expectEqual(@as(usize, 2), card.get("skills").?.array.items.len);
+    try expectEqualStrings("http://x", card.get("url").?.string);
+    try expectEqual(@as(usize, 2), (try expectJson(arena, docs.mcp_tools)).array.items.len);
+    try expectEqual(@as(usize, 2), (try expectJson(arena, docs.ops_index)).object.get("ops").?.array.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, docs.llms, "- [counter.bump](/_agent/ops/counter.bump): Add one to a counter.\n") != null);
+}
+
+const DocsHarness = struct {
+    h: counter_app.Harness,
+    docs: host.Docs,
+    descs: [counter_app.table.len]host.Descriptor,
+
+    const ops = .{ .{ counter_app.Create, counter_app.create }, .{ counter_app.Bump, counter_app.bump }, .{ counter_app.Get, counter_app.get }, .{ counter_app.Sneaky, counter_app.sneaky } };
+
+    fn init(self: *DocsHarness) !void {
+        self.h = try counter_app.Harness.init();
+        self.descs = comptime contract.descriptors(ops);
+        self.docs = try contract.build(std.testing.allocator, ops, .{ .name = "counters" }, &self.descs);
+    }
+
+    fn deinit(self: *DocsHarness) void {
+        contract.free(std.testing.allocator, self.docs);
+        self.h.deinit();
+    }
+
+    fn send(self: *DocsHarness, method: host.Request.Method, path: []const u8, body: []const u8, origin: ?[]const u8) !struct { u16, []const u8 } {
+        const app: host.App = .{ .io = std.testing.io, .routes = &counter_app.table, .store = &self.h.store, .docs = self.docs };
+        const res = app.handle(self.h.arena_state.allocator(), .{ .method = method, .path = path, .body = body, .origin = origin });
+        return .{ res.status, res.body };
+    }
+
+    fn rpc(self: *DocsHarness, body: []const u8) !std.json.ObjectMap {
+        const status, const out = try self.send(.POST, "/mcp", body, null);
+        try expectEqual(@as(u16, 200), status);
+        return (try expectJson(self.h.arena_state.allocator(), out)).object;
+    }
+};
+
+test "host serves the discovery documents" {
+    var d: DocsHarness = undefined;
+    try d.init();
+    defer d.deinit();
+    for ([_][]const u8{ "/openapi.json", "/.well-known/agent-card.json", "/_agent/ops", "/_agent/ops/counter.bump" }) |p| {
+        const status, const body = try d.send(.GET, p, "", null);
+        try expectEqual(@as(u16, 200), status);
+        _ = try expectJson(d.h.arena_state.allocator(), body);
+    }
+    const s1, const llms = try d.send(.GET, "/llms.txt", "", null);
+    try expectEqual(@as(u16, 200), s1);
+    try std.testing.expect(std.mem.startsWith(u8, llms, "# counters\n"));
+    const s2, _ = try d.send(.GET, "/_agent/ops/counter.bmp", "", null);
+    try expectEqual(@as(u16, 404), s2);
+    const s3, _ = try d.send(.GET, "/nope", "", null);
+    try expectEqual(@as(u16, 404), s3);
+}
+
+test "MCP: initialize, list, call, errors" {
+    var d: DocsHarness = undefined;
+    try d.init();
+    defer d.deinit();
+    const arena = d.h.arena_state.allocator();
+
+    const init_res = (try d.rpc("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}")).get("result").?.object;
+    try expectEqualStrings("2025-06-18", init_res.get("protocolVersion").?.string);
+    try expectEqualStrings("counters", init_res.get("serverInfo").?.object.get("name").?.string);
+
+    const n_status, _ = try d.send(.POST, "/mcp", "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", null);
+    try expectEqual(@as(u16, 202), n_status);
+
+    const tools = (try d.rpc("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"tools/list\"}")).get("result").?.object.get("tools").?.array.items;
+    try expectEqual(@as(usize, 4), tools.len);
+
+    const no_key = (try d.rpc("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"counter.create\",\"arguments\":{}}}")).get("result").?.object;
+    try std.testing.expect(no_key.get("isError").?.bool);
+
+    const created = (try d.rpc("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"counter.create\",\"arguments\":{\"idempotency_key\":\"k\"}}}")).get("result").?.object;
+    try std.testing.expect(!created.get("isError").?.bool);
+    const id = created.get("structuredContent").?.object.get("id").?.string;
+    try expectEqual(@as(?i64, 0), try d.h.countOf(id));
+
+    const bump_req = try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"name\":\"counter.bump\",\"arguments\":{{\"id\":\"{s}\",\"idempotency_key\":\"b\"}}}}}}", .{id});
+    _ = try d.rpc(bump_req);
+    _ = try d.rpc(bump_req); // replayed: no second bump
+    try expectEqual(@as(?i64, 1), try d.h.countOf(id));
+
+    const bad = (try d.rpc("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"counter.bump\",\"arguments\":{\"id\":\"x\",\"extra\":1,\"idempotency_key\":\"c\"}}}")).get("result").?.object;
+    try std.testing.expect(bad.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, bad.get("content").?.array.items[0].object.get("text").?.string, "invalid_input") != null);
+
+    try expectEqual(@as(i64, -32602), (try d.rpc("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"no.such\"}}")).get("error").?.object.get("code").?.integer);
+    try expectEqual(@as(i64, -32601), (try d.rpc("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"prompts/list\"}")).get("error").?.object.get("code").?.integer);
+    const p_status, _ = try d.send(.POST, "/mcp", "{nope", null);
+    try expectEqual(@as(u16, 400), p_status);
+    const o_status, _ = try d.send(.POST, "/mcp", "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\"}", "https://evil.example");
+    try expectEqual(@as(u16, 403), o_status);
+    const g_status, _ = try d.send(.GET, "/mcp", "", null);
+    try expectEqual(@as(u16, 405), g_status);
 }

@@ -105,5 +105,12 @@ pub fn main(init: std.process.Init) !void {
         .{ CreateCustomer, createCustomer },
         .{ SearchCustomers, searchCustomers },
         .{ CreateInvoice, createInvoice },
-    }, .{ .auto_approve = auto_approve });
+    }, .{
+        .auto_approve = auto_approve,
+        .info = .{
+            .name = "invoicing",
+            .description = "Reference invoicing app for the agent contract: customers and draft invoices, amounts in integer cents.",
+            .version = "0.1.0",
+        },
+    });
 }
