@@ -3,6 +3,10 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-15: v0.1.0 tagged before the agent-contract Hurl suite could run (the repo
+  was unreachable from the build environment). Unit, simulation and trace-replay
+  tests pass, and MCP was checked with the official Python SDK; contract conformance is
+  unverified.
 - 2026-12-15: M7 `bf.Untrusted(T)` is a wrapper struct (`.value`) whose JSON is
   `{"untrusted": value}` and whose schema is the closed object
   `{"type":"object","properties":{"untrusted":T},"required":["untrusted"],

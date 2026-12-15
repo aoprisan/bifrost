@@ -97,13 +97,14 @@ either failing.
       recorded from a running server. Tests run on `host.Sim`, a simulated `Io`;
       `bifrost test --sim` sweeps seeds (checked 2026-12-15). norn was unreachable, so
       Sim stands in for it and covers `App.handle`, not the socket transport.
-- [ ] **M7: untrusted text.** `bf.Untrusted([]const u8)` type serialised as
+- [x] **M7: untrusted text.** `bf.Untrusted([]const u8)` type serialised as
       `{"untrusted": …}` with `x-untrusted` in the schema. Full suite passes; tag v0.1.0.
       Done: `bf.Untrusted(T)` / `bf.untrusted(text)` (output-only, rule
       untrusted-in-input), schema and MCP `outputSchema` carry `x-untrusted`, llms.txt
       tells callers to treat such values as data; the example's customer names use it
-      (checked 2026-12-15). Open: the Hurl suite has never run (agent-contract repo
-      unreachable), so neither "full suite passes" nor the v0.1.0 tag is done.
+      (checked 2026-12-15). Tagged v0.1.0 on 2026-12-15 at the owner's request with the
+      Hurl suite never run (agent-contract repo unreachable): run `just conformance`
+      before v0.1.1 and fix what it finds.
 
 ## Definition of done
 
