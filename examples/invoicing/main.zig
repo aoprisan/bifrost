@@ -7,7 +7,23 @@ const bf = @import("bifrost");
 pub const Currency = enum { EUR, RON, USD };
 pub const Line = struct { description: []const u8, amount_cents: u64 };
 
-const Customer = struct { id: []const u8, currency: Currency };
+const Customer = struct { id: []const u8, name: []const u8, currency: Currency };
+
+pub const SearchCustomers = bf.op(.{
+    .name = "customer.search",
+    .doc = "Find customers by name or VAT code. Returns at most 20 matches.",
+    .effects = &.{.read},
+    .Input = struct { query: []const u8 },
+    .Output = struct { customers: []const Customer },
+    .Errors = error{},
+});
+
+pub fn searchCustomers(ctx: *bf.Ctx, in: SearchCustomers.Input) SearchCustomers.Result {
+    _ = ctx;
+    _ = in;
+    // TODO(M3): query the store.
+    return .{ .customers = &.{} };
+}
 
 pub const CreateInvoice = bf.op(.{
     .name = "invoice.create",
@@ -25,6 +41,7 @@ pub const CreateInvoice = bf.op(.{
         .CustomerNotFound = .{ .op = "customer.search", .why = "find the id by name or VAT code" },
         .CurrencyMismatch = .{ .op = "customer.search", .why = "check the customer's currency" },
     },
+    .paths = .{ .CustomerNotFound = "/customer_id", .CurrencyMismatch = "/currency" },
 });
 
 pub fn createInvoice(ctx: *bf.Ctx, in: CreateInvoice.Input) CreateInvoice.Result {
@@ -41,5 +58,6 @@ pub fn createInvoice(ctx: *bf.Ctx, in: CreateInvoice.Input) CreateInvoice.Result
 pub fn main(init: std.process.Init) !void {
     try bf.serve(init.io, init.gpa, .{
         .{ CreateInvoice, createInvoice },
+        .{ SearchCustomers, searchCustomers },
     }, .{});
 }

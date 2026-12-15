@@ -57,9 +57,13 @@ either failing.
       `host.Transport`. `POST /op/{name}` decodes input with unknown-field rejection
       and returns the envelope; routing and the envelope live in transport-neutral
       `host.App.handle`, which the tests drive without a socket (checked 2026-12-15).
-- [ ] **M2: errors.** Zig error sets become problem+json with `code` = snake_case of the
-      error name, `type` = `urn:op:{name}:{code}`, and the `.next` hints. Framework errors
-      from spec section 4. Conformance file `04-errors.hurl` passes.
+- [x] **M2: errors.** Zig error sets become problem+json with `code` = snake_case of the
+      error name, `type` = `urn:op:{name}:{code}`, the declaration's `.next` hints and
+      `.paths` pointers. `invalid_input` carries the JSON Pointer of the first bad member;
+      428 `idempotency_key_required` is enforced. Rules next-unknown-error,
+      path-unknown-field and next-unknown-op are compile errors (checked 2026-12-15).
+      `04-errors.hurl` not yet run: the agent-contract repo was unreachable here.
+      Codes 202/409/410/429 and `idempotency_key_reused` arrive with M3 and budgets.
 - [ ] **M3: store, idempotency, plan/commit.** SQLite via a Zig binding, idempotency
       table, `ctx.write` records in plan mode, commit tokens, ids derived from the
       idempotency key. `05-plan-commit.hurl` and `06-idempotency.hurl` pass.

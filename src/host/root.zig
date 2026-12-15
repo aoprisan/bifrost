@@ -103,6 +103,8 @@ pub const Call = struct {
 pub const Route = struct {
     name: []const u8,
     call: *const fn (*const Call) Outcome,
+    /// Calls without a non-empty `Idempotency-Key` header get 428 before `call` runs.
+    idempotency_key_required: bool = false,
 };
 
 /// The host application: a route table plus the services handlers reach through `Ctx`.
@@ -147,6 +149,12 @@ pub const App = struct {
             p.path = "?mode";
             return problemResponse(arena, trace, p);
         };
+
+        if (r.idempotency_key_required and (req.idempotency_key == null or req.idempotency_key.?.len == 0)) {
+            var p = Problem.framework(428, "idempotency_key_required", "Idempotency-Key header required");
+            p.detail = try std.fmt.allocPrint(arena, "\"{s}\" has side effects; send a unique Idempotency-Key header and reuse it on retries", .{r.name});
+            return problemResponse(arena, trace, p);
+        }
 
         const call: Call = .{
             .arena = arena,
@@ -325,6 +333,7 @@ const test_routes = struct {
     const all = [_]Route{
         .{ .name = "test.echo", .call = echo },
         .{ .name = "test.fail", .call = fail },
+        .{ .name = "test.write", .call = echo, .idempotency_key_required = true },
     };
 };
 
@@ -376,6 +385,20 @@ test "App.handle: unknown op suggests close names" {
     const e = v.object.get("error").?.object;
     try testing.expectEqualStrings("unknown_op", e.get("code").?.string);
     try testing.expect(e.get("next").?.array.items.len >= 1);
+}
+
+test "App.handle: 428 without Idempotency-Key on a keyed op" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const v = try testHandle(arena, .{ .method = .POST, .path = "/op/test.write", .body = "{}" });
+    try testing.expectEqual(@as(i64, 428), v.object.get("_status").?.integer);
+    try testing.expectEqualStrings("idempotency_key_required", v.object.get("error").?.object.get("code").?.string);
+    const empty = try testHandle(arena, .{ .method = .POST, .path = "/op/test.write", .body = "{}", .idempotency_key = "" });
+    try testing.expectEqual(@as(i64, 428), empty.object.get("_status").?.integer);
+    const ok = try testHandle(arena, .{ .method = .POST, .path = "/op/test.write", .body = "{}", .idempotency_key = "k" });
+    try testing.expectEqual(@as(i64, 200), ok.object.get("_status").?.integer);
 }
 
 test "App.handle: wrong method, bad mode, other paths" {
