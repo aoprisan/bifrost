@@ -16,7 +16,8 @@ pub const Effect = enum { read, write, external, money, irreversible };
 pub const Idempotency = enum { none, key_required };
 
 /// Errors any handler may return in addition to its declared domain errors.
-pub const FrameworkError = error{ OutOfMemory, StoreFailed, ExternalFailed };
+/// `EffectNotDeclared`: the handler wrote without declaring `.write` (a bug; 500).
+pub const FrameworkError = error{ OutOfMemory, StoreFailed, ExternalFailed, EffectNotDeclared };
 
 /// Declare an operation. `spec` fields:
 /// - `name`: dotted lowercase, e.g. `invoice.create` (rule op-name).
@@ -141,33 +142,105 @@ fn validateName(comptime n: []const u8) void {
 pub const Mode = host.Mode;
 
 /// Per-request context handed to every handler. The only door to I/O.
+///
+/// Records are stored per table as JSON. A type's table is its `table` decl if it has
+/// one, else the snake_case of its name (`Invoice` -> `invoice`); new ids are
+/// `{prefix}_{16 hex}` with `prefix` from an `id_prefix` decl or the table's first three
+/// letters. A type with an `id: []const u8` field gets the new id written into it.
+///
+/// In `.plan` mode writes are recorded, not applied, and later reads see them; ids are
+/// derived from the Idempotency-Key, so a plan and its commit report the same ids.
 pub const Ctx = struct {
     arena: std.mem.Allocator,
     mode: Mode,
-    store: *host.Store,
-    recorded: std.ArrayList(host.Effect),
+    tx: *host.Tx,
+    declared: []const Effect,
 
-    /// Read one record by id. Reads are recorded so commit can detect `plan_stale`.
+    /// Read one record by id; null when absent. The version read is recorded so a
+    /// commit of this plan fails with `plan_stale` if the record changes meanwhile.
     pub fn read(ctx: *Ctx, comptime T: type, id: []const u8) FrameworkError!?T {
-        _ = ctx;
-        _ = id;
-        // TODO(M3): load from host.Store, record (table, id, version) for staleness checks.
-        return null;
+        const body = (try ctx.tx.get(comptime tableOf(T), id)) orelse return null;
+        return try decodeRecord(T, ctx.arena, body);
     }
 
-    /// Insert or update a record. In plan mode only records the effect.
-    pub fn write(ctx: *Ctx, comptime kind: host.EffectKind, value: anytype) FrameworkError![]const u8 {
-        // TODO(M3): derive the id from the idempotency key; apply when mode == .live.
-        try ctx.recorded.append(ctx.arena, .{ .kind = kind, .target = @typeName(@TypeOf(value)), .summary = "" });
-        return "TODO";
+    /// Up to `limit` records of `T`, ordered by id. Not re-checked at commit.
+    pub fn list(ctx: *Ctx, comptime T: type, limit: usize) FrameworkError![]T {
+        const bodies = try ctx.tx.list(comptime tableOf(T), limit);
+        const out = try ctx.arena.alloc(T, bodies.len);
+        for (bodies, out) |b, *o| o.* = try decodeRecord(T, ctx.arena, b);
+        return out;
+    }
+
+    /// Insert `value` as a new record and return its id. Needs `.write`.
+    pub fn insert(ctx: *Ctx, comptime T: type, value: T) FrameworkError![]const u8 {
+        try ctx.need(.write);
+        const id = try ctx.tx.newId(comptime prefixOf(T));
+        var v = value;
+        if (@hasField(T, "id")) v.id = id;
+        ctx.tx.insert(comptime tableOf(T), id, try encodeRecord(ctx.arena, v)) catch |err| return switch (err) {
+            error.Conflict => error.StoreFailed,
+            else => |e| e,
+        };
+        return id;
+    }
+
+    /// Replace record `id` with `value`. Needs `.write`.
+    pub fn update(ctx: *Ctx, comptime T: type, id: []const u8, value: T) (FrameworkError || error{NotFound})!void {
+        try ctx.need(.write);
+        var v = value;
+        if (@hasField(T, "id")) v.id = id;
+        try ctx.tx.update(comptime tableOf(T), id, try encodeRecord(ctx.arena, v));
+    }
+
+    /// Delete record `id`. Needs `.write`.
+    pub fn delete(ctx: *Ctx, comptime T: type, id: []const u8) (FrameworkError || error{NotFound})!void {
+        try ctx.need(.write);
+        try ctx.tx.delete(comptime tableOf(T), id);
+    }
+
+    fn need(ctx: *const Ctx, e: Effect) error{EffectNotDeclared}!void {
+        for (ctx.declared) |d| if (d == e) return;
+        return error.EffectNotDeclared;
     }
 };
 
-/// Serve the given operations over HTTP until the process stops. `ops` is a tuple of
+fn tableOf(comptime T: type) []const u8 {
+    comptime {
+        if (@hasDecl(T, "table")) return T.table;
+        const full = @typeName(T);
+        const short = full[if (std.mem.lastIndexOfScalar(u8, full, '.')) |i| i + 1 else 0..];
+        return host.errorCode(short);
+    }
+}
+
+fn prefixOf(comptime T: type) []const u8 {
+    comptime {
+        if (@hasDecl(T, "id_prefix")) return T.id_prefix;
+        const t = tableOf(T);
+        return t[0..@min(3, t.len)];
+    }
+}
+
+fn encodeRecord(arena: std.mem.Allocator, value: anytype) error{OutOfMemory}![]const u8 {
+    return std.json.Stringify.valueAlloc(arena, value, .{});
+}
+
+fn decodeRecord(comptime T: type, arena: std.mem.Allocator, body: []const u8) FrameworkError!T {
+    return std.json.parseFromSliceLeaky(T, arena, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.StoreFailed,
+    };
+}
+
+/// Serve the given operations over HTTP until the process stops, storing records in
+/// the SQLite database at `options.db_path` (created if missing). `ops` is a tuple of
 /// `.{ OpType, handlerFn }` pairs; each becomes `POST /op/{OpType.name}`.
 pub fn serve(io: std.Io, gpa: std.mem.Allocator, comptime ops: anytype, options: host.ServeOptions) !void {
     const table = comptime routes(ops);
-    var store: host.Store = .{};
+    const path = try gpa.dupeSentinel(u8, options.db_path, 0);
+    defer gpa.free(path);
+    var store = try host.Store.open(path);
+    defer store.close();
     const app: host.App = .{ .io = io, .routes = &table, .store = &store };
     return host.Transport.serve(io, gpa, &app, options);
 }
@@ -214,11 +287,11 @@ fn Adapter(comptime O: type, comptime handler: anytype) type {
                 .ok => |v| v,
                 .err => |p| return .{ .err = p },
             };
-            var ctx: Ctx = .{ .arena = c.arena, .mode = c.mode, .store = c.store, .recorded = .empty };
+            var ctx: Ctx = .{ .arena = c.arena, .mode = c.mode, .tx = c.tx, .declared = O.declared_effects };
             const output = handler(&ctx, input) catch |err| return .{ .err = problemFor(O, err) };
             const data = std.json.Stringify.valueAlloc(c.arena, output, .{}) catch
                 return .{ .err = internal("Out of memory encoding the output", true) };
-            return .{ .ok = .{ .data = data, .effects = ctx.recorded.items } };
+            return .{ .ok = .{ .data = data } };
         }
     };
 }
@@ -264,11 +337,13 @@ fn problemFor(comptime O: type, err: (O.Errors || FrameworkError)) host.Problem 
         error.OutOfMemory => internal("Out of memory", true),
         error.StoreFailed => internal("Store failed", true),
         error.ExternalFailed => internal("External call failed", true),
+        error.EffectNotDeclared => internal("Handler wrote without declaring .write", false),
     };
     return switch (err) {
         error.OutOfMemory => internal("Out of memory", true),
         error.StoreFailed => internal("Store failed", true),
         error.ExternalFailed => internal("External call failed", true),
+        error.EffectNotDeclared => internal("Handler wrote without declaring .write", false),
         inline else => |e| comptime blk: {
             const name = @errorName(e);
             const code = host.errorCode(name);
@@ -343,7 +418,8 @@ const test_app = struct {
     }
 
     fn callKeyed(arena: std.mem.Allocator, path: []const u8, query: []const u8, body: []const u8, key: ?[]const u8) !struct { u16, std.json.ObjectMap } {
-        var store: host.Store = .{};
+        var store = try host.Store.open(":memory:");
+        defer store.close();
         const app: host.App = .{ .io = std.testing.io, .routes = &table, .store = &store };
         const res = app.handle(arena, .{ .method = .POST, .path = path, .query = query, .body = body, .idempotency_key = key });
         const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, res.body, .{});
@@ -438,4 +514,227 @@ test "op declaration rules are compile errors" {
     try std.testing.expect(comptime pointerResolves(struct { a: []const struct { b: ?u8 } }, "/a/0/b"));
     try std.testing.expect(!comptime pointerResolves(struct { a: []const struct { b: u8 } }, "/a/x/b"));
     try std.testing.expect(!comptime pointerResolves(struct { a: u8 }, "/b"));
+}
+
+/// A tiny stateful app for store, plan/commit and idempotency tests.
+const counter_app = struct {
+    const Counter = struct {
+        pub const id_prefix = "ctr";
+        id: []const u8 = "",
+        n: i64,
+    };
+
+    const Create = op(.{
+        .name = "counter.create",
+        .doc = "Create a counter at zero.",
+        .effects = &.{.write},
+        .idempotency = .key_required,
+        .Input = struct {},
+        .Output = struct { id: []const u8, again: []const u8 },
+        .Errors = error{},
+    });
+
+    fn create(ctx: *Ctx, _: Create.Input) Create.Result {
+        const id = try ctx.insert(Counter, .{ .n = 0 });
+        // A plan must see its own write.
+        const again = (try ctx.read(Counter, id)).?;
+        return .{ .id = id, .again = again.id };
+    }
+
+    const Bump = op(.{
+        .name = "counter.bump",
+        .doc = "Add one to a counter.",
+        .effects = &.{.write},
+        .idempotency = .key_required,
+        .Input = struct { id: []const u8 },
+        .Output = struct { n: i64 },
+        .Errors = error{CounterNotFound},
+    });
+
+    fn bump(ctx: *Ctx, in: Bump.Input) Bump.Result {
+        var c = (try ctx.read(Counter, in.id)) orelse return error.CounterNotFound;
+        c.n += 1;
+        ctx.update(Counter, in.id, c) catch |err| return switch (err) {
+            error.NotFound => error.CounterNotFound,
+            else => |e| e,
+        };
+        return .{ .n = c.n };
+    }
+
+    const Get = op(.{
+        .name = "counter.get",
+        .doc = "Read a counter.",
+        .effects = &.{.read},
+        .Input = struct { id: []const u8 },
+        .Output = struct { n: ?i64 },
+        .Errors = error{},
+    });
+
+    fn get(ctx: *Ctx, in: Get.Input) Get.Result {
+        return .{ .n = if (try ctx.read(Counter, in.id)) |c| c.n else null };
+    }
+
+    const Sneaky = op(.{
+        .name = "counter.sneaky",
+        .doc = "A read-only op that writes anyway (a bug).",
+        .effects = &.{.read},
+        .Input = struct {},
+        .Output = struct {},
+        .Errors = error{},
+    });
+
+    fn sneaky(ctx: *Ctx, _: Sneaky.Input) Sneaky.Result {
+        _ = try ctx.insert(Counter, .{ .n = 0 });
+        return .{};
+    }
+
+    const table = routes(.{ .{ Create, create }, .{ Bump, bump }, .{ Get, get }, .{ Sneaky, sneaky } });
+
+    const Harness = struct {
+        arena_state: std.heap.ArenaAllocator,
+        store: host.Store,
+
+        fn init() !Harness {
+            return .{ .arena_state = .init(std.testing.allocator), .store = try host.Store.open(":memory:") };
+        }
+
+        fn deinit(h: *Harness) void {
+            h.store.close();
+            h.arena_state.deinit();
+        }
+
+        const Reply = struct { status: u16, env: std.json.ObjectMap, replayed: bool };
+
+        fn post(h: *Harness, path: []const u8, query: []const u8, key: ?[]const u8, body: []const u8) !Reply {
+            const arena = h.arena_state.allocator();
+            const app: host.App = .{ .io = std.testing.io, .routes = &table, .store = &h.store };
+            const res = app.handle(arena, .{ .method = .POST, .path = path, .query = query, .body = body, .idempotency_key = key });
+            const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, res.body, .{});
+            return .{ .status = res.status, .env = v.object, .replayed = res.replayed };
+        }
+
+        fn countOf(h: *Harness, id: []const u8) !?i64 {
+            const body = try std.fmt.allocPrint(h.arena_state.allocator(), "{{\"id\":\"{s}\"}}", .{id});
+            const r = try h.post("/op/counter.get", "", null, body);
+            return switch (r.env.get("data").?.object.get("n").?) {
+                .integer => |n| n,
+                else => null,
+            };
+        }
+    };
+};
+
+const expectEqual = std.testing.expectEqual;
+const expectEqualStrings = std.testing.expectEqualStrings;
+
+test "store: live insert, read, update" {
+    var h = try counter_app.Harness.init();
+    defer h.deinit();
+    const c = try h.post("/op/counter.create", "", "k1", "{}");
+    try expectEqual(@as(u16, 200), c.status);
+    const id = c.env.get("data").?.object.get("id").?.string;
+    try std.testing.expect(std.mem.startsWith(u8, id, "ctr_"));
+    try expectEqualStrings(id, c.env.get("data").?.object.get("again").?.string);
+    try expectEqual(@as(?i64, 0), try h.countOf(id));
+
+    const body = try std.fmt.allocPrint(h.arena_state.allocator(), "{{\"id\":\"{s}\"}}", .{id});
+    const b = try h.post("/op/counter.bump", "", "b1", body);
+    try expectEqual(@as(i64, 1), b.env.get("data").?.object.get("n").?.integer);
+    try expectEqual(@as(?i64, 1), try h.countOf(id));
+}
+
+test "plan applies nothing; commit applies the same ids once" {
+    var h = try counter_app.Harness.init();
+    defer h.deinit();
+    const p = try h.post("/op/counter.create", "mode=plan", "k1", "{}");
+    try expectEqual(@as(u16, 200), p.status);
+    const id = p.env.get("data").?.object.get("id").?.string;
+    try expectEqualStrings(id, p.env.get("data").?.object.get("again").?.string);
+    const plan = p.env.get("plan").?.object;
+    const effect = plan.get("effects").?.array.items[0].object;
+    try expectEqualStrings("insert", effect.get("kind").?.string);
+    try expectEqualStrings("counter", effect.get("target").?.string);
+    try std.testing.expect(std.mem.endsWith(u8, effect.get("summary").?.string, id));
+    try std.testing.expect(std.mem.endsWith(u8, plan.get("expires_at").?.string, "Z"));
+    try expectEqual(@as(?i64, null), try h.countOf(id));
+
+    const token = plan.get("commit_token").?.string;
+    const commit_body = try std.fmt.allocPrint(h.arena_state.allocator(), "{{\"commit_token\":\"{s}\"}}", .{token});
+    const c = try h.post("/op/counter.create/commit", "", "k1", commit_body);
+    try expectEqual(@as(u16, 200), c.status);
+    try expectEqualStrings(id, c.env.get("data").?.object.get("id").?.string);
+    try expectEqual(@as(?i64, 0), try h.countOf(id));
+
+    const again = try h.post("/op/counter.create/commit", "", "k1", commit_body);
+    try expectEqual(@as(u16, 410), again.status);
+    try expectEqualStrings("plan_expired", again.env.get("error").?.object.get("code").?.string);
+
+    // A live retry with the plan's key and body replays the committed response.
+    const live = try h.post("/op/counter.create", "", "k1", "{}");
+    try std.testing.expect(live.replayed);
+    try expectEqualStrings(id, live.env.get("data").?.object.get("id").?.string);
+}
+
+test "commit is 409 plan_stale when data the plan read changed" {
+    var h = try counter_app.Harness.init();
+    defer h.deinit();
+    const arena = h.arena_state.allocator();
+    const id = (try h.post("/op/counter.create", "", "k1", "{}")).env.get("data").?.object.get("id").?.string;
+    const body = try std.fmt.allocPrint(arena, "{{\"id\":\"{s}\"}}", .{id});
+
+    const p = try h.post("/op/counter.bump", "mode=plan", "plan-key", body);
+    try expectEqual(@as(i64, 1), p.env.get("data").?.object.get("n").?.integer);
+    _ = try h.post("/op/counter.bump", "", "other-key", body);
+    try expectEqual(@as(?i64, 1), try h.countOf(id));
+
+    const token = p.env.get("plan").?.object.get("commit_token").?.string;
+    const c = try h.post("/op/counter.bump/commit", "", "plan-key", try std.fmt.allocPrint(arena, "{{\"commit_token\":\"{s}\"}}", .{token}));
+    try expectEqual(@as(u16, 409), c.status);
+    const e = c.env.get("error").?.object;
+    try expectEqualStrings("plan_stale", e.get("code").?.string);
+    try expectEqualStrings("counter.bump", e.get("next").?.array.items[0].object.get("op").?.string);
+    try expectEqual(@as(?i64, 1), try h.countOf(id));
+}
+
+test "commit checks token, op and key" {
+    var h = try counter_app.Harness.init();
+    defer h.deinit();
+    const p = try h.post("/op/counter.create", "mode=plan", "k1", "{}");
+    const token = p.env.get("plan").?.object.get("commit_token").?.string;
+    const body = try std.fmt.allocPrint(h.arena_state.allocator(), "{{\"commit_token\":\"{s}\"}}", .{token});
+
+    try expectEqual(@as(u16, 410), (try h.post("/op/counter.create/commit", "", "k1", "{\"commit_token\":\"ct_nope\"}")).status);
+    try expectEqual(@as(u16, 400), (try h.post("/op/counter.create/commit", "", "k1", "{}")).status);
+    try expectEqual(@as(u16, 400), (try h.post("/op/counter.create/commit", "", "k2", body)).status);
+    try expectEqual(@as(u16, 428), (try h.post("/op/counter.create/commit", "", null, body)).status);
+    try expectEqual(@as(u16, 400), (try h.post("/op/counter.bump/commit", "", "k1", body)).status);
+    try expectEqual(@as(u16, 200), (try h.post("/op/counter.create/commit", "", "k1", body)).status);
+}
+
+test "idempotency: replay with the same body, 422 with a different one" {
+    var h = try counter_app.Harness.init();
+    defer h.deinit();
+    const first = try h.post("/op/counter.create", "", "k1", "{}");
+    try std.testing.expect(!first.replayed);
+    const second = try h.post("/op/counter.create", "", "k1", "{}");
+    try std.testing.expect(second.replayed);
+    try expectEqualStrings(first.env.get("trace").?.string, second.env.get("trace").?.string);
+    const other = try h.post("/op/counter.create", "", "k1", "{ }");
+    try expectEqual(@as(u16, 422), other.status);
+    try expectEqualStrings("idempotency_key_reused", other.env.get("error").?.object.get("code").?.string);
+    // The same key on another op is independent: no 422 reuse, the op runs (and 422s on its own).
+    const bump = try h.post("/op/counter.bump", "", "k1", "{\"id\":\"x\"}");
+    try expectEqualStrings("counter_not_found", bump.env.get("error").?.object.get("code").?.string);
+}
+
+test "domain errors are not stored for replay; undeclared writes are 500" {
+    var h = try counter_app.Harness.init();
+    defer h.deinit();
+    const miss = try h.post("/op/counter.bump", "", "k1", "{\"id\":\"ctr_missing\"}");
+    try expectEqual(@as(u16, 422), miss.status);
+    try std.testing.expect(!(try h.post("/op/counter.bump", "", "k1", "{\"id\":\"ctr_missing\"}")).replayed);
+
+    const s = try h.post("/op/counter.sneaky", "", null, "{}");
+    try expectEqual(@as(u16, 500), s.status);
+    try std.testing.expect(!s.env.get("error").?.object.get("retryable").?.bool);
 }

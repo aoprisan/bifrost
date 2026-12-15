@@ -3,6 +3,31 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-15: M3 store API. `Ctx.write(kind, value)` from the skeleton is replaced by
+  `read/list/insert/update/delete(T, ...)` (allowed: public names freeze when M3 ships).
+  Records are JSON in one `records(tbl, id, version, body)` table; the table name is a
+  type's `table` decl or its snake_case name, the id prefix its `id_prefix` decl or the
+  table's first three letters. Versions come from one store-wide counter so a delete +
+  re-create never looks unchanged. `list` reads are not re-checked at commit.
+- 2026-12-15: SQLite does its own file I/O through its VFS, outside `std.Io` (ground
+  rule 1). Accepted for now: simulation (M6) will use `:memory:`, which does no file I/O.
+  The amalgamation is compiled from the official zip (no translate-c dependency).
+- 2026-12-15: One request at a time touches the store: `Store.mutex` is held from the
+  idempotency lookup to COMMIT, and the handler runs inside `BEGIN IMMEDIATE`. Simple and
+  correct; revisit for throughput.
+- 2026-12-15: Plans: writes are buffered (reads see them), `reads` (table, id, version) and
+  `writes` are stored with the response data; commit re-checks every version (409
+  `plan_stale`, nothing applied), applies the writes verbatim and returns the planned
+  data. Tokens are single-use and live 5 minutes (410 `plan_expired`). A commit with a
+  different Idempotency-Key, or for another op's token, is 400 `invalid_input`.
+- 2026-12-15: Idempotency rows are kept per (op, key) for successful calls of
+  `key_required` ops only, including successful commits (so a live retry after
+  plan+commit replays the commit). Domain errors and 5xx are not stored: retrying them
+  runs the op again, which is safe because nothing was applied. The body is compared by
+  SHA-256 of its raw bytes, so re-serialised JSON counts as a different body.
+- 2026-12-15: The invoicing example gained `customer.create` and a real
+  `customer.search` (case-insensitive substring of name or VAT code, max 20); both are
+  provisional until the reference-app spec is available.
 - 2026-12-15: M2 extends the op declaration with optional `.paths` (per error, a JSON
   Pointer into Input, checked at comptime) so domain problems carry `path` as in the
   contract example. `.next` entries may be one hint or a tuple of hints. `routes()`

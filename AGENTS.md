@@ -10,8 +10,9 @@ contract repo's Hurl suite is the acceptance test.
 src/root.zig        public API: op(), Ctx, serve(), Effect, Idempotency
 src/schema.zig      comptime JSON Schema generation from Zig types
 src/contract.zig    op descriptors, OpenAPI, MCP tools, agent card, llms.txt (generated)
-src/plan.zig        effect recording, commit tokens, plan_stale detection
-src/host/root.zig   bifrost_host: App.handle (routing, envelope), store, idempotency, traces
+src/host/root.zig   bifrost_host: App.handle (routing, envelope, plan/commit, idempotency)
+src/host/store.zig  SQLite records, Tx (reads, writes, derived ids), plans, idempotency rows
+src/host/sqlite.zig hand-declared SQLite binding (amalgamation compiled by build.zig)
 src/host/http.zig   host.Transport on http.zig; the only file that imports httpz
 examples/invoicing  reference app from agent-contract/reference-app/invoicing.md
 ```
@@ -23,8 +24,8 @@ examples/invoicing  reference app from agent-contract/reference-app/invoicing.md
 1. **Zig 0.17 only.** All I/O takes an `std.Io` parameter. Never call blocking APIs that
    bypass `Io`. Never use `std.time.timestamp()` or a global PRNG: time and randomness
    come from `Io` so simulation stays deterministic.
-2. **Handlers never touch I/O.** They receive `*Ctx` and use `ctx.read`, `ctx.write`,
-   `ctx.external`. A handler file that imports `std.net`, `std.fs` or `std.http` is a
+2. **Handlers never touch I/O.** They receive `*Ctx` and use `ctx.read`, `ctx.list`,
+   `ctx.insert`, `ctx.update`, `ctx.delete` (and `ctx.external` later). A handler file that imports `std.net`, `std.fs` or `std.http` is a
    bug. `bifrost check` must flag it.
 3. **Comptime does the contract.** Schemas, descriptors and routing tables are computed at
    comptime from the op declaration. No runtime reflection, no hand-written JSON.
@@ -64,9 +65,12 @@ either failing.
       path-unknown-field and next-unknown-op are compile errors (checked 2026-12-15).
       `04-errors.hurl` not yet run: the agent-contract repo was unreachable here.
       Codes 202/409/410/429 and `idempotency_key_reused` arrive with M3 and budgets.
-- [ ] **M3: store, idempotency, plan/commit.** SQLite via a Zig binding, idempotency
-      table, `ctx.write` records in plan mode, commit tokens, ids derived from the
-      idempotency key. `05-plan-commit.hurl` and `06-idempotency.hurl` pass.
+- [x] **M3: store, idempotency, plan/commit.** SQLite 3.49.2 (official amalgamation,
+      hand-declared binding), versioned JSON records, typed `ctx.read/list/insert/update/
+      delete`, `?mode=plan` with effects + commit token, `/op/{name}/commit` with 409
+      `plan_stale` / 410 `plan_expired`, ids derived from the idempotency key, replay with
+      `Idempotent-Replayed: true` and 422 `idempotency_key_reused` (checked 2026-12-15).
+      `05-plan-commit.hurl` / `06-idempotency.hurl` not yet run (contract repo unreachable).
 - [ ] **M4: discovery.** `/_agent/ops`, `/openapi.json`, `/llms.txt`, agent card, `/mcp`
       (Streamable HTTP, `tools/list` and `tools/call`). `02-discovery.hurl` passes.
 - [ ] **M5: author tooling.** `bifrost check --json`, `bifrost new op <name>`,

@@ -88,7 +88,7 @@ pub const Db = struct {
     }
 
     fn fail(db: Db, sql: []const u8) Error {
-        log.warn("{s} (in: {s})", .{ sqlite3_errmsg(db.handle), sql });
+        log.debug("{s} (in: {s})", .{ sqlite3_errmsg(db.handle), sql });
         return error.SqliteFailed;
     }
 };

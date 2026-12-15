@@ -4,3 +4,5 @@ zig-out/
 .example.pid
 *.sqlite
 zig-pkg/
+*.sqlite-wal
+*.sqlite-shm

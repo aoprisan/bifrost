@@ -1,0 +1,360 @@
+//! The record store, per-call transactions (`Tx`), plans and idempotency records,
+//! all in one SQLite database.
+//!
+//! Records are JSON documents keyed by (table, id). Every change stamps the record with
+//! a fresh store-wide version, so a plan can detect any change to what it read (even a
+//! delete followed by a re-create) and commit can answer `plan_stale`.
+
+const std = @import("std");
+const sqlite = @import("sqlite.zig");
+const root = @import("root.zig");
+
+pub const Error = error{ StoreFailed, OutOfMemory };
+
+const schema =
+    \\CREATE TABLE IF NOT EXISTS records (
+    \\  tbl TEXT NOT NULL, id TEXT NOT NULL, version INTEGER NOT NULL, body TEXT NOT NULL,
+    \\  PRIMARY KEY (tbl, id)) WITHOUT ROWID;
+    \\CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID;
+    \\INSERT OR IGNORE INTO meta VALUES ('version', 0);
+    \\CREATE TABLE IF NOT EXISTS plans (
+    \\  token TEXT PRIMARY KEY, op TEXT NOT NULL, idem_key TEXT NOT NULL, input_hash TEXT NOT NULL,
+    \\  reads TEXT NOT NULL, writes TEXT NOT NULL, data TEXT NOT NULL,
+    \\  expires_ns INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);
+    \\CREATE TABLE IF NOT EXISTS idempotency (
+    \\  op TEXT NOT NULL, idem_key TEXT NOT NULL, input_hash TEXT NOT NULL,
+    \\  status INTEGER NOT NULL, response TEXT NOT NULL,
+    \\  PRIMARY KEY (op, idem_key)) WITHOUT ROWID;
+;
+
+/// The application's database. Calls are serialised by `mutex`: one request runs its
+/// handler inside one SQLite transaction at a time.
+pub const Store = struct {
+    db: sqlite.Db,
+    mutex: std.Io.Mutex = .init,
+
+    /// Open or create the database at `path` (`":memory:"` for tests) and its tables.
+    pub fn open(path: [:0]const u8) Error!Store {
+        const db = sqlite.Db.open(path) catch return error.StoreFailed;
+        errdefer db.close();
+        db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;") catch return error.StoreFailed;
+        db.exec(schema) catch return error.StoreFailed;
+        return .{ .db = db };
+    }
+
+    pub fn close(s: *Store) void {
+        s.db.close();
+    }
+
+    pub fn begin(s: *Store) Error!void {
+        s.db.exec("BEGIN IMMEDIATE") catch return error.StoreFailed;
+    }
+
+    pub fn commit(s: *Store) Error!void {
+        s.db.exec("COMMIT") catch return error.StoreFailed;
+    }
+
+    pub fn rollback(s: *Store) void {
+        s.db.exec("ROLLBACK") catch {};
+    }
+
+    /// Current version of a record, 0 when absent.
+    pub fn version(s: *Store, table: []const u8, id: []const u8) Error!i64 {
+        var st = s.db.prepare("SELECT version FROM records WHERE tbl = ? AND id = ?") catch return error.StoreFailed;
+        defer st.deinit();
+        st.bindAll(.{ table, id }) catch return error.StoreFailed;
+        return if (st.step() catch return error.StoreFailed) st.int(0) else 0;
+    }
+
+    fn load(s: *Store, arena: std.mem.Allocator, table: []const u8, id: []const u8) Error!?Loaded {
+        var st = s.db.prepare("SELECT version, body FROM records WHERE tbl = ? AND id = ?") catch return error.StoreFailed;
+        defer st.deinit();
+        st.bindAll(.{ table, id }) catch return error.StoreFailed;
+        if (!(st.step() catch return error.StoreFailed)) return null;
+        return .{ .version = st.int(0), .body = (try st.text(arena, 1)) orelse "" };
+    }
+
+    fn list(s: *Store, arena: std.mem.Allocator, table: []const u8, limit: usize) Error![]const []const u8 {
+        var st = s.db.prepare("SELECT body FROM records WHERE tbl = ? ORDER BY id LIMIT ?") catch return error.StoreFailed;
+        defer st.deinit();
+        st.bindAll(.{ table, limit }) catch return error.StoreFailed;
+        var out: std.ArrayList([]const u8) = .empty;
+        while (st.step() catch return error.StoreFailed) try out.append(arena, (try st.text(arena, 0)) orelse "");
+        return out.items;
+    }
+
+    fn nextVersion(s: *Store) Error!i64 {
+        s.db.run("UPDATE meta SET v = v + 1 WHERE k = 'version'", .{}) catch return error.StoreFailed;
+        var st = s.db.prepare("SELECT v FROM meta WHERE k = 'version'") catch return error.StoreFailed;
+        defer st.deinit();
+        _ = st.step() catch return error.StoreFailed;
+        return st.int(0);
+    }
+
+    /// Apply one write. Inserting an existing id or changing a missing one is
+    /// `error.StoreFailed`; `Tx` checks both first so handlers see them as reads.
+    pub fn apply(s: *Store, w: Write) Error!void {
+        const v = try s.nextVersion();
+        const sql = switch (w.kind) {
+            .insert => "INSERT INTO records (tbl, id, version, body) VALUES (?1, ?2, ?3, ?4)",
+            .update => "UPDATE records SET version = ?3, body = ?4 WHERE tbl = ?1 AND id = ?2",
+            .delete => "DELETE FROM records WHERE tbl = ?1 AND id = ?2 AND ?3 >= 0 AND ?4 IS NOT NULL",
+        };
+        s.db.run(sql, .{ w.table, w.id, v, w.body orelse "" }) catch return error.StoreFailed;
+        if (s.db.changes() != 1) return error.StoreFailed;
+    }
+
+    // ---- plans ----
+
+    pub const Plan = struct {
+        op: []const u8,
+        idem_key: []const u8,
+        input_hash: []const u8,
+        reads: []const Read,
+        writes: []const Write,
+        data: []const u8,
+        expires_ns: i64,
+        used: bool,
+    };
+
+    pub fn savePlan(s: *Store, arena: std.mem.Allocator, token: []const u8, p: Plan) Error!void {
+        const reads = try std.json.Stringify.valueAlloc(arena, p.reads, .{});
+        const writes = try std.json.Stringify.valueAlloc(arena, p.writes, .{});
+        s.db.run("INSERT INTO plans (token, op, idem_key, input_hash, reads, writes, data, expires_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", .{
+            token, p.op, p.idem_key, p.input_hash, reads, writes, p.data, p.expires_ns,
+        }) catch return error.StoreFailed;
+    }
+
+    pub fn loadPlan(s: *Store, arena: std.mem.Allocator, token: []const u8) Error!?Plan {
+        var st = s.db.prepare("SELECT op, idem_key, input_hash, reads, writes, data, expires_ns, used FROM plans WHERE token = ?") catch return error.StoreFailed;
+        defer st.deinit();
+        st.bindAll(.{token}) catch return error.StoreFailed;
+        if (!(st.step() catch return error.StoreFailed)) return null;
+        const opts: std.json.ParseOptions = .{ .allocate = .alloc_always };
+        return .{
+            .op = (try st.text(arena, 0)).?,
+            .idem_key = (try st.text(arena, 1)).?,
+            .input_hash = (try st.text(arena, 2)).?,
+            .reads = std.json.parseFromSliceLeaky([]const Read, arena, (try st.text(arena, 3)).?, opts) catch return error.StoreFailed,
+            .writes = std.json.parseFromSliceLeaky([]const Write, arena, (try st.text(arena, 4)).?, opts) catch return error.StoreFailed,
+            .data = (try st.text(arena, 5)).?,
+            .expires_ns = st.int(6),
+            .used = st.int(7) != 0,
+        };
+    }
+
+    pub fn markPlanUsed(s: *Store, token: []const u8) Error!void {
+        s.db.run("UPDATE plans SET used = 1 WHERE token = ?", .{token}) catch return error.StoreFailed;
+    }
+
+    // ---- idempotency ----
+
+    pub const Remembered = struct { input_hash: []const u8, status: u16, response: []const u8 };
+
+    pub fn recall(s: *Store, arena: std.mem.Allocator, op: []const u8, key: []const u8) Error!?Remembered {
+        var st = s.db.prepare("SELECT input_hash, status, response FROM idempotency WHERE op = ? AND idem_key = ?") catch return error.StoreFailed;
+        defer st.deinit();
+        st.bindAll(.{ op, key }) catch return error.StoreFailed;
+        if (!(st.step() catch return error.StoreFailed)) return null;
+        return .{
+            .input_hash = (try st.text(arena, 0)).?,
+            .status = @intCast(st.int(1)),
+            .response = (try st.text(arena, 2)).?,
+        };
+    }
+
+    pub fn remember(s: *Store, op: []const u8, key: []const u8, r: Remembered) Error!void {
+        s.db.run("INSERT OR REPLACE INTO idempotency (op, idem_key, input_hash, status, response) VALUES (?, ?, ?, ?, ?)", .{
+            op, key, r.input_hash, r.status, r.response,
+        }) catch return error.StoreFailed;
+    }
+};
+
+const Loaded = struct { version: i64, body: []const u8 };
+
+/// A record version observed by a call; commit re-checks it.
+pub const Read = struct { table: []const u8, id: []const u8, version: i64 };
+
+pub const WriteKind = enum { insert, update, delete };
+
+/// One record change, as planned and as applied. `body` is the record's JSON (null for
+/// deletes).
+pub const Write = struct {
+    kind: WriteKind,
+    table: []const u8,
+    id: []const u8,
+    body: ?[]const u8 = null,
+};
+
+/// The store as one operation call sees it. In `.live` mode writes are applied at once
+/// (inside the request's SQLite transaction); in `.plan` mode they are only recorded.
+/// Either way reads see the call's own earlier writes.
+pub const Tx = struct {
+    store: *Store,
+    arena: std.mem.Allocator,
+    mode: root.Mode,
+    op: []const u8,
+    /// Seed for ids created by this call; the Idempotency-Key when there is one.
+    id_seed: []const u8,
+    reads: std.ArrayList(Read) = .empty,
+    writes: std.ArrayList(Write) = .empty,
+    seq: u32 = 0,
+
+    /// The JSON body of record `id` in `table`, or null when absent.
+    pub fn get(tx: *Tx, table: []const u8, id: []const u8) Error!?[]const u8 {
+        if (tx.pending(table, id)) |w| return if (w.kind == .delete) null else w.body;
+        const found = try tx.store.load(tx.arena, table, id);
+        try tx.noteRead(table, id, if (found) |f| f.version else 0);
+        return if (found) |f| f.body else null;
+    }
+
+    /// Up to `limit` record bodies of `table`, ordered by id. Committed records only;
+    /// list reads are not re-checked at commit (no phantom detection).
+    pub fn list(tx: *Tx, table: []const u8, limit: usize) Error![]const []const u8 {
+        return tx.store.list(tx.arena, table, limit);
+    }
+
+    /// A new id for `table`, the same on every call with the same op, idempotency key
+    /// and sequence of inserts (so a plan and its commit agree): `{prefix}_{16 hex}`.
+    pub fn newId(tx: *Tx, prefix: []const u8) Error![]const u8 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update(tx.op);
+        h.update(&.{0});
+        h.update(tx.id_seed);
+        h.update(&.{0});
+        h.update(std.mem.asBytes(&std.mem.nativeToLittle(u32, tx.seq)));
+        tx.seq += 1;
+        const digest = h.finalResult();
+        return std.fmt.allocPrint(tx.arena, "{s}_{x}", .{ prefix, digest[0..8] });
+    }
+
+    /// Insert a record. Error.Conflict when the id already exists.
+    pub fn insert(tx: *Tx, table: []const u8, id: []const u8, body: []const u8) (Error || error{Conflict})!void {
+        if (try tx.get(table, id) != null) return error.Conflict;
+        try tx.record(.{ .kind = .insert, .table = table, .id = id, .body = body });
+    }
+
+    /// Replace a record's body. Error.NotFound when it does not exist.
+    pub fn update(tx: *Tx, table: []const u8, id: []const u8, body: []const u8) (Error || error{NotFound})!void {
+        if (try tx.get(table, id) == null) return error.NotFound;
+        try tx.record(.{ .kind = .update, .table = table, .id = id, .body = body });
+    }
+
+    /// Delete a record. Error.NotFound when it does not exist.
+    pub fn delete(tx: *Tx, table: []const u8, id: []const u8) (Error || error{NotFound})!void {
+        if (try tx.get(table, id) == null) return error.NotFound;
+        try tx.record(.{ .kind = .delete, .table = table, .id = id });
+    }
+
+    /// Effects as shown to a caller: `insert invoice inv_…`.
+    pub fn effects(tx: *const Tx) Error![]const root.Effect {
+        const out = try tx.arena.alloc(root.Effect, tx.writes.items.len);
+        for (tx.writes.items, out) |w, *e| e.* = .{
+            .kind = switch (w.kind) {
+                .insert => .insert,
+                .update => .update,
+                .delete => .delete,
+            },
+            .target = w.table,
+            .summary = try std.fmt.allocPrint(tx.arena, "{s} {s} {s}", .{ @tagName(w.kind), w.table, w.id }),
+        };
+        return out;
+    }
+
+    fn record(tx: *Tx, w: Write) Error!void {
+        if (tx.mode == .live) try tx.store.apply(w);
+        try tx.writes.append(tx.arena, w);
+    }
+
+    fn pending(tx: *const Tx, table: []const u8, id: []const u8) ?Write {
+        var i = tx.writes.items.len;
+        while (i > 0) {
+            i -= 1;
+            const w = tx.writes.items[i];
+            if (std.mem.eql(u8, w.table, table) and std.mem.eql(u8, w.id, id)) return w;
+        }
+        return null;
+    }
+
+    fn noteRead(tx: *Tx, table: []const u8, id: []const u8, version: i64) Error!void {
+        for (tx.reads.items) |r| {
+            if (std.mem.eql(u8, r.table, table) and std.mem.eql(u8, r.id, id)) return;
+        }
+        try tx.reads.append(tx.arena, .{ .table = table, .id = id, .version = version });
+    }
+};
+
+/// Lowercase hex SHA-256 of `bytes`.
+pub fn hashHex(arena: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}![]const u8 {
+    var d: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &d, .{});
+    return std.fmt.allocPrint(arena, "{x}", .{&d});
+}
+
+const testing = std.testing;
+
+test "Tx: live writes apply, plan writes do not, both see their own writes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try Store.open(":memory:");
+    defer store.close();
+
+    var plan: Tx = .{ .store = &store, .arena = arena, .mode = .plan, .op = "a.b", .id_seed = "k" };
+    const id = try plan.newId("inv");
+    try plan.insert("invoice", id, "{\"n\":1}");
+    try testing.expectEqualStrings("{\"n\":1}", (try plan.get("invoice", id)).?);
+    try testing.expectEqual(@as(i64, 0), try store.version("invoice", id));
+    try testing.expectEqualStrings("insert", @tagName((try plan.effects())[0].kind));
+
+    var live: Tx = .{ .store = &store, .arena = arena, .mode = .live, .op = "a.b", .id_seed = "k" };
+    const id2 = try live.newId("inv");
+    try testing.expectEqualStrings(id, id2);
+    try live.insert("invoice", id2, "{\"n\":1}");
+    try testing.expect(try store.version("invoice", id) > 0);
+    try testing.expectError(error.Conflict, live.insert("invoice", id2, "{}"));
+    try live.update("invoice", id2, "{\"n\":2}");
+    try testing.expectEqualStrings("{\"n\":2}", (try live.get("invoice", id2)).?);
+    try live.delete("invoice", id2);
+    try testing.expectEqual(@as(?[]const u8, null), try live.get("invoice", id2));
+    try testing.expectError(error.NotFound, live.update("invoice", id2, "{}"));
+}
+
+test "versions never repeat across delete and re-create" {
+    var store = try Store.open(":memory:");
+    defer store.close();
+    try store.apply(.{ .kind = .insert, .table = "t", .id = "x", .body = "{}" });
+    const v1 = try store.version("t", "x");
+    try store.apply(.{ .kind = .delete, .table = "t", .id = "x" });
+    try store.apply(.{ .kind = .insert, .table = "t", .id = "x", .body = "{}" });
+    try testing.expect(try store.version("t", "x") != v1);
+}
+
+test "plans and idempotency records round-trip" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try Store.open(":memory:");
+    defer store.close();
+
+    try store.savePlan(arena, "ct_1", .{
+        .op = "a.b",
+        .idem_key = "k",
+        .input_hash = "h",
+        .reads = &.{.{ .table = "t", .id = "x", .version = 0 }},
+        .writes = &.{.{ .kind = .insert, .table = "t", .id = "x", .body = "{}" }},
+        .data = "{\"ok\":1}",
+        .expires_ns = 42,
+        .used = false,
+    });
+    const p = (try store.loadPlan(arena, "ct_1")).?;
+    try testing.expectEqualStrings("x", p.writes[0].id);
+    try testing.expectEqual(@as(i64, 0), p.reads[0].version);
+    try testing.expect(!p.used);
+    try store.markPlanUsed("ct_1");
+    try testing.expect((try store.loadPlan(arena, "ct_1")).?.used);
+
+    try store.remember("a.b", "k", .{ .input_hash = "h", .status = 200, .response = "{}" });
+    try testing.expectEqual(@as(u16, 200), (try store.recall(arena, "a.b", "k")).?.status);
+    try testing.expect(try store.recall(arena, "a.b", "other") == null);
+}

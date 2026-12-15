@@ -28,6 +28,7 @@ const Adapter = struct {
         const out = self.app.handle(req.arena, toHost(req));
         res.status = out.status;
         res.header("Content-Type", out.content_type);
+        if (out.replayed) res.header("Idempotent-Replayed", "true");
         res.body = out.body;
     }
 };
@@ -53,7 +54,8 @@ test "adapter maps an http.zig request through App.handle" {
             return .{ .ok = .{ .data = if (c.idempotency_key) |k| (std.fmt.allocPrint(c.arena, "\"{s}\"", .{k}) catch "null") else "null" } };
         }
     }.call }};
-    var store: host.Store = .{};
+    var store = try host.Store.open(":memory:");
+    defer store.close();
     const app: host.App = .{ .io = testing.io, .routes = &routes, .store = &store };
     var adapter: Adapter = .{ .app = &app };
 
