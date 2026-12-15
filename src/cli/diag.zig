@@ -183,8 +183,10 @@ pub fn parseTestOutput(arena: std.mem.Allocator, out_text: []const u8, exited_ok
     var cached: u32 = 0;
     while (lines.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");
-        if (std.mem.startsWith(u8, line, "error: '") and std.mem.endsWith(u8, line, "' failed:")) {
-            const name = line["error: '".len .. line.len - "' failed:".len];
+        const crashed = std.mem.indexOf(u8, line, "' terminated with signal ");
+        if (std.mem.startsWith(u8, line, "error: '") and (std.mem.endsWith(u8, line, "' failed:") or crashed != null)) {
+            const end = crashed orelse line.len - "' failed:".len;
+            const name = line["error: '".len..end];
             try events.append(arena, .{ .fail = .{ .@"test" = name, .message = "" } });
             current = events.items.len - 1;
             continue;
@@ -194,7 +196,8 @@ pub fn parseTestOutput(arena: std.mem.Allocator, out_text: []const u8, exited_ok
             if (line.len > 0 and (line[0] == ' ' or line[0] == '\t')) {
                 var f = &events.items[i].fail;
                 if (f.message.len == 0) {
-                    f.message = t;
+                    // A crash reads "thread 5304 panic: ..."; the thread id is noise.
+                    f.message = if (std.mem.startsWith(u8, t, "thread ")) if (std.mem.indexOf(u8, t, " panic: ")) |p| t[p + 1 ..] else t else t;
                 } else if (f.file == null and std.mem.indexOf(u8, t, " in test.") != null) {
                     if (parseTraceLoc(t)) |loc| {
                         f.file = loc.file;
@@ -219,6 +222,9 @@ pub fn parseTestOutput(arena: std.mem.Allocator, out_text: []const u8, exited_ok
     }
     var final = summary orelse TestEvent{ .summary = .{ .passed = tree_passed, .failed = 0, .skipped = 0, .total = tree_total, .ok = exited_ok } };
     final.summary.cached = cached;
+    // Crashed tests are neither passed nor skipped; count them as failed.
+    const accounted = final.summary.passed + final.summary.skipped;
+    if (final.summary.total > accounted) final.summary.failed = @max(final.summary.failed, final.summary.total - accounted);
     try events.append(arena, final);
     return events.items;
 }
@@ -340,6 +346,23 @@ test "parseTestOutput: failures with location and the summary" {
     try testing.expectEqual(@as(u32, 1), s.failed);
     try testing.expectEqual(@as(u32, 1), s.skipped);
     try testing.expect(!s.ok);
+}
+
+test "parseTestOutput: a crashed test" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const text =
+        \\error: 'root.test.sim: expires' terminated with signal ABRT with stderr:
+        \\       thread 5304 panic: attempt to use null value
+        \\       /w/src/root.zig:955:60: 0x1337220 in test.sim: expires (root.zig)
+        \\+- run test 25 pass, 2 crash (27 total)
+    ;
+    const evs = try parseTestOutput(arena_state.allocator(), text, false);
+    try testing.expectEqualStrings("root.test.sim: expires", evs[0].fail.@"test");
+    try testing.expectEqualStrings("panic: attempt to use null value", evs[0].fail.message);
+    try testing.expectEqual(@as(?u32, 955), evs[0].fail.line);
+    try testing.expectEqual(@as(u32, 2), evs[1].summary.failed);
+    try testing.expectEqual(@as(u32, 27), evs[1].summary.total);
 }
 
 test "parseTestOutput: all-pass tree with cached binaries" {
