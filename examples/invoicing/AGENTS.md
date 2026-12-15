@@ -28,6 +28,10 @@ Reference invoicing app for the agent contract: customers and draft invoices, am
   `handler-io`; a second `bf.op` in one file is rule `one-op-per-file`.
 - Any effect other than `.read` needs `.idempotency = .key_required`
   (rule `idempotency-required`).
+- Output and record fields holding text from users or third parties are
+  `bf.Untrusted([]const u8)`, sent as `{"untrusted": ...}`; set them with
+  `bf.untrusted(text)` and read `.value`. Not allowed in `Input`
+  (rule `untrusted-in-input`).
 - `.next` hints must name declared errors and served ops; `.paths` must point into
   the input (rules `next-unknown-error`, `next-unknown-op`, `path-unknown-field`).
 - A breaking change to a published op needs `.breaking = "why"` in its declaration,
