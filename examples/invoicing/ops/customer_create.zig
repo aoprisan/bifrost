@@ -14,6 +14,6 @@ pub const Op = bf.op(.{
 });
 
 pub fn handle(ctx: *bf.Ctx, in: Op.Input) Op.Result {
-    const id = try ctx.insert(m.Customer, .{ .name = in.name, .vat_code = in.vat_code, .currency = in.currency });
+    const id = try ctx.insert(m.Customer, .{ .name = bf.untrusted(in.name), .vat_code = in.vat_code, .currency = in.currency });
     return .{ .customer_id = id };
 }

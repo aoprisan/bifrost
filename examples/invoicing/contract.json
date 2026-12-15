@@ -94,7 +94,17 @@
                   "type": "string"
                 },
                 "name": {
-                  "type": "string"
+                  "type": "object",
+                  "properties": {
+                    "untrusted": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "untrusted"
+                  ],
+                  "additionalProperties": false,
+                  "x-untrusted": true
                 },
                 "vat_code": {
                   "anyOf": [
