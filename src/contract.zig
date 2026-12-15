@@ -214,14 +214,16 @@ pub fn agentsMd(arena: std.mem.Allocator, comptime ops: anytype, info: host.Info
         \\  `pub fn handle(ctx: *bf.Ctx, in: Op.Input) Op.Result`, registered in `ops.zig`.
         \\  `bifrost new op <name>` creates the file, a plan-mode test and a replay fixture.
         \\- Handlers reach data only through `ctx` (`read`, `list`, `insert`, `update`,
-        \\  `delete`) and allocate from `ctx.arena`. Importing `std.net`, `std.fs`, `std.http`
-        \\  or `std.process` in an op file is rule `handler-io`.
+        \\  `delete`) and allocate from `ctx.arena`. Importing `std.net`, `std.fs`, `std.http`,
+        \\  `std.process`, `std.posix` or `std.Io.Dir`/`File`/`net` in an op file is rule
+        \\  `handler-io`; a second `bf.op` in one file is rule `one-op-per-file`.
         \\- Any effect other than `.read` needs `.idempotency = .key_required`
         \\  (rule `idempotency-required`).
         \\- `.next` hints must name declared errors and served ops; `.paths` must point into
         \\  the input (rules `next-unknown-error`, `next-unknown-op`, `path-unknown-field`).
         \\- A breaking change to a published op needs `.breaking = "why"` in its declaration,
-        \\  or `bifrost contract diff` fails.
+        \\  or `bifrost contract diff` fails; removing an op needs `--allow-removal`.
+        \\- Replay fixtures live in `fixtures/<op>.json` and run with `Harness.replay`.
         \\
         \\## Loop
         \\
@@ -236,6 +238,30 @@ pub fn agentsMd(arena: std.mem.Allocator, comptime ops: anytype, info: host.Info
     });
 }
 
+/// `existing` (an AGENTS.md, possibly empty) with the generated `section` in place of
+/// the text between the markers, or appended when there are no markers.
+pub fn spliceAgentsMd(arena: std.mem.Allocator, existing: []const u8, section: []const u8) ![]const u8 {
+    if (std.mem.indexOf(u8, existing, agents_md_begin)) |b| {
+        if (std.mem.indexOfPos(u8, existing, b, agents_md_end)) |e| {
+            var tail = existing[e + agents_md_end.len ..];
+            if (std.mem.startsWith(u8, tail, "\n")) tail = tail[1..];
+            return std.mem.concat(arena, u8, &.{ existing[0..b], section, tail });
+        }
+    }
+    if (existing.len == 0) return section;
+    const sep: []const u8 = if (std.mem.endsWith(u8, existing, "\n\n")) "" else if (std.mem.endsWith(u8, existing, "\n")) "\n" else "\n\n";
+    return std.mem.concat(arena, u8, &.{ existing, sep, section });
+}
+
+test spliceAgentsMd {
+    var a: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer a.deinit();
+    const section = agents_md_begin ++ "\nnew\n" ++ agents_md_end ++ "\n";
+    try std.testing.expectEqualStrings(section, try spliceAgentsMd(a.allocator(), "", section));
+    try std.testing.expectEqualStrings("# App\n\n" ++ section, try spliceAgentsMd(a.allocator(), "# App\n", section));
+    const old = "# App\n\n" ++ agents_md_begin ++ "\nold\n" ++ agents_md_end ++ "\n\nHand-written.\n";
+    try std.testing.expectEqualStrings("# App\n\n" ++ section ++ "\nHand-written.\n", try spliceAgentsMd(a.allocator(), old, section));
+}
 /// Per-op descriptors, in declaration order.
 pub fn descriptors(comptime ops: anytype) [ops.len]host.Descriptor {
     comptime {

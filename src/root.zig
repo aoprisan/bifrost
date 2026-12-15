@@ -272,7 +272,8 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, comptime ops: anytype, options:
 /// - none or `serve`: serve HTTP (see `serve`).
 /// - `contract`: print `{"ops":[descriptor...]}` (the `/_agent/ops` document) and exit;
 ///   input for `bifrost contract diff`.
-/// - `agents-md`: print the generated AGENTS.md section for this app and exit.
+/// - `agents-md [--write FILE]`: print the generated AGENTS.md section, or splice it into
+///   FILE between the `bifrost:begin`/`bifrost:end` markers (appending if absent).
 pub fn run(init: std.process.Init, comptime ops: anytype, options: host.ServeOptions) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const cmd: []const u8 = if (args.len > 1) args[1] else "serve";
@@ -282,10 +283,20 @@ pub fn run(init: std.process.Init, comptime ops: anytype, options: host.ServeOpt
         return out.writeStreamingAll(init.io, comptime "{\"ops\":[" ++ contract.joinedDescriptors(ops) ++ "]}\n");
     }
     if (std.mem.eql(u8, cmd, "agents-md")) {
-        const md = try contract.agentsMd(init.arena.allocator(), ops, options.info);
-        return out.writeStreamingAll(init.io, md);
+        const arena = init.arena.allocator();
+        const md = try contract.agentsMd(arena, ops, options.info);
+        if (args.len == 4 and std.mem.eql(u8, args[2], "--write")) {
+            const cwd = std.Io.Dir.cwd();
+            const existing = cwd.readFileAlloc(init.io, args[3], arena, .limited(4 << 20)) catch |e| switch (e) {
+                error.FileNotFound => "",
+                else => return e,
+            };
+            const spliced = try contract.spliceAgentsMd(arena, existing, md);
+            return cwd.writeFile(init.io, .{ .sub_path = args[3], .data = spliced });
+        }
+        if (args.len == 2) return out.writeStreamingAll(init.io, md);
     }
-    try std.Io.File.stderr().writeStreamingAll(init.io, "usage: <app> [serve | contract | agents-md]\n");
+    try std.Io.File.stderr().writeStreamingAll(init.io, "usage: <app> [serve | contract | agents-md [--write FILE]]\n");
     std.process.exit(2);
 }
 

@@ -7,9 +7,39 @@ default: check test
 check:
     zig build
     zig fmt --check build.zig src examples
+    ./zig-out/bin/bifrost check
+
+# The same diagnostics as JSON lines {"file","line","col","rule","message","fix"}
+check-json:
+    zig build
+    ./zig-out/bin/bifrost check --json
 
 test:
     zig build test --summary all
+
+test-json:
+    zig build
+    ./zig-out/bin/bifrost test --json
+
+# Regenerate the example's AGENTS.md section and contract snapshot
+agents-md:
+    zig build
+    ./zig-out/bin/invoicing agents-md --write examples/invoicing/AGENTS.md
+
+# Fail on breaking changes against the committed contract snapshot
+contract-diff:
+    zig build
+    ./zig-out/bin/invoicing contract > zig-out/contract.json
+    ./zig-out/bin/bifrost contract diff examples/invoicing/contract.json zig-out/contract.json
+
+# Accept the current contract as the new snapshot (after contract-diff passes)
+contract-snapshot:
+    zig build
+    ./zig-out/bin/invoicing contract | python3 -m json.tool --indent 2 > examples/invoicing/contract.json
+
+# Generated files must match the declarations
+drift: agents-md
+    git diff --exit-code examples/invoicing/AGENTS.md
 
 example:
     zig build run-example

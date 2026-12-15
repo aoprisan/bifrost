@@ -1,0 +1,244 @@
+{
+  "ops": [
+    {
+      "name": "customer.create",
+      "doc": "Create a customer. The currency is the one all their invoices must use.",
+      "effects": [
+        "write"
+      ],
+      "idempotency": "key_required",
+      "input": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "vat_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "currency": {
+            "type": "string",
+            "enum": [
+              "EUR",
+              "RON",
+              "USD"
+            ]
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "customer_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "customer_id"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [],
+      "http": {
+        "call": "POST /op/customer.create",
+        "plan": "POST /op/customer.create?mode=plan",
+        "commit": "POST /op/customer.create/commit",
+        "headers": {
+          "Idempotency-Key": "required"
+        }
+      },
+      "mcp": {
+        "tool": "customer.create",
+        "key_argument": "idempotency_key"
+      }
+    },
+    {
+      "name": "customer.search",
+      "doc": "Find customers whose name or VAT code contains the query (case-insensitive). Returns at most 20 matches.",
+      "effects": [
+        "read"
+      ],
+      "idempotency": "none",
+      "input": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "customers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "vat_code": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "currency": {
+                  "type": "string",
+                  "enum": [
+                    "EUR",
+                    "RON",
+                    "USD"
+                  ]
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "customers"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [],
+      "http": {
+        "call": "POST /op/customer.search",
+        "plan": "POST /op/customer.search?mode=plan"
+      },
+      "mcp": {
+        "tool": "customer.search"
+      }
+    },
+    {
+      "name": "invoice.create",
+      "doc": "Create a draft invoice for an existing customer. Amounts are integer cents.",
+      "effects": [
+        "write"
+      ],
+      "idempotency": "key_required",
+      "input": {
+        "type": "object",
+        "properties": {
+          "customer_id": {
+            "type": "string"
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "description": {
+                  "type": "string"
+                },
+                "amount_cents": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "description",
+                "amount_cents"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "currency": {
+            "type": "string",
+            "enum": [
+              "EUR",
+              "RON",
+              "USD"
+            ]
+          }
+        },
+        "required": [
+          "customer_id",
+          "lines"
+        ],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "invoice_id": {
+            "type": "string"
+          },
+          "total_cents": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "invoice_id",
+          "total_cents"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        {
+          "code": "customer_not_found",
+          "type": "urn:op:invoice.create:customer_not_found",
+          "title": "Customer not found",
+          "status": 422,
+          "path": "/customer_id",
+          "next": [
+            {
+              "op": "customer.search",
+              "why": "find the id by name or VAT code"
+            }
+          ]
+        },
+        {
+          "code": "currency_mismatch",
+          "type": "urn:op:invoice.create:currency_mismatch",
+          "title": "Currency mismatch",
+          "status": 422,
+          "path": "/currency",
+          "next": [
+            {
+              "op": "customer.search",
+              "why": "check the customer's currency"
+            }
+          ]
+        }
+      ],
+      "http": {
+        "call": "POST /op/invoice.create",
+        "plan": "POST /op/invoice.create?mode=plan",
+        "commit": "POST /op/invoice.create/commit",
+        "headers": {
+          "Idempotency-Key": "required"
+        }
+      },
+      "mcp": {
+        "tool": "invoice.create",
+        "key_argument": "idempotency_key"
+      }
+    }
+  ]
+}
