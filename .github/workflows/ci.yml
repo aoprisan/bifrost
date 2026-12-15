@@ -15,6 +15,10 @@ jobs:
       - uses: extractions/setup-just@v2
       - run: just check
       - run: just test
+      # galdr builds bifrost_host for these targets; catches target-specific
+      # errors such as pointer alignment on aarch64.
+      - name: cross-compile
+        run: for t in aarch64-linux-musl aarch64-macos x86_64-macos; do zig build -Dtarget=$t; done
 
   # Enable once milestone M1 serves HTTP.
   # conformance:

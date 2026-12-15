@@ -3,6 +3,10 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-15: `SQLITE_TRANSIENT` (the all-ones sentinel `(void*)-1`) and the `bind_text`
+  destructor parameter are `?*align(1) const fn`: on aarch64 function pointers need 4-byte
+  alignment, so `@ptrFromInt(maxInt(usize))` was a compile error there. CI cross-compiles
+  for aarch64-linux-musl, aarch64-macos and x86_64-macos (galdr ships those targets).
 - 2026-12-15: M4 op descriptor fields (the contract's op-descriptor schema was not
   available): `name, doc, effects, idempotency, cost?, input, output, errors[{code,
   type, title, status, path?, next}], http{call, plan, commit?, headers?}, mcp{tool,
