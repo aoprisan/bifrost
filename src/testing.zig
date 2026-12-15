@@ -90,6 +90,50 @@ pub fn Harness(comptime ops: anytype) type {
             return h.send(path, "", body, key);
         }
 
+        /// Run a replay fixture: a JSON document
+        /// `{"calls":[{"op","input","mode"?,"key"?,"expect":{"status","code"?,"replayed"?}}]}`.
+        /// `mode` is `live` (default), `plan`, or `commit` (commits the previous
+        /// call's plan with that call's key). `code` is the expected `error.code`, or
+        /// null for success. Fails with error.ReplayMismatch naming the call.
+        pub fn replay(h: *Self, fixture: []const u8) !void {
+            const doc = try std.json.parseFromSliceLeaky(std.json.Value, h.arena(), fixture, .{});
+            var last: ?Reply = null;
+            var last_key: ?[]const u8 = null;
+            for (doc.object.get("calls").?.array.items, 0..) |c, i| {
+                const o = c.object;
+                const name = o.get("op").?.string;
+                const key: ?[]const u8 = if (o.get("key")) |k| switch (k) {
+                    .string => |s| s,
+                    else => null,
+                } else null;
+                const mode = if (o.get("mode")) |m| m.string else "live";
+                const r = if (std.mem.eql(u8, mode, "commit"))
+                    try h.commit(name, last orelse return error.ReplayMismatch, last_key orelse return error.ReplayMismatch)
+                else
+                    try h.callRaw(name, try std.json.Stringify.valueAlloc(h.arena(), o.get("input") orelse std.json.Value{ .object = .empty }, .{}), .{
+                        .mode = if (std.mem.eql(u8, mode, "plan")) .plan else .live,
+                        .key = key,
+                    });
+                const expect = o.get("expect").?.object;
+                const want_status: u16 = @intCast(expect.get("status").?.integer);
+                const want_code: ?[]const u8 = if (expect.get("code")) |v| switch (v) {
+                    .string => |s| s,
+                    else => null,
+                } else null;
+                const code_ok = if (expect.get("code") == null) true else if (want_code) |w|
+                    (if (r.errorCode()) |got| std.mem.eql(u8, got, w) else false)
+                else
+                    r.errorCode() == null;
+                const replayed_ok = if (expect.get("replayed")) |v| v.bool == r.replayed else true;
+                if (r.status != want_status or !code_ok or !replayed_ok) {
+                    std.debug.print("replay call {d} ({s} {s}): expected status {d}, got {d}: {s}\n", .{ i, mode, name, want_status, r.status, r.body });
+                    return error.ReplayMismatch;
+                }
+                last = r;
+                last_key = key;
+            }
+        }
+
         /// Records stored, across all tables.
         pub fn recordCount(h: *Self) !usize {
             return h.store.recordCount();

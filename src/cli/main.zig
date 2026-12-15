@@ -2,12 +2,14 @@
 //!
 //!   bifrost check [--json] [--root DIR]   build, zig fmt --check, op-file lints
 //!   bifrost test  [--json] [--root DIR]   zig build test, failures as JSON lines
+//!   bifrost new op <name> [--app DIR]     scaffold an op, its tests and a fixture
 //!
 //! With `--json` every finding is one JSON line on stdout; the exit code is 0 when
 //! there are none and 1 otherwise. Without it the same findings print for a human.
 
 const std = @import("std");
 const diag = @import("diag.zig");
+const newop = @import("newop.zig");
 
 const Io = std.Io;
 
@@ -16,6 +18,8 @@ pub const usage =
     \\
     \\  check [--json] [--root DIR]    zig build, zig fmt --check and op-file rules
     \\  test  [--json] [--root DIR]    zig build test; failures and a summary
+    \\  new op <name> [--app DIR]      scaffold ops/<name>.zig, its tests and fixture;
+    \\                                 DIR holds ops.zig (found below . by default)
     \\
 ;
 
@@ -51,6 +55,13 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, cmd, "test")) {
             const c = parseCommon(rest_plain) catch break :blk usageExit(io);
             break :blk try runTests(io, arena, c);
+        }
+        if (std.mem.eql(u8, cmd, "new") and rest_plain.len >= 2 and std.mem.eql(u8, rest_plain[0], "op")) {
+            var app: ?[]const u8 = null;
+            if (rest_plain.len == 4 and std.mem.eql(u8, rest_plain[2], "--app")) {
+                app = rest_plain[3];
+            } else if (rest_plain.len != 2) break :blk usageExit(io);
+            break :blk try newOp(io, arena, rest_plain[1], app);
         }
         break :blk usageExit(io);
     };
@@ -139,6 +150,78 @@ pub fn check(io: Io, arena: std.mem.Allocator, c: Common) !u8 {
     return if (count == 0) 0 else 1;
 }
 
+/// `bifrost new op`: write the op file and fixture, register the import.
+pub fn newOp(io: Io, arena: std.mem.Allocator, name: []const u8, app_arg: ?[]const u8) !u8 {
+    const err = Io.File.stderr();
+    if (!newop.validName(name)) {
+        try err.writeStreamingAll(io, try std.fmt.allocPrint(arena, "bifrost: \"{s}\" is not a dotted lowercase op name such as invoice.void (rule op-name)\n", .{name}));
+        return 1;
+    }
+    const cwd = Io.Dir.cwd();
+    const app = app_arg orelse (try findApp(io, arena)) orelse {
+        try err.writeStreamingAll(io, "bifrost: no ops.zig containing \"" ++ newop.marker ++ "\" below this directory; pass --app DIR\n");
+        return 1;
+    };
+    const file_stem = try newop.stem(arena, name);
+    const registry = try std.fs.path.join(arena, &.{ app, "ops.zig" });
+    const op_path = try std.fmt.allocPrint(arena, "{s}/ops/{s}.zig", .{ app, file_stem });
+    const fixture_path = try std.fmt.allocPrint(arena, "{s}/fixtures/{s}.json", .{ app, file_stem });
+
+    if (cwd.access(io, op_path, .{})) |_| {
+        try err.writeStreamingAll(io, try std.fmt.allocPrint(arena, "bifrost: {s} already exists\n", .{op_path}));
+        return 1;
+    } else |_| {}
+    const ops_src = cwd.readFileAlloc(io, registry, arena, .limited(1 << 20)) catch {
+        try err.writeStreamingAll(io, try std.fmt.allocPrint(arena, "bifrost: cannot read {s}\n", .{registry}));
+        return 1;
+    };
+    const updated = newop.register(arena, ops_src, file_stem) catch |e| {
+        try err.writeStreamingAll(io, try std.fmt.allocPrint(arena, "bifrost: {s}: {s}\n", .{ registry, switch (e) {
+            error.NoMarker => "no line \"" ++ newop.marker ++ "\"",
+            error.AlreadyRegistered => "the op is already registered",
+            error.OutOfMemory => return e,
+        } }));
+        return 1;
+    };
+
+    try cwd.createDirPath(io, try std.fs.path.join(arena, &.{ app, "ops" }));
+    try cwd.createDirPath(io, try std.fs.path.join(arena, &.{ app, "fixtures" }));
+    try cwd.writeFile(io, .{ .sub_path = op_path, .data = try newop.opSource(arena, name, file_stem) });
+    try cwd.writeFile(io, .{ .sub_path = fixture_path, .data = try newop.fixtureSource(arena, name) });
+    try cwd.writeFile(io, .{ .sub_path = registry, .data = updated });
+
+    try Io.File.stdout().writeStreamingAll(io, try std.fmt.allocPrint(arena,
+        \\created {s}
+        \\created {s}
+        \\updated {s}
+        \\next: fill in .doc, .Input, .Output, .Errors and handle, then `bifrost check --json` and `bifrost test --json`
+        \\
+    , .{ op_path, fixture_path, registry }));
+    return 0;
+}
+
+/// The directory below cwd whose ops.zig carries the registry marker, if exactly one.
+fn findApp(io: Io, arena: std.mem.Allocator) !?[]const u8 {
+    var root = try Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
+    defer root.close(io);
+    var walker = try root.walkSelectively(arena);
+    defer walker.deinit();
+    var found: ?[]const u8 = null;
+    while (try walker.next(io)) |e| {
+        if (e.kind == .directory) {
+            if (!skipDir(e.basename)) try walker.enter(io, e);
+            continue;
+        }
+        if (e.kind != .file or !std.mem.eql(u8, e.basename, "ops.zig")) continue;
+        const src = try e.dir.readFileAlloc(io, e.basename, arena, .limited(1 << 20));
+        if (std.mem.indexOf(u8, src, newop.marker) == null) continue;
+        if (found != null) return null;
+        found = std.fs.path.dirname(e.path) orelse ".";
+        found = try arena.dupe(u8, found.?);
+    }
+    return found;
+}
+
 fn skipDir(name: []const u8) bool {
     return name.len == 0 or name[0] == '.' or std.mem.eql(u8, name, "zig-pkg") or std.mem.eql(u8, name, "zig-out");
 }
@@ -187,4 +270,5 @@ pub fn runTests(io: Io, arena: std.mem.Allocator, c: Common) !u8 {
 
 test {
     _ = diag;
+    _ = newop;
 }
