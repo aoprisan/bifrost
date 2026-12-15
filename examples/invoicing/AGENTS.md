@@ -32,7 +32,9 @@ Reference invoicing app for the agent contract: customers and draft invoices, am
   the input (rules `next-unknown-error`, `next-unknown-op`, `path-unknown-field`).
 - A breaking change to a published op needs `.breaking = "why"` in its declaration,
   or `bifrost contract diff` fails; removing an op needs `--allow-removal`.
-- Replay fixtures live in `fixtures/<op>.json` and run with `Harness.replay`.
+- Replay fixtures live in `fixtures/<op>.json` and run with `Harness.replay`. Traces
+  from a running app (`GET /_agent/trace/{id}`) go in `fixtures/traces/` and must
+  replay to the same decision with `Harness.replayTrace`.
 
 ## Loop
 

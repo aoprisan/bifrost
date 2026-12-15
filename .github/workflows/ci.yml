@@ -17,6 +17,7 @@ jobs:
       - run: just test
       - run: just check-json
       - run: just test-json
+      - run: just test-sim
       - run: just drift
       - run: just contract-diff
       # A freshly scaffolded op must build, pass its tests and its replay fixture.

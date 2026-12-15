@@ -223,7 +223,9 @@ pub fn agentsMd(arena: std.mem.Allocator, comptime ops: anytype, info: host.Info
         \\  the input (rules `next-unknown-error`, `next-unknown-op`, `path-unknown-field`).
         \\- A breaking change to a published op needs `.breaking = "why"` in its declaration,
         \\  or `bifrost contract diff` fails; removing an op needs `--allow-removal`.
-        \\- Replay fixtures live in `fixtures/<op>.json` and run with `Harness.replay`.
+        \\- Replay fixtures live in `fixtures/<op>.json` and run with `Harness.replay`. Traces
+        \\  from a running app (`GET /_agent/trace/{{id}}`) go in `fixtures/traces/` and must
+        \\  replay to the same decision with `Harness.replayTrace`.
         \\
         \\## Loop
         \\
@@ -319,7 +321,7 @@ pub fn build(gpa: std.mem.Allocator, comptime ops: anytype, info: host.Info, des
     if (info.description.len > 0) try w.print("> {s}\n\n", .{info.description});
     try w.writeAll("Call an operation with `POST /op/{name}` and a JSON body; add `?mode=plan` for a dry run " ++
         "and `Idempotency-Key` for any operation with side effects.\n\n## Operations\n\n" ++ lines ++
-        "\n## Discovery\n\n- [Op descriptors](/_agent/ops)\n- [OpenAPI](/openapi.json)\n- [MCP](/mcp): Streamable HTTP, one tool per operation\n" ++
+        "\n## Discovery\n\n- [Op descriptors](/_agent/ops)\n- [OpenAPI](/openapi.json)\n- [MCP](/mcp): Streamable HTTP, one tool per operation\n- Traces: `GET /_agent/trace/{id}` with the `trace` id of an operation call (input, reads, decision, effects)\n" ++
         "- [Agent card](/.well-known/agent-card.json)\n");
     const llms = try aw.toOwnedSlice();
 

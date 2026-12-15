@@ -1,7 +1,8 @@
 //! `bifrost`: the author-agent CLI (contract §10).
 //!
 //!   bifrost check [--json] [--root DIR]   build, zig fmt --check, op-file lints
-//!   bifrost test  [--json] [--root DIR]   zig build test, failures as JSON lines
+//!   bifrost test  [--json] [--root DIR] [--sim [--seed S] [--seeds N]]
+//!                                         zig build test, failures as JSON lines
 //!   bifrost new op <name> [--app DIR]     scaffold an op, its tests and a fixture
 //!   bifrost contract diff <old> <new> [--allow-removal]
 //!                                         classify contract changes; 1 if unacknowledged breaking
@@ -20,7 +21,10 @@ pub const usage =
     \\usage: bifrost <command> [options]
     \\
     \\  check [--json] [--root DIR]    zig build, zig fmt --check and op-file rules
-    \\  test  [--json] [--root DIR]    zig build test; failures and a summary
+    \\  test  [--json] [--root DIR] [--sim [--seed S] [--seeds N]]
+    \\                                 zig build test; failures and a summary. Tests run
+    \\                                 on a simulated Io; --sim reruns them on N seeds
+    \\                                 from S (default 8 from 1)
     \\  new op <name> [--app DIR]      scaffold ops/<name>.zig, its tests and fixture;
     \\                                 DIR holds ops.zig (found below . by default)
     \\  contract diff <old> <new> [--allow-removal]
@@ -29,17 +33,36 @@ pub const usage =
     \\
 ;
 
-const Common = struct { json: bool = false, root: []const u8 = "." };
+const Common = struct {
+    json: bool = false,
+    root: []const u8 = ".",
+    /// `test --sim`: run the suite once per simulation seed.
+    sim: bool = false,
+    first_seed: u64 = 1,
+    seeds: u32 = 8,
+};
 
-fn parseCommon(args: []const []const u8) !Common {
+fn parseCommon(args: []const []const u8, allow_sim: bool) !Common {
     var c: Common = .{};
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
+        const has_value = i + 1 < args.len;
         if (std.mem.eql(u8, args[i], "--json")) {
             c.json = true;
-        } else if (std.mem.eql(u8, args[i], "--root") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, args[i], "--root") and has_value) {
             i += 1;
             c.root = args[i];
+        } else if (allow_sim and std.mem.eql(u8, args[i], "--sim")) {
+            c.sim = true;
+        } else if (allow_sim and std.mem.eql(u8, args[i], "--seed") and has_value) {
+            i += 1;
+            c.first_seed = std.fmt.parseInt(u64, args[i], 10) catch return error.Usage;
+            c.sim = true;
+        } else if (allow_sim and std.mem.eql(u8, args[i], "--seeds") and has_value) {
+            i += 1;
+            c.seeds = std.fmt.parseInt(u32, args[i], 10) catch return error.Usage;
+            if (c.seeds == 0) return error.Usage;
+            c.sim = true;
         } else return error.Usage;
     }
     return c;
@@ -55,11 +78,11 @@ pub fn main(init: std.process.Init) !void {
 
     const code: u8 = blk: {
         if (std.mem.eql(u8, cmd, "check")) {
-            const c = parseCommon(rest_plain) catch break :blk usageExit(io);
+            const c = parseCommon(rest_plain, false) catch break :blk usageExit(io);
             break :blk try check(io, arena, c);
         }
         if (std.mem.eql(u8, cmd, "test")) {
-            const c = parseCommon(rest_plain) catch break :blk usageExit(io);
+            const c = parseCommon(rest_plain, true) catch break :blk usageExit(io);
             break :blk try runTests(io, arena, c);
         }
         if (std.mem.eql(u8, cmd, "new") and rest_plain.len >= 2 and std.mem.eql(u8, rest_plain[0], "op")) {
@@ -257,15 +280,29 @@ fn skipDir(name: []const u8) bool {
     return name.len == 0 or name[0] == '.' or std.mem.eql(u8, name, "zig-pkg") or std.mem.eql(u8, name, "zig-out");
 }
 
-/// `bifrost test`: run the unit tests and report failures. Returns the exit code.
+/// `bifrost test`: run the unit tests and report failures. With `--sim`, run them
+/// once per seed (`-Dsim-seed`), each line tagged with its seed. Returns the exit code.
 pub fn runTests(io: Io, arena: std.mem.Allocator, c: Common) !u8 {
+    if (!c.sim) return if (try runOnce(io, arena, c, null)) 0 else 1;
+    var all_ok = true;
+    var seed = c.first_seed;
+    while (seed < c.first_seed + c.seeds) : (seed += 1) {
+        if (!c.json) try Io.File.stdout().writeStreamingAll(io, try std.fmt.allocPrint(arena, "== sim seed {d}\n", .{seed}));
+        if (!try runOnce(io, arena, c, seed)) all_ok = false;
+    }
+    return if (all_ok) 0 else 1;
+}
+
+fn runOnce(io: Io, arena: std.mem.Allocator, c: Common, seed: ?u64) !bool {
     const out: Out = .{ .io = io, .arena = arena, .json = c.json };
-    const r = try zig(io, arena, c.root, &.{ "zig", "build", "test", "--summary", "all" });
+    const seed_arg = if (seed) |s| try std.fmt.allocPrint(arena, "-Dsim-seed={d}", .{s}) else "-Dsim-seed=0";
+    const r = try zig(io, arena, c.root, &.{ "zig", "build", "test", seed_arg, "--summary", "all" });
     const ok = r.term.success();
     if (!c.json) {
         try Io.File.stdout().writeStreamingAll(io, r.stderr);
-        return if (ok) 0 else 1;
+        return ok;
     }
+    const opts: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
     // A build that fails to compile reports diagnostics instead of test results.
     for (try diag.parseCompileErrors(arena, r.stderr)) |d| {
         try out.line(try std.json.Stringify.valueAlloc(arena, .{
@@ -276,7 +313,8 @@ pub fn runTests(io: Io, arena: std.mem.Allocator, c: Common) !u8 {
             .rule = d.rule,
             .message = d.message,
             .fix = d.fix,
-        }, .{}));
+            .seed = seed,
+        }, opts));
     }
     for (try diag.parseTestOutput(arena, r.stderr, ok)) |ev| switch (ev) {
         .fail => |f| try out.line(try std.json.Stringify.valueAlloc(arena, .{
@@ -285,7 +323,8 @@ pub fn runTests(io: Io, arena: std.mem.Allocator, c: Common) !u8 {
             .message = f.message,
             .file = f.file,
             .line = f.line,
-        }, .{})),
+            .seed = seed,
+        }, opts)),
         .summary => |s| try out.line(try std.json.Stringify.valueAlloc(arena, .{
             .event = "summary",
             .passed = s.passed,
@@ -294,9 +333,10 @@ pub fn runTests(io: Io, arena: std.mem.Allocator, c: Common) !u8 {
             .total = s.total,
             .cached = s.cached,
             .ok = s.ok,
-        }, .{})),
+            .seed = seed,
+        }, opts)),
     };
-    return if (ok) 0 else 1;
+    return ok;
 }
 
 test {

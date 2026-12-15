@@ -17,6 +17,11 @@ check-json:
 test:
     zig build test --summary all
 
+# The test suite on 8 simulation seeds
+test-sim:
+    zig build
+    ./zig-out/bin/bifrost test --json --sim --seeds 8
+
 test-json:
     zig build
     ./zig-out/bin/bifrost test --json
