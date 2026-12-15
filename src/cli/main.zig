@@ -3,6 +3,8 @@
 //!   bifrost check [--json] [--root DIR]   build, zig fmt --check, op-file lints
 //!   bifrost test  [--json] [--root DIR]   zig build test, failures as JSON lines
 //!   bifrost new op <name> [--app DIR]     scaffold an op, its tests and a fixture
+//!   bifrost contract diff <old> <new> [--allow-removal]
+//!                                         classify contract changes; 1 if unacknowledged breaking
 //!
 //! With `--json` every finding is one JSON line on stdout; the exit code is 0 when
 //! there are none and 1 otherwise. Without it the same findings print for a human.
@@ -10,6 +12,7 @@
 const std = @import("std");
 const diag = @import("diag.zig");
 const newop = @import("newop.zig");
+const contract_diff = @import("diff.zig");
 
 const Io = std.Io;
 
@@ -20,6 +23,9 @@ pub const usage =
     \\  test  [--json] [--root DIR]    zig build test; failures and a summary
     \\  new op <name> [--app DIR]      scaffold ops/<name>.zig, its tests and fixture;
     \\                                 DIR holds ops.zig (found below . by default)
+    \\  contract diff <old> <new> [--allow-removal]
+    \\                                 compare two `<app> contract` outputs; JSON lines;
+    \\                                 exit 1 on a breaking change not marked `.breaking`
     \\
 ;
 
@@ -62,6 +68,13 @@ pub fn main(init: std.process.Init) !void {
                 app = rest_plain[3];
             } else if (rest_plain.len != 2) break :blk usageExit(io);
             break :blk try newOp(io, arena, rest_plain[1], app);
+        }
+        if (std.mem.eql(u8, cmd, "contract") and rest_plain.len >= 3 and std.mem.eql(u8, rest_plain[0], "diff")) {
+            var opts: contract_diff.Options = .{};
+            for (rest_plain[3..]) |a| {
+                if (std.mem.eql(u8, a, "--allow-removal")) opts.allow_removal = true else break :blk usageExit(io);
+            }
+            break :blk try contractDiff(io, arena, rest_plain[1], rest_plain[2], opts);
         }
         break :blk usageExit(io);
     };
@@ -200,6 +213,24 @@ pub fn newOp(io: Io, arena: std.mem.Allocator, name: []const u8, app_arg: ?[]con
     return 0;
 }
 
+/// `bifrost contract diff`: one JSON line per change; exit 1 when any breaking
+/// change is unacknowledged.
+pub fn contractDiff(io: Io, arena: std.mem.Allocator, old_path: []const u8, new_path: []const u8, opts: contract_diff.Options) !u8 {
+    const cwd = Io.Dir.cwd();
+    const old = try cwd.readFileAlloc(io, old_path, arena, .limited(16 << 20));
+    const new = try cwd.readFileAlloc(io, new_path, arena, .limited(16 << 20));
+    const changes = contract_diff.diff(arena, old, new, opts) catch |e| {
+        try Io.File.stderr().writeStreamingAll(io, try std.fmt.allocPrint(arena, "bifrost: cannot compare contracts ({s}); both files must be `<app> contract` output\n", .{@errorName(e)}));
+        return 2;
+    };
+    var failing = false;
+    for (changes) |ch| {
+        try Io.File.stdout().writeStreamingAll(io, try std.fmt.allocPrint(arena, "{s}\n", .{try std.json.Stringify.valueAlloc(arena, ch, .{})}));
+        if (ch.breaking and !ch.acknowledged) failing = true;
+    }
+    return if (failing) 1 else 0;
+}
+
 /// The directory below cwd whose ops.zig carries the registry marker, if exactly one.
 fn findApp(io: Io, arena: std.mem.Allocator) !?[]const u8 {
     var root = try Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
@@ -271,4 +302,5 @@ pub fn runTests(io: Io, arena: std.mem.Allocator, c: Common) !u8 {
 test {
     _ = diag;
     _ = newop;
+    _ = contract_diff;
 }
