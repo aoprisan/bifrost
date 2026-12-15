@@ -3,6 +3,9 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-15: `minimum_zig_version` lowered to 0.17.0, and CI runs on both 0.17.0 and
+  0.17.1. galdr follows roc-platform-template-zig, which pins 0.17.0; bifrost builds and
+  its tests pass unchanged there, so 0.17.1 was a stricter floor than needed.
 - 2026-12-15: `SQLITE_TRANSIENT` (the all-ones sentinel `(void*)-1`) and the `bind_text`
   destructor parameter are `?*align(1) const fn`: on aarch64 function pointers need 4-byte
   alignment, so `@ptrFromInt(maxInt(usize))` was a compile error there. CI cross-compiles

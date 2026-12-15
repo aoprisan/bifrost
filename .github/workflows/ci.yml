@@ -7,11 +7,15 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # The minimum (build.zig.zon) and the latest 0.17 patch release.
+        zig: [0.17.0, 0.17.1]
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.1
+          version: ${{ matrix.zig }}
       - uses: extractions/setup-just@v2
       - run: just check
       - run: just test
