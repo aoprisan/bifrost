@@ -160,9 +160,26 @@ pub fn Harness(comptime ops: anytype) type {
             return h.store.recordCount();
         }
 
+        /// The recorded trace of a reply (`GET /_agent/trace/{id}`), or null when
+        /// none was kept (only operation calls are recorded).
+        pub fn trace(h: *Self, r: Reply) !?Reply {
+            const id = r.envelope.get("trace").?.string;
+            const t = try h.get(try std.fmt.allocPrint(h.arena(), "/_agent/trace/{s}", .{id}));
+            return if (t.status == 200) t else null;
+        }
+
+        /// `GET path` (discovery documents and traces).
+        pub fn get(h: *Self, path: []const u8) !Reply {
+            return h.request(.GET, path, "", "", null);
+        }
+
         fn send(h: *Self, path: []const u8, query: []const u8, body: []const u8, key: ?[]const u8) !Reply {
+            return h.request(.POST, path, query, body, key);
+        }
+
+        fn request(h: *Self, method: @FieldType(host.Request, "method"), path: []const u8, query: []const u8, body: []const u8, key: ?[]const u8) !Reply {
             const app: host.App = .{ .io = h.io(), .routes = &table, .store = &h.store };
-            const res = app.handle(h.arena(), .{ .method = .POST, .path = path, .query = query, .body = body, .idempotency_key = key });
+            const res = app.handle(h.arena(), .{ .method = method, .path = path, .query = query, .body = body, .idempotency_key = key });
             const v = try std.json.parseFromSliceLeaky(std.json.Value, h.arena(), res.body, .{});
             return .{ .status = res.status, .body = res.body, .envelope = v.object, .replayed = res.replayed };
         }

@@ -221,12 +221,31 @@ pub const App = struct {
     /// Run one operation call end to end: idempotency replay, transaction, handler,
     /// plan or commit. Shared by `POST /op/{name}` and MCP `tools/call`. `key` must be
     /// non-null when the route requires one.
+    /// The call is recorded as trace `trace` (see `GET /_agent/trace/{id}`).
     pub fn run(app: *const App, arena: std.mem.Allocator, r: Route, mode: Mode, body: []const u8, key: ?[]const u8, trace: []const u8) !Response {
-        const input_hash = try store_mod.hashHex(arena, body);
+        const started = std.Io.Clock.real.now(app.io).nanoseconds;
         app.store.mutex.lockUncancelable(app.io);
         defer app.store.mutex.unlock(app.io);
+        var rec: Recording = .{};
+        const res = try app.execute(arena, r, mode, body, key, trace, null, &rec);
+        app.record(arena, trace, r.name, @tagName(mode), body, key, started, res, rec);
+        return res;
+    }
 
-        if (r.idempotency_key_required) {
+    /// What a call leaves behind for its trace.
+    const Recording = struct {
+        id_seed: ?[]const u8 = null,
+        reads: []const store_mod.Observed = &.{},
+        effects: []const Effect = &.{},
+        /// The handler ran (so the call can be replayed).
+        executed: bool = false,
+    };
+
+    /// `run` without the lock and the trace. `id_seed` overrides the seed for new
+    /// ids (trace replay); otherwise it is the key, or random.
+    fn execute(app: *const App, arena: std.mem.Allocator, r: Route, mode: Mode, body: []const u8, key: ?[]const u8, trace: []const u8, id_seed: ?[]const u8, rec: *Recording) !Response {
+        const input_hash = try store_mod.hashHex(arena, body);
+        if (r.idempotency_key_required and id_seed == null) {
             if (try app.store.recall(arena, r.name, key.?)) |m| {
                 if (!std.mem.eql(u8, m.input_hash, input_hash)) return problemResponse(arena, trace, keyReused(r.name));
                 return .{ .status = m.status, .body = m.response, .replayed = true };
@@ -242,13 +261,16 @@ pub const App = struct {
             .arena = arena,
             .mode = mode,
             .op = r.name,
-            .id_seed = key orelse try app.randomHex(arena, 16),
+            .id_seed = id_seed orelse key orelse try app.randomHex(arena, 16),
         };
         const call: Call = .{ .arena = arena, .mode = mode, .body = body, .idempotency_key = key, .tx = &tx };
-        const data = switch (r.call(&call)) {
+        const outcome = r.call(&call);
+        rec.* = .{ .id_seed = tx.id_seed, .reads = tx.observed.items, .executed = true };
+        const data = switch (outcome) {
             .err => |p| return problemResponse(arena, trace, p),
             .ok => |ok| ok.data,
         };
+        rec.effects = try tx.effects();
 
         switch (mode) {
             .live => {
@@ -286,6 +308,16 @@ pub const App = struct {
 
     /// `POST /op/{name}/commit`: apply exactly the planned writes, or 409/410.
     fn commitPlan(app: *const App, arena: std.mem.Allocator, body: []const u8, key: ?[]const u8, trace: []const u8, r: Route) !Response {
+        const started = std.Io.Clock.real.now(app.io).nanoseconds;
+        app.store.mutex.lockUncancelable(app.io);
+        defer app.store.mutex.unlock(app.io);
+        var rec: Recording = .{};
+        const res = try app.commitLocked(arena, body, key, trace, r, &rec);
+        app.record(arena, trace, r.name, "commit", body, key, started, res, rec);
+        return res;
+    }
+
+    fn commitLocked(app: *const App, arena: std.mem.Allocator, body: []const u8, key: ?[]const u8, trace: []const u8, r: Route, rec: *Recording) !Response {
         const Body = struct { commit_token: []const u8 };
         const in = std.json.parseFromSliceLeaky(Body, arena, body, .{ .allocate = .alloc_always }) catch {
             var p = Problem.framework(400, "invalid_input", "Commit body must be {\"commit_token\": \"ct_...\"}");
@@ -293,8 +325,6 @@ pub const App = struct {
             return problemResponse(arena, trace, p);
         };
 
-        app.store.mutex.lockUncancelable(app.io);
-        defer app.store.mutex.unlock(app.io);
         try app.store.begin();
         var done = false;
         defer if (!done) app.store.rollback();
@@ -333,6 +363,7 @@ pub const App = struct {
         }
         for (plan.writes) |w| try app.store.apply(w);
         try app.store.markPlanUsed(in.commit_token);
+        rec.effects = try store_mod.effectsOf(arena, plan.writes);
 
         const out = try okEnvelope(arena, trace, plan.data, null);
         if (plan.idem_key.len > 0 and r.idempotency_key_required)
@@ -340,6 +371,24 @@ pub const App = struct {
         try app.store.commit();
         done = true;
         return .{ .status = 200, .body = out };
+    }
+
+    /// Store the trace of one operation call. Called with the store lock held, after
+    /// the call's own transaction ended; a failure here is logged, never surfaced,
+    /// because the call's outcome already stands.
+    fn record(app: *const App, arena: std.mem.Allocator, trace: []const u8, op: []const u8, mode: []const u8, body: []const u8, key: ?[]const u8, started: i96, res: Response, rec: Recording) void {
+        const json = traceJson(arena, .{
+            .trace = trace,
+            .op = op,
+            .mode = mode,
+            .body = body,
+            .key = key,
+            .started_ns = started,
+            .ended_ns = std.Io.Clock.real.now(app.io).nanoseconds,
+            .res = res,
+            .rec = rec,
+        }) catch |e| return log.warn("trace {s} not recorded: {s}", .{ trace, @errorName(e) });
+        app.store.saveTrace(trace, json) catch |e| log.warn("trace {s} not stored: {s}", .{ trace, @errorName(e) });
     }
 
     fn randomHex(app: *const App, arena: std.mem.Allocator, comptime n: usize) ![]const u8 {
@@ -355,6 +404,17 @@ pub const App = struct {
         if (std.mem.eql(u8, path, "/llms.txt")) return .{ .status = 200, .body = d.llms, .content_type = "text/plain; charset=utf-8" };
         if (std.mem.eql(u8, path, "/.well-known/agent-card.json")) return .{ .status = 200, .body = d.agent_card };
         if (std.mem.eql(u8, path, "/_agent/ops")) return .{ .status = 200, .body = d.ops_index };
+        const trace_prefix = "/_agent/trace/";
+        if (std.mem.startsWith(u8, path, trace_prefix)) {
+            const id = path[trace_prefix.len..];
+            app.store.mutex.lockUncancelable(app.io);
+            const found = app.store.loadTrace(arena, id);
+            app.store.mutex.unlock(app.io);
+            if (try found) |t| return .{ .status = 200, .body = t };
+            var p = Problem.framework(404, "trace_not_found", "No such trace");
+            p.detail = "traces are kept for operation calls (POST /op/..., MCP tools/call), the most recent 10000";
+            return try problemResponse(arena, trace, p);
+        }
         const prefix = "/_agent/ops/";
         if (std.mem.startsWith(u8, path, prefix)) {
             const name = path[prefix.len..];
@@ -400,6 +460,83 @@ pub const App = struct {
         return buf;
     }
 };
+
+const log = std.log.scoped(.bifrost);
+
+const TraceInput = struct {
+    trace: []const u8,
+    op: []const u8,
+    mode: []const u8,
+    body: []const u8,
+    key: ?[]const u8,
+    started_ns: i96,
+    ended_ns: i96,
+    res: Response,
+    rec: App.Recording,
+};
+
+/// The trace document (contract §9): `{trace, op, mode, input, idempotency_key,
+/// id_seed, replayable, reads, decision, effects, started_at, duration_ms}`.
+/// `input` is the request body as JSON, or `input_raw` (a string) when it is not JSON.
+/// `decision` is `{status, ok, data}` or `{status, ok, code}`, plus `replayed` for an
+/// idempotent replay.
+fn traceJson(arena: std.mem.Allocator, t: TraceInput) ![]const u8 {
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    var w: std.json.Stringify = .{ .writer = &aw.writer, .options = .{ .emit_null_optional_fields = false } };
+    try w.beginObject();
+    try w.objectField("trace");
+    try w.write(t.trace);
+    try w.objectField("op");
+    try w.write(t.op);
+    try w.objectField("mode");
+    try w.write(t.mode);
+    if (std.json.parseFromSliceLeaky(std.json.Value, arena, t.body, .{})) |v| {
+        try w.objectField("input");
+        try w.write(v);
+    } else |_| {
+        try w.objectField("input_raw");
+        try w.write(t.body);
+    }
+    try w.objectField("idempotency_key");
+    try w.write(t.key);
+    try w.objectField("id_seed");
+    try w.write(t.rec.id_seed);
+    try w.objectField("replayable");
+    try w.write(t.rec.executed and !std.mem.eql(u8, t.mode, "commit"));
+    try w.objectField("reads");
+    try w.write(t.rec.reads);
+    try w.objectField("decision");
+    try w.write(try decisionOf(arena, t.res));
+    try w.objectField("effects");
+    try w.write(t.rec.effects);
+    try w.objectField("started_at");
+    try w.write(try rfc3339(arena, @intCast(t.started_ns)));
+    try w.objectField("duration_ms");
+    try w.write(@divFloor(@max(0, t.ended_ns - t.started_ns), std.time.ns_per_ms));
+    try w.endObject();
+    return aw.written();
+}
+
+/// The decision a response carries: what replay must reproduce.
+pub const Decision = struct {
+    status: u16,
+    ok: bool,
+    data: ?std.json.Value = null,
+    code: ?[]const u8 = null,
+    replayed: ?bool = null,
+};
+
+pub fn decisionOf(arena: std.mem.Allocator, res: Response) !Decision {
+    const env = (try std.json.parseFromSliceLeaky(std.json.Value, arena, res.body, .{})).object;
+    const ok = env.get("ok").?.bool;
+    return .{
+        .status = res.status,
+        .ok = ok,
+        .data = if (ok) env.get("data") else null,
+        .code = if (ok) null else env.get("error").?.object.get("code").?.string,
+        .replayed = if (res.replayed) true else null,
+    };
+}
 
 fn keyReused(op: []const u8) Problem {
     var p = Problem.framework(422, "idempotency_key_reused", "Idempotency-Key reused with a different body");

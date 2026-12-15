@@ -975,3 +975,47 @@ test "sim: the same seed gives byte-identical responses" {
     }
     try expectEqualStrings(bodies[0], bodies[1]);
 }
+
+test "traces: every op call is recorded with its reads, decision and effects" {
+    var h = try testing.Harness(counter_ops).init(std.testing.allocator);
+    defer h.deinit();
+    const c = try h.call("counter.create", .{}, .{ .key = "k1" });
+    const id = c.data().?.object.get("id").?.string;
+    h.advance(3 * std.time.ns_per_ms);
+    const b = try h.call("counter.bump", .{ .id = id }, .{ .key = "b1" });
+
+    const t = (try h.trace(b)).?.envelope;
+    try expectEqualStrings("counter.bump", t.get("op").?.string);
+    try expectEqualStrings("live", t.get("mode").?.string);
+    try expectEqualStrings(id, t.get("input").?.object.get("id").?.string);
+    try expectEqualStrings("b1", t.get("idempotency_key").?.string);
+    try std.testing.expect(t.get("replayable").?.bool);
+    const read = t.get("reads").?.array.items[0].object;
+    try expectEqualStrings("get", read.get("kind").?.string);
+    try expectEqualStrings(id, read.get("id").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, read.get("record").?.string, "\"n\":0") != null);
+    const decision = t.get("decision").?.object;
+    try expectEqual(@as(i64, 200), decision.get("status").?.integer);
+    try expectEqual(@as(i64, 1), decision.get("data").?.object.get("n").?.integer);
+    try expectEqualStrings("update", t.get("effects").?.array.items[0].object.get("kind").?.string);
+    try expectEqualStrings("2026-01-01T00:00:00Z", t.get("started_at").?.string);
+    try expectEqual(@as(i64, 0), t.get("duration_ms").?.integer);
+
+    // Domain errors, plans and commits are recorded too; framework refusals before the
+    // op runs (here 428) are not.
+    const missing = try h.call("counter.bump", .{ .id = "ctr_nope" }, .{ .key = "b2" });
+    const tm = (try h.trace(missing)).?.envelope.get("decision").?.object;
+    try expectEqualStrings("counter_not_found", tm.get("code").?.string);
+    const p = try h.call("counter.create", .{}, .{ .mode = .plan, .key = "k2" });
+    try expectEqualStrings("plan", (try h.trace(p)).?.envelope.get("mode").?.string);
+    const cm = try h.commit("counter.create", p, "k2");
+    const tc = (try h.trace(cm)).?.envelope;
+    try expectEqualStrings("commit", tc.get("mode").?.string);
+    try std.testing.expect(!tc.get("replayable").?.bool);
+    try expectEqualStrings("insert", tc.get("effects").?.array.items[0].object.get("kind").?.string);
+    try std.testing.expect(try h.trace(try h.call("counter.bump", .{ .id = id }, .{})) == null);
+
+    const unknown = try h.get("/_agent/trace/tr_0000000000000000");
+    try expectEqual(@as(u16, 404), unknown.status);
+    try expectEqualStrings("trace_not_found", unknown.errorCode().?);
+}
