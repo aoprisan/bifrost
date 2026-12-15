@@ -52,6 +52,19 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(example);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = example.root_module })).step);
 
+    // The author-agent CLI (`bifrost check`, `bifrost test`, ...). Depends on std only:
+    // it drives `zig` as a child process and reads source text.
+    const cli = b.addExecutable(.{
+        .name = "bifrost",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cli/main.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    b.installArtifact(cli);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cli.root_module })).step);
+
     const run_example = b.addRunArtifact(example);
     b.step("run-example", "Run the invoicing reference app").dependOn(&run_example.step);
 }
