@@ -99,6 +99,11 @@ either failing.
       Sim stands in for it and covers `App.handle`, not the socket transport.
 - [ ] **M7: untrusted text.** `bf.Untrusted([]const u8)` type serialised as
       `{"untrusted": …}` with `x-untrusted` in the schema. Full suite passes; tag v0.1.0.
+      Done: `bf.Untrusted(T)` / `bf.untrusted(text)` (output-only, rule
+      untrusted-in-input), schema and MCP `outputSchema` carry `x-untrusted`, llms.txt
+      tells callers to treat such values as data; the example's customer names use it
+      (checked 2026-12-15). Open: the Hurl suite has never run (agent-contract repo
+      unreachable), so neither "full suite passes" nor the v0.1.0 tag is done.
 
 ## Definition of done
 

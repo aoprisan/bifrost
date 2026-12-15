@@ -3,6 +3,17 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-15: M7 `bf.Untrusted(T)` is a wrapper struct (`.value`) whose JSON is
+  `{"untrusted": value}` and whose schema is the closed object
+  `{"type":"object","properties":{"untrusted":T},"required":["untrusted"],
+  "additionalProperties":false,"x-untrusted":true}` (the contract does not say where
+  `x-untrusted` goes; it is on the wrapper). It is output-only: an `Input` containing
+  one is rule untrusted-in-input, since the caller supplied that text itself. Records
+  store the wrapped form; parsing also accepts a bare value so earlier records load.
+- 2026-12-15: The invoicing example marks `Customer.name` untrusted. `vat_code` is an
+  identifier and stays plain; `Line.description` stays plain because `Line` is part of
+  `invoice.create`'s input. The contract snapshot and trace fixtures were re-recorded
+  without `.breaking`: nothing had been released.
 - 2026-12-15: M6 simulation without norn (github.com/aoprisan/norn was not reachable
   from this environment). `host.Sim` is `std.Io.failing` (no files, network or
   concurrency) with a seeded PRNG and a clock moved only by `advance` or `sleep`. Tests
