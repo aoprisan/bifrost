@@ -1,0 +1,40 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    // Shared host core, also consumed by galdr. Must not import `bifrost`.
+    const host = b.addModule("bifrost_host", .{
+        .root_source_file = b.path("src/host/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const bifrost = b.addModule("bifrost", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "bifrost_host", .module = host }},
+    });
+
+    const test_step = b.step("test", "Run unit tests");
+    for ([_]*std.Build.Module{ bifrost, host }) |mod| {
+        const t = b.addTest(.{ .root_module = mod });
+        test_step.dependOn(&b.addRunArtifact(t).step);
+    }
+
+    const example = b.addExecutable(.{
+        .name = "invoicing",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/invoicing/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "bifrost", .module = bifrost }},
+        }),
+    });
+    b.installArtifact(example);
+
+    const run_example = b.addRunArtifact(example);
+    b.step("run-example", "Run the invoicing reference app").dependOn(&run_example.step);
+}

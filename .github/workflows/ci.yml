@@ -1,0 +1,29 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - uses: extractions/setup-just@v2
+      - run: just check
+      - run: just test
+
+  # Enable once milestone M1 serves HTTP.
+  # conformance:
+  #   needs: build
+  #   runs-on: ubuntu-latest
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #     - uses: mlugg/setup-zig@v2
+  #       with: { version: 0.16.0 }
+  #     - uses: extractions/setup-just@v2
+  #     - uses: gacts/install-hurl@v1
+  #     - run: just conformance

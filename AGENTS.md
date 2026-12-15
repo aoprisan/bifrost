@@ -1,0 +1,77 @@
+# AGENTS.md: bifrost
+
+You are building bifrost, an agent-native web framework for **Zig 0.16**. Read
+`docs/agent-contract.md` before changing anything that touches HTTP behaviour. The
+contract repo's Hurl suite is the acceptance test.
+
+## Architecture
+
+```
+src/root.zig        public API: op(), Ctx, serve(), Effect, Idempotency
+src/schema.zig      comptime JSON Schema generation from Zig types
+src/contract.zig    op descriptors, OpenAPI, MCP tools, agent card, llms.txt (generated)
+src/plan.zig        effect recording, commit tokens, plan_stale detection
+src/host/root.zig   bifrost_host: transport adapter, SQLite store, idempotency, traces
+examples/invoicing  reference app from agent-contract/reference-app/invoicing.md
+```
+
+`bifrost_host` must not import `bifrost`; galdr depends on it alone.
+
+## Ground rules
+
+1. **Zig 0.16 only.** All I/O takes an `std.Io` parameter. Never call blocking APIs that
+   bypass `Io`. Never use `std.time.timestamp()` or a global PRNG: time and randomness
+   come from `Io` so simulation stays deterministic.
+2. **Handlers never touch I/O.** They receive `*Ctx` and use `ctx.read`, `ctx.write`,
+   `ctx.external`. A handler file that imports `std.net`, `std.fs` or `std.http` is a
+   bug. `bifrost check` must flag it.
+3. **Comptime does the contract.** Schemas, descriptors and routing tables are computed at
+   comptime from the op declaration. No runtime reflection, no hand-written JSON.
+4. **Contract violations are compile errors** with a message that names the rule, e.g.
+   `bifrost: op "invoice.create" declares effect .write but idempotency = .none (rule
+   idempotency-required)`.
+5. **One arena per request.** Handlers allocate from `ctx.arena`; nothing outlives the
+   request except what goes through the store.
+6. Keep public API names stable once M3 ships; changes go in `docs/DECISIONS.md`.
+
+## The loop
+
+| Command | Does |
+| --- | --- |
+| `just check` | `zig build` + `zig fmt --check`; diagnostics as JSON once M5 lands. |
+| `just test` | Unit tests for both modules. |
+| `just example` | Runs the invoicing reference app on :8080. |
+| `just conformance` | Runs the agent-contract Hurl suite against the example. |
+
+Run `just check && just test` after every change. Never declare a milestone done with
+either failing.
+
+## Milestones
+
+- [x] **M0: it builds.** The skeleton builds and its 6 tests pass on Zig 0.16.0
+      (checked 2026-12-15). `examples/invoicing` exits with `error.NotImplemented` from
+      `host.serve`, which is expected until M1. If you move to 0.17, record it in
+      `docs/DECISIONS.md` and bump `minimum_zig_version` and the CI pin together.
+- [ ] **M1: transport.** Add http.zig with `zig fetch --save git+https://github.com/karlseguin/http.zig#master`
+      (check its 0.16 branch first). Wrap it behind `host.Transport` so it can be swapped
+      for fourneau later. `POST /op/{name}` decodes input with unknown-field rejection
+      and returns the envelope.
+- [ ] **M2: errors.** Zig error sets become problem+json with `code` = snake_case of the
+      error name, `type` = `urn:op:{name}:{code}`, and the `.next` hints. Framework errors
+      from spec section 4. Conformance file `04-errors.hurl` passes.
+- [ ] **M3: store, idempotency, plan/commit.** SQLite via a Zig binding, idempotency
+      table, `ctx.write` records in plan mode, commit tokens, ids derived from the
+      idempotency key. `05-plan-commit.hurl` and `06-idempotency.hurl` pass.
+- [ ] **M4: discovery.** `/_agent/ops`, `/openapi.json`, `/llms.txt`, agent card, `/mcp`
+      (Streamable HTTP, `tools/list` and `tools/call`). `02-discovery.hurl` passes.
+- [ ] **M5: author tooling.** `bifrost check --json`, `bifrost new op <name>`,
+      `bifrost contract diff`, generated app `AGENTS.md`.
+- [ ] **M6: traces and simulation.** `/_agent/trace/{id}`; `bifrost test --sim` boots the
+      server on norn's simulated `Io`; replay a recorded trace in a test.
+- [ ] **M7: untrusted text.** `bf.Untrusted([]const u8)` type serialised as
+      `{"untrusted": …}` with `x-untrusted` in the schema. Full suite passes; tag v0.1.0.
+
+## Definition of done
+
+`just check`, `just test` and `just conformance` pass; new public API has a doc comment
+written for an agent reader; `docs/DECISIONS.md` notes any deviation from the contract.
