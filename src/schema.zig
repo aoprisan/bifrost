@@ -2,7 +2,8 @@
 //!
 //! Call as `comptime schemaOf(T)`. Structs become closed objects
 //! (`additionalProperties: false`); fields without a default and not optional are
-//! `required`. Unsupported types are a compile error naming the type.
+//! `required`; optionals also accept `null`. Unsupported types are a compile error
+//! naming the type.
 
 const std = @import("std");
 
@@ -16,7 +17,7 @@ pub fn schemaOf(comptime T: type) []const u8 {
             .bool => "{\"type\":\"boolean\"}",
             .int => "{\"type\":\"integer\"}",
             .float => "{\"type\":\"number\"}",
-            .optional => |o| schemaOf(o.child),
+            .optional => |o| "{\"anyOf\":[" ++ schemaOf(o.child) ++ ",{\"type\":\"null\"}]}",
             .@"enum" => |e| blk: {
                 var s: []const u8 = "{\"type\":\"string\",\"enum\":[";
                 for (e.field_names, 0..) |n, i| {
@@ -29,21 +30,33 @@ pub fn schemaOf(comptime T: type) []const u8 {
                 if (p.child == u8) break :blk "{\"type\":\"string\"}";
                 break :blk "{\"type\":\"array\",\"items\":" ++ schemaOf(p.child) ++ "}";
             },
-            .@"struct" => |st| blk: {
-                var props: []const u8 = "";
-                var required: []const u8 = "";
-                for (st.field_names, st.field_types, st.field_attrs, 0..) |n, ft, fa, i| {
-                    props = props ++ (if (i > 0) "," else "") ++ "\"" ++ n ++ "\":" ++ schemaOf(ft);
-                    const is_optional = @typeInfo(ft) == .optional;
-                    if (fa.default_value_ptr == null and !is_optional) {
-                        required = required ++ (if (required.len > 0) "," else "") ++ "\"" ++ n ++ "\"";
-                    }
-                }
-                break :blk "{\"type\":\"object\",\"properties\":{" ++ props ++
-                    "},\"required\":[" ++ required ++ "],\"additionalProperties\":false}";
-            },
+            .@"struct" => objectSchema(T, &.{}),
             else => @compileError("bifrost: no JSON Schema for type " ++ @typeName(T)),
         };
+    }
+}
+
+/// An extra property for `objectSchema`, e.g. a transport-level argument.
+pub const Extra = struct { name: []const u8, schema: []const u8, required: bool = true };
+
+/// The closed object schema of struct `T`, plus `extra` properties. Used for MCP tool
+/// inputs, which carry `idempotency_key` beside the operation's own input.
+pub fn objectSchema(comptime T: type, comptime extra: []const Extra) []const u8 {
+    comptime {
+        const st = @typeInfo(T).@"struct";
+        var props: []const u8 = "";
+        var required: []const u8 = "";
+        for (st.field_names, st.field_types, st.field_attrs) |n, ft, fa| {
+            props = props ++ (if (props.len > 0) "," else "") ++ "\"" ++ n ++ "\":" ++ schemaOf(ft);
+            if (fa.default_value_ptr == null and @typeInfo(ft) != .optional)
+                required = required ++ (if (required.len > 0) "," else "") ++ "\"" ++ n ++ "\"";
+        }
+        for (extra) |e| {
+            props = props ++ (if (props.len > 0) "," else "") ++ "\"" ++ e.name ++ "\":" ++ e.schema;
+            if (e.required) required = required ++ (if (required.len > 0) "," else "") ++ "\"" ++ e.name ++ "\"";
+        }
+        return "{\"type\":\"object\",\"properties\":{" ++ props ++
+            "},\"required\":[" ++ required ++ "],\"additionalProperties\":false}";
     }
 }
 
@@ -177,6 +190,10 @@ test "struct is closed and lists required fields" {
     try testing.expect(std.mem.indexOf(u8, s, "\"additionalProperties\":false") != null);
     try testing.expect(std.mem.indexOf(u8, s, "\"required\":[\"customer_id\",\"lines\"]") != null);
     try testing.expect(std.mem.indexOf(u8, s, "\"enum\":[\"EUR\",\"RON\",\"USD\"]") != null);
+}
+
+test "optionals accept null" {
+    try testing.expectEqualStrings("{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]}", comptime schemaOf(?[]const u8));
 }
 
 test "schema is valid JSON" {
