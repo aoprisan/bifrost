@@ -12,6 +12,9 @@ const std = @import("std");
 /// `Request`, calls `App.handle` and writes the returned `Response` unchanged.
 pub const Transport = @import("http.zig");
 
+/// The SQLite binding behind `Store`.
+pub const sqlite = @import("sqlite.zig");
+
 pub const EffectKind = enum { insert, update, delete, external, money, irreversible };
 
 /// One effect, as shown to a caller in a plan and stored in a trace.
@@ -413,4 +416,5 @@ test "App.handle: wrong method, bad mode, other paths" {
 
 test {
     _ = Transport;
+    _ = sqlite;
 }

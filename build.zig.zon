@@ -9,6 +9,11 @@
             .url = "git+https://github.com/karlseguin/http.zig#f9ee9988b066a57b8dc4721608792118ae9f9901",
             .hash = "httpz-0.0.0-PNVzrMzmCQDHFmxiWh8u5GoGs7hdt9rvnE92QCQBZmNj",
         },
+        // Official SQLite 3.49.2 amalgamation, compiled from source by build.zig.
+        .sqlite = .{
+            .url = "https://www.sqlite.org/2025/sqlite-amalgamation-3490200.zip",
+            .hash = "N-V-__8AAH-mpwB7g3MnqYU-ooUBF1t99RP27dZ9addtMVXD",
+        },
     },
     .paths = .{
         "build.zig",

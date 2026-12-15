@@ -12,6 +12,19 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "httpz", .module = httpz }},
+        .link_libc = true,
+    });
+    const sqlite = b.dependency("sqlite", .{});
+    host.addIncludePath(sqlite.path("."));
+    host.addCSourceFile(.{
+        .file = sqlite.path("sqlite3.c"),
+        .flags = &.{
+            "-DSQLITE_DQS=0",
+            "-DSQLITE_DEFAULT_MEMSTATUS=0",
+            "-DSQLITE_OMIT_LOAD_EXTENSION",
+            "-DSQLITE_OMIT_DEPRECATED",
+            "-DSQLITE_THREADSAFE=1",
+        },
     });
 
     const bifrost = b.addModule("bifrost", .{
