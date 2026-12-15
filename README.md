@@ -1,6 +1,6 @@
 # bifrost
 
-An agent-native web framework for Zig 0.16.
+An agent-native web framework for Zig 0.17.
 
 - **Written by agents.** One file per operation, comptime-checked contracts, JSON
   diagnostics, and a generated `AGENTS.md` for your app.

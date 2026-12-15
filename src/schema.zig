@@ -19,8 +19,8 @@ pub fn schemaOf(comptime T: type) []const u8 {
             .optional => |o| schemaOf(o.child),
             .@"enum" => |e| blk: {
                 var s: []const u8 = "{\"type\":\"string\",\"enum\":[";
-                for (e.fields, 0..) |f, i| {
-                    s = s ++ (if (i > 0) "," else "") ++ "\"" ++ f.name ++ "\"";
+                for (e.field_names, 0..) |n, i| {
+                    s = s ++ (if (i > 0) "," else "") ++ "\"" ++ n ++ "\"";
                 }
                 break :blk s ++ "]}";
             },
@@ -32,11 +32,11 @@ pub fn schemaOf(comptime T: type) []const u8 {
             .@"struct" => |st| blk: {
                 var props: []const u8 = "";
                 var required: []const u8 = "";
-                for (st.fields, 0..) |f, i| {
-                    props = props ++ (if (i > 0) "," else "") ++ "\"" ++ f.name ++ "\":" ++ schemaOf(f.type);
-                    const is_optional = @typeInfo(f.type) == .optional;
-                    if (f.default_value_ptr == null and !is_optional) {
-                        required = required ++ (if (required.len > 0) "," else "") ++ "\"" ++ f.name ++ "\"";
+                for (st.field_names, st.field_types, st.field_attrs, 0..) |n, ft, fa, i| {
+                    props = props ++ (if (i > 0) "," else "") ++ "\"" ++ n ++ "\":" ++ schemaOf(ft);
+                    const is_optional = @typeInfo(ft) == .optional;
+                    if (fa.default_value_ptr == null and !is_optional) {
+                        required = required ++ (if (required.len > 0) "," else "") ++ "\"" ++ n ++ "\"";
                     }
                 }
                 break :blk "{\"type\":\"object\",\"properties\":{" ++ props ++

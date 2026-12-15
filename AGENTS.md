@@ -1,6 +1,6 @@
 # AGENTS.md: bifrost
 
-You are building bifrost, an agent-native web framework for **Zig 0.16**. Read
+You are building bifrost, an agent-native web framework for **Zig 0.17**. Read
 `docs/agent-contract.md` before changing anything that touches HTTP behaviour. The
 contract repo's Hurl suite is the acceptance test.
 
@@ -19,7 +19,7 @@ examples/invoicing  reference app from agent-contract/reference-app/invoicing.md
 
 ## Ground rules
 
-1. **Zig 0.16 only.** All I/O takes an `std.Io` parameter. Never call blocking APIs that
+1. **Zig 0.17 only.** All I/O takes an `std.Io` parameter. Never call blocking APIs that
    bypass `Io`. Never use `std.time.timestamp()` or a global PRNG: time and randomness
    come from `Io` so simulation stays deterministic.
 2. **Handlers never touch I/O.** They receive `*Ctx` and use `ctx.read`, `ctx.write`,
@@ -48,12 +48,12 @@ either failing.
 
 ## Milestones
 
-- [x] **M0: it builds.** The skeleton builds and its 6 tests pass on Zig 0.16.0
+- [x] **M0: it builds.** The skeleton builds and its 6 tests pass on Zig 0.17.1
       (checked 2026-12-15). `examples/invoicing` exits with `error.NotImplemented` from
-      `host.serve`, which is expected until M1. If you move to 0.17, record it in
+      `host.serve`, which is expected until M1. When changing Zig versions, record it in
       `docs/DECISIONS.md` and bump `minimum_zig_version` and the CI pin together.
 - [ ] **M1: transport.** Add http.zig with `zig fetch --save git+https://github.com/karlseguin/http.zig#master`
-      (check its 0.16 branch first). Wrap it behind `host.Transport` so it can be swapped
+      (master targets Zig 0.17). Wrap it behind `host.Transport` so it can be swapped
       for fourneau later. `POST /op/{name}` decodes input with unknown-field rejection
       and returns the envelope.
 - [ ] **M2: errors.** Zig error sets become problem+json with `code` = snake_case of the

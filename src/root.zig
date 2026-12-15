@@ -1,4 +1,4 @@
-//! bifrost: an agent-native web framework for Zig 0.16.
+//! bifrost: an agent-native web framework for Zig 0.17.
 //!
 //! An application is a set of operations declared with `op(...)`. Everything an agent
 //! reads (schemas, MCP tools, OpenAPI, errors with next hints) is derived from that
@@ -104,7 +104,7 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, comptime ops: anytype, options:
 
 fn checkHandler(comptime O: type, comptime H: type) void {
     const info = @typeInfo(H).@"fn";
-    if (info.params.len != 2)
+    if (info.param_types.len != 2)
         @compileError("bifrost: handler for \"" ++ O.name ++ "\" must be fn(*Ctx, Input) Result (rule handler-shape)");
 }
 
