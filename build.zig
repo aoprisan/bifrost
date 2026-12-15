@@ -34,6 +34,11 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "bifrost_host", .module = host }},
     });
 
+    // Seed for the simulated Io that bf.testing.Harness runs on (`bifrost test --sim`).
+    const build_options = b.addOptions();
+    build_options.addOption(u64, "sim_seed", b.option(u64, "sim-seed", "Seed for simulated tests (default 0)") orelse 0);
+    bifrost.addOptions("build_options", build_options);
+
     const test_step = b.step("test", "Run unit tests");
     for ([_]*std.Build.Module{ bifrost, host }) |mod| {
         const t = b.addTest(.{ .root_module = mod });

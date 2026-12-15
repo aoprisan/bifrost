@@ -1,6 +1,8 @@
 //! Test helpers for applications: drive operations through the real request pipeline
 //! (decode, store transaction, plan/commit, idempotency, envelope) against an
-//! in-memory database, without a socket.
+//! in-memory database, without a socket, on a simulated `Io` (`host.Sim`): the clock
+//! moves only through `advance`, entropy comes from the seed (`zig build test
+//! -Dsim-seed=N`, or `bifrost test --sim`), and file or network I/O fails.
 //!
 //! ```zig
 //! test "invoice.create plans without applying" {
@@ -15,6 +17,10 @@
 const std = @import("std");
 const host = @import("bifrost_host");
 const root = @import("root.zig");
+const build_options = @import("build_options");
+
+/// The seed every Harness starts from (`-Dsim-seed=N`; 0 by default).
+pub const sim_seed: u64 = build_options.sim_seed;
 
 pub const CallOptions = struct {
     mode: host.Mode = .live,
@@ -56,9 +62,20 @@ pub fn Harness(comptime ops: anytype) type {
 
         arena_state: std.heap.ArenaAllocator,
         store: host.Store,
+        sim: host.Sim,
 
         pub fn init(gpa: std.mem.Allocator) !Self {
-            return .{ .arena_state = .init(gpa), .store = try host.Store.open(":memory:") };
+            return .{ .arena_state = .init(gpa), .store = try host.Store.open(":memory:"), .sim = .init(sim_seed) };
+        }
+
+        /// Move the simulated clock forward, e.g. past a plan's expiry.
+        pub fn advance(h: *Self, ns: i96) void {
+            h.sim.advance(ns);
+        }
+
+        /// The simulated Io the app runs on.
+        pub fn io(h: *Self) std.Io {
+            return h.sim.io();
         }
 
         pub fn deinit(h: *Self) void {
@@ -71,7 +88,11 @@ pub fn Harness(comptime ops: anytype) type {
         }
 
         /// Call op `name` with `input` serialised as JSON.
+        /// An empty `.{}` (a zero-length tuple, which std.json writes as `[]`) sends `{}`.
         pub fn call(h: *Self, name: []const u8, input: anytype, opts: CallOptions) !Reply {
+            const T = @TypeOf(input);
+            if (@typeInfo(T) == .@"struct" and @typeInfo(T).@"struct".is_tuple and @typeInfo(T).@"struct".field_names.len == 0)
+                return h.callRaw(name, "{}", opts);
             return h.callRaw(name, try std.json.Stringify.valueAlloc(h.arena(), input, .{}), opts);
         }
 
@@ -140,7 +161,7 @@ pub fn Harness(comptime ops: anytype) type {
         }
 
         fn send(h: *Self, path: []const u8, query: []const u8, body: []const u8, key: ?[]const u8) !Reply {
-            const app: host.App = .{ .io = std.testing.io, .routes = &table, .store = &h.store };
+            const app: host.App = .{ .io = h.io(), .routes = &table, .store = &h.store };
             const res = app.handle(h.arena(), .{ .method = .POST, .path = path, .query = query, .body = body, .idempotency_key = key });
             const v = try std.json.parseFromSliceLeaky(std.json.Value, h.arena(), res.body, .{});
             return .{ .status = res.status, .body = res.body, .envelope = v.object, .replayed = res.replayed };

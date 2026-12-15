@@ -648,6 +648,7 @@ const counter_app = struct {
     const Harness = struct {
         arena_state: std.heap.ArenaAllocator,
         store: host.Store,
+        sim: host.Sim = .init(0),
 
         fn init() !Harness {
             return .{ .arena_state = .init(std.testing.allocator), .store = try host.Store.open(":memory:") };
@@ -662,7 +663,7 @@ const counter_app = struct {
 
         fn post(h: *Harness, path: []const u8, query: []const u8, key: ?[]const u8, body: []const u8) !Reply {
             const arena = h.arena_state.allocator();
-            const app: host.App = .{ .io = std.testing.io, .routes = &table, .store = &h.store };
+            const app: host.App = .{ .io = h.sim.io(), .routes = &table, .store = &h.store };
             const res = app.handle(arena, .{ .method = .POST, .path = path, .query = query, .body = body, .idempotency_key = key });
             const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, res.body, .{});
             return .{ .status = res.status, .env = v.object, .replayed = res.replayed };
@@ -943,4 +944,34 @@ test "MCP: initialize, list, call, errors" {
     try expectEqual(@as(u16, 403), o_status);
     const g_status, _ = try d.send(.GET, "/mcp", "", null);
     try expectEqual(@as(u16, 405), g_status);
+}
+
+const counter_ops = .{ .{ counter_app.Create, counter_app.create }, .{ counter_app.Bump, counter_app.bump }, .{ counter_app.Get, counter_app.get } };
+
+test "sim: a plan expires when the simulated clock passes its TTL" {
+    var h = try testing.Harness(counter_ops).init(std.testing.allocator);
+    defer h.deinit();
+    const p = try h.call("counter.create", .{}, .{ .mode = .plan, .key = "k1" });
+    try expectEqualStrings("2026-01-01T00:05:00Z", p.plan().?.get("expires_at").?.string);
+    h.advance(host.plan_ttl_ns - 1);
+    const p2 = try h.call("counter.create", .{}, .{ .mode = .plan, .key = "k2" });
+    try expectEqual(@as(u16, 200), (try h.commit("counter.create", p2, "k2")).status);
+    h.advance(1);
+    const late = try h.commit("counter.create", p, "k1");
+    try expectEqual(@as(u16, 410), late.status);
+    try expectEqualStrings("plan_expired", late.errorCode().?);
+}
+
+test "sim: the same seed gives byte-identical responses" {
+    var bodies: [2][]const u8 = undefined;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    for (&bodies) |*b| {
+        var h = try testing.Harness(counter_ops).init(std.testing.allocator);
+        defer h.deinit();
+        const p = try h.call("counter.create", .{}, .{ .mode = .plan, .key = "k1" });
+        const c = try h.commit("counter.create", p, "k1");
+        b.* = try std.mem.concat(arena_state.allocator(), u8, &.{ p.body, c.body });
+    }
+    try expectEqualStrings(bodies[0], bodies[1]);
 }

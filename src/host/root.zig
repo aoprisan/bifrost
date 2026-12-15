@@ -68,6 +68,8 @@ pub const ServeOptions = struct {
 
 const store_mod = @import("store.zig");
 const mcp = @import("mcp.zig");
+/// A simulated, deterministic `std.Io` for tests: see `sim.zig`.
+pub const Sim = @import("sim.zig").Sim;
 /// The SQLite-backed record store, plans and idempotency records.
 pub const Store = store_mod.Store;
 /// The store as one operation call sees it; see `Call.tx`.
@@ -644,6 +646,7 @@ test {
     _ = sqlite;
     _ = store_mod;
     _ = mcp;
+    _ = @import("sim.zig");
 }
 
 test "rfc3339" {
