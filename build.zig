@@ -50,6 +50,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(example);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = example.root_module })).step);
 
     const run_example = b.addRunArtifact(example);
     b.step("run-example", "Run the invoicing reference app").dependOn(&run_example.step);

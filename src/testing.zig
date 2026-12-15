@@ -1,0 +1,105 @@
+//! Test helpers for applications: drive operations through the real request pipeline
+//! (decode, store transaction, plan/commit, idempotency, envelope) against an
+//! in-memory database, without a socket.
+//!
+//! ```zig
+//! test "invoice.create plans without applying" {
+//!     var h = try bf.testing.Harness(ops.all).init(std.testing.allocator);
+//!     defer h.deinit();
+//!     const r = try h.call("invoice.create", .{ .customer_id = "cus_x", .lines = .{} }, .{ .mode = .plan, .key = "t1" });
+//!     try std.testing.expectEqualStrings("customer_not_found", r.errorCode().?);
+//!     try std.testing.expectEqual(@as(usize, 0), try h.recordCount());
+//! }
+//! ```
+
+const std = @import("std");
+const host = @import("bifrost_host");
+const root = @import("root.zig");
+
+pub const CallOptions = struct {
+    mode: host.Mode = .live,
+    /// The Idempotency-Key header.
+    key: ?[]const u8 = null,
+};
+
+/// One response, parsed.
+pub const Reply = struct {
+    status: u16,
+    body: []const u8,
+    envelope: std.json.ObjectMap,
+    replayed: bool,
+
+    /// `data` on success, null on failure.
+    pub fn data(r: Reply) ?std.json.Value {
+        return r.envelope.get("data");
+    }
+
+    /// `error.code` on failure, null on success.
+    pub fn errorCode(r: Reply) ?[]const u8 {
+        const e = r.envelope.get("error") orelse return null;
+        return e.object.get("code").?.string;
+    }
+
+    /// `plan` in plan mode.
+    pub fn plan(r: Reply) ?std.json.ObjectMap {
+        const p = r.envelope.get("plan") orelse return null;
+        return p.object;
+    }
+};
+
+/// A test app serving `ops` (same tuple as `bifrost.serve`) on a private in-memory
+/// store. All replies live until `deinit`.
+pub fn Harness(comptime ops: anytype) type {
+    return struct {
+        const Self = @This();
+        const table = root.routes(ops);
+
+        arena_state: std.heap.ArenaAllocator,
+        store: host.Store,
+
+        pub fn init(gpa: std.mem.Allocator) !Self {
+            return .{ .arena_state = .init(gpa), .store = try host.Store.open(":memory:") };
+        }
+
+        pub fn deinit(h: *Self) void {
+            h.store.close();
+            h.arena_state.deinit();
+        }
+
+        pub fn arena(h: *Self) std.mem.Allocator {
+            return h.arena_state.allocator();
+        }
+
+        /// Call op `name` with `input` serialised as JSON.
+        pub fn call(h: *Self, name: []const u8, input: anytype, opts: CallOptions) !Reply {
+            return h.callRaw(name, try std.json.Stringify.valueAlloc(h.arena(), input, .{}), opts);
+        }
+
+        /// Call op `name` with a raw body.
+        pub fn callRaw(h: *Self, name: []const u8, body: []const u8, opts: CallOptions) !Reply {
+            const path = try std.fmt.allocPrint(h.arena(), "/op/{s}", .{name});
+            const query = if (opts.mode == .plan) "mode=plan" else "";
+            return h.send(path, query, body, opts.key);
+        }
+
+        /// Commit a plan reply made with `key`.
+        pub fn commit(h: *Self, name: []const u8, planned: Reply, key: []const u8) !Reply {
+            const token = planned.plan().?.get("commit_token").?.string;
+            const body = try std.fmt.allocPrint(h.arena(), "{{\"commit_token\":\"{s}\"}}", .{token});
+            const path = try std.fmt.allocPrint(h.arena(), "/op/{s}/commit", .{name});
+            return h.send(path, "", body, key);
+        }
+
+        /// Records stored, across all tables.
+        pub fn recordCount(h: *Self) !usize {
+            return h.store.recordCount();
+        }
+
+        fn send(h: *Self, path: []const u8, query: []const u8, body: []const u8, key: ?[]const u8) !Reply {
+            const app: host.App = .{ .io = std.testing.io, .routes = &table, .store = &h.store };
+            const res = app.handle(h.arena(), .{ .method = .POST, .path = path, .query = query, .body = body, .idempotency_key = key });
+            const v = try std.json.parseFromSliceLeaky(std.json.Value, h.arena(), res.body, .{});
+            return .{ .status = res.status, .body = res.body, .envelope = v.object, .replayed = res.replayed };
+        }
+    };
+}

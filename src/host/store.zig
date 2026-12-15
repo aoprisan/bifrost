@@ -58,6 +58,14 @@ pub const Store = struct {
         s.db.exec("ROLLBACK") catch {};
     }
 
+    /// Number of stored records, across all tables.
+    pub fn recordCount(s: *Store) Error!usize {
+        var st = s.db.prepare("SELECT count(*) FROM records") catch return error.StoreFailed;
+        defer st.deinit();
+        _ = st.step() catch return error.StoreFailed;
+        return @intCast(st.int(0));
+    }
+
     /// Current version of a record, 0 when absent.
     pub fn version(s: *Store, table: []const u8, id: []const u8) Error!i64 {
         var st = s.db.prepare("SELECT version FROM records WHERE tbl = ? AND id = ?") catch return error.StoreFailed;

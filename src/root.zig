@@ -10,6 +10,8 @@ pub const schema = @import("schema.zig");
 pub const schemaOf = schema.schemaOf;
 /// Discovery documents generated from op declarations (descriptors, OpenAPI, MCP, ...).
 pub const contract = @import("contract.zig");
+/// Test helpers: run ops through the real pipeline on an in-memory store.
+pub const testing = @import("testing.zig");
 
 /// Effect classes an operation may declare (contract section 1).
 pub const Effect = enum { read, write, external, money, irreversible };
@@ -32,6 +34,9 @@ pub const FrameworkError = error{ OutOfMemory, StoreFailed, ExternalFailed, Effe
 /// - `paths` (optional): per error name, the JSON Pointer of the input field it is
 ///   about, e.g. `.CustomerNotFound = "/customer_id"` (rule path-unknown-field).
 /// - `cost` (optional): abstract cost units per call, published in descriptors.
+/// - `breaking` (optional): why this release changes the op incompatibly. Published in
+///   the descriptor; `bifrost contract diff` accepts breaking changes to an op only when
+///   its new `breaking` text is set and differs from the old one.
 pub fn op(comptime spec: anytype) type {
     const S = @TypeOf(spec);
     const effects: []const Effect = spec.effects;
@@ -71,6 +76,7 @@ pub fn op(comptime spec: anytype) type {
         pub const output_schema = schemaOf(Output);
         pub const next = if (@hasField(S, "next")) spec.next else .{};
         pub const cost: ?u32 = if (@hasField(S, "cost")) spec.cost else null;
+        pub const breaking: ?[]const u8 = if (@hasField(S, "breaking")) spec.breaking else null;
 
         /// The `next` hints declared for domain error `err` (by name).
         pub fn hints(comptime err: []const u8) []const host.Next {
@@ -236,6 +242,9 @@ fn decodeRecord(comptime T: type, arena: std.mem.Allocator, body: []const u8) Fr
     };
 }
 
+/// `ops` entries are `.{ OpType, handler }` pairs or op files (`@import("ops/x.zig")`
+/// exporting `pub const Op` and `pub fn handle`); see `contract.opOf`.
+///
 /// Serve the given operations over HTTP until the process stops, storing records in
 /// the SQLite database at `options.db_path` (created if missing). Besides
 /// `POST /op/{name}` this serves the discovery surface generated from the declarations:
@@ -258,30 +267,52 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, comptime ops: anytype, options:
     return host.Transport.serve(io, gpa, &app, options);
 }
 
+/// The app's entry point: `pub fn main(init: std.process.Init) !void { return bf.run(init, ops.all, .{...}); }`.
+/// Subcommands (first argument):
+/// - none or `serve`: serve HTTP (see `serve`).
+/// - `contract`: print `{"ops":[descriptor...]}` (the `/_agent/ops` document) and exit;
+///   input for `bifrost contract diff`.
+/// - `agents-md`: print the generated AGENTS.md section for this app and exit.
+pub fn run(init: std.process.Init, comptime ops: anytype, options: host.ServeOptions) !void {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const cmd: []const u8 = if (args.len > 1) args[1] else "serve";
+    const out = std.Io.File.stdout();
+    if (std.mem.eql(u8, cmd, "serve")) return serve(init.io, init.gpa, ops, options);
+    if (std.mem.eql(u8, cmd, "contract")) {
+        return out.writeStreamingAll(init.io, comptime "{\"ops\":[" ++ contract.joinedDescriptors(ops) ++ "]}\n");
+    }
+    if (std.mem.eql(u8, cmd, "agents-md")) {
+        const md = try contract.agentsMd(init.arena.allocator(), ops, options.info);
+        return out.writeStreamingAll(init.io, md);
+    }
+    try std.Io.File.stderr().writeStreamingAll(init.io, "usage: <app> [serve | contract | agents-md]\n");
+    std.process.exit(2);
+}
+
 /// The comptime routing table for `ops` (same tuple as `serve`). Exposed so tests can
 /// drive an app through `host.App.handle` without a socket.
 pub fn routes(comptime ops: anytype) [ops.len]host.Route {
     comptime {
         var table: [ops.len]host.Route = undefined;
-        for (ops, 0..) |pair, i| {
-            const O = pair[0];
-            checkHandler(O, @TypeOf(pair[1]));
+        for (ops, 0..) |entry, i| {
+            const O = contract.opOf(entry);
+            checkHandler(O, @TypeOf(contract.handlerOf(entry)));
             for (table[0..i]) |prev| {
                 if (std.mem.eql(u8, prev.name, O.name))
                     @compileError("bifrost: op \"" ++ O.name ++ "\" is served twice (rule op-unique)");
             }
             table[i] = .{
                 .name = O.name,
-                .call = Adapter(O, pair[1]).call,
+                .call = Adapter(O, contract.handlerOf(entry)).call,
                 .idempotency_key_required = O.idempotency_mode == .key_required,
             };
         }
-        for (ops) |pair| {
-            const O = pair[0];
+        for (ops) |entry| {
+            const O = contract.opOf(entry);
             for (@typeInfo(@TypeOf(O.next)).@"struct".field_names) |err| {
                 for (O.hints(err)) |h| {
                     for (ops) |other| {
-                        if (std.mem.eql(u8, other[0].name, h.op)) break;
+                        if (std.mem.eql(u8, contract.opOf(other).name, h.op)) break;
                     } else @compileError("bifrost: op \"" ++ O.name ++ "\" points error." ++ err ++ " to \"" ++
                         h.op ++ "\", which is not served (rule next-unknown-op)");
                 }
