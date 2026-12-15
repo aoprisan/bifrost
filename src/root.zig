@@ -993,7 +993,7 @@ test "traces: every op call is recorded with its reads, decision and effects" {
     const read = t.get("reads").?.array.items[0].object;
     try expectEqualStrings("get", read.get("kind").?.string);
     try expectEqualStrings(id, read.get("id").?.string);
-    try std.testing.expect(std.mem.indexOf(u8, read.get("record").?.string, "\"n\":0") != null);
+    try expectEqual(@as(i64, 0), read.get("record").?.object.get("n").?.integer);
     const decision = t.get("decision").?.object;
     try expectEqual(@as(i64, 200), decision.get("status").?.integer);
     try expectEqual(@as(i64, 1), decision.get("data").?.object.get("n").?.integer);
@@ -1018,4 +1018,47 @@ test "traces: every op call is recorded with its reads, decision and effects" {
     const unknown = try h.get("/_agent/trace/tr_0000000000000000");
     try expectEqual(@as(u16, 404), unknown.status);
     try expectEqualStrings("trace_not_found", unknown.errorCode().?);
+}
+
+test "traces replay to the same decision; a changed handler diverges" {
+    var h = try testing.Harness(counter_ops).init(std.testing.allocator);
+    defer h.deinit();
+    const c = try h.call("counter.create", .{}, .{ .key = "k1" });
+    const id = c.data().?.object.get("id").?.string;
+    _ = try h.call("counter.bump", .{ .id = id }, .{ .key = "b1" });
+    const b = try h.call("counter.bump", .{ .id = id }, .{ .key = "b2" });
+    const missing = try h.call("counter.bump", .{ .id = "ctr_nope" }, .{ .key = "b3" });
+    const bad = try h.callRaw("counter.bump", "{\"id\":", .{ .key = "b4" });
+    const planned = try h.call("counter.create", .{}, .{ .mode = .plan, .key = "k2" });
+    const unkeyed = try h.call("counter.get", .{ .id = id }, .{});
+
+    // Each replays on a fresh harness: nothing but the trace carries state over.
+    for ([_]testing.Reply{ c, b, missing, bad, planned, unkeyed }) |r| {
+        const t = (try h.trace(r)).?;
+        var fresh = try testing.Harness(counter_ops).init(std.testing.allocator);
+        defer fresh.deinit();
+        try fresh.replayTrace(t.body);
+    }
+
+    // The bump trace read n = 1 and decided n = 2. A handler that adds two instead
+    // decides differently from the same reads.
+    const Bump2 = struct {
+        fn bump(ctx: *Ctx, in: counter_app.Bump.Input) counter_app.Bump.Result {
+            var x = (try ctx.read(counter_app.Counter, in.id)) orelse return error.CounterNotFound;
+            x.n += 2;
+            ctx.update(counter_app.Counter, in.id, x) catch return error.CounterNotFound;
+            return .{ .n = x.n };
+        }
+    };
+    const changed_ops = .{ .{ counter_app.Create, counter_app.create }, .{ counter_app.Bump, Bump2.bump } };
+    const changed_table = comptime routes(changed_ops);
+    var sim: host.Sim = .init(0);
+    const r = try host.replay(sim.io(), &changed_table, h.arena(), (try h.trace(b)).?.body);
+    try std.testing.expect(!r.same);
+    try expectEqualStrings("{\"status\":200,\"ok\":true,\"data\":{\"n\":2}}", r.recorded);
+    try expectEqualStrings("{\"status\":200,\"ok\":true,\"data\":{\"n\":3}}", r.replayed);
+
+    // Commits are recorded but not replayable.
+    const cm = try h.commit("counter.create", planned, "k2");
+    try std.testing.expectError(error.NotReplayable, h.replayTrace((try h.trace(cm)).?.body));
 }

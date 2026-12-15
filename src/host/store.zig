@@ -211,7 +211,29 @@ pub const Store = struct {
 const Loaded = struct { version: i64, body: []const u8 };
 
 /// One record returned by a list read.
-pub const Listed = struct { id: []const u8, version: i64, record: []const u8 };
+pub const Listed = struct {
+    id: []const u8,
+    version: i64,
+    record: []const u8,
+
+    /// `record` is embedded as JSON, not as a string.
+    pub fn jsonStringify(l: Listed, jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("id");
+        try jw.write(l.id);
+        try jw.objectField("version");
+        try jw.write(l.version);
+        try jw.objectField("record");
+        try writeRaw(jw, l.record);
+        try jw.endObject();
+    }
+};
+
+fn writeRaw(jw: anytype, json: []const u8) !void {
+    try jw.beginWriteRaw();
+    try jw.writer.writeAll(json);
+    jw.endWriteRaw();
+}
 
 /// What one read saw, kept for the call's trace so it can be replayed: a `get` of one
 /// record (`record` null when absent) or a `list` of a table (`records`).
@@ -224,6 +246,33 @@ pub const Observed = struct {
     record: ?[]const u8 = null,
     limit: ?usize = null,
     records: ?[]const Listed = null,
+
+    /// Absent members are omitted; `record` is embedded as JSON (null when the record
+    /// did not exist).
+    pub fn jsonStringify(o: Observed, jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("kind");
+        try jw.write(@tagName(o.kind));
+        try jw.objectField("table");
+        try jw.write(o.table);
+        switch (o.kind) {
+            .get => {
+                try jw.objectField("id");
+                try jw.write(o.id);
+                try jw.objectField("version");
+                try jw.write(o.version);
+                try jw.objectField("record");
+                if (o.record) |r| try writeRaw(jw, r) else try jw.write(null);
+            },
+            .list => {
+                try jw.objectField("limit");
+                try jw.write(o.limit);
+                try jw.objectField("records");
+                try jw.write(o.records);
+            },
+        }
+        try jw.endObject();
+    }
 };
 
 /// A record version observed by a call; commit re-checks it.

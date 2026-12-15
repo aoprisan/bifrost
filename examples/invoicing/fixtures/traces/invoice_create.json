@@ -1,0 +1,60 @@
+{
+  "trace": "tr_1e6eb062849e2fda",
+  "op": "invoice.create",
+  "mode": "live",
+  "input": {
+    "customer_id": "cus_d12c87d4a20f7eba",
+    "currency": "RON",
+    "lines": [
+      {
+        "description": "Audit",
+        "amount_cents": 30000
+      },
+      {
+        "description": "Travel",
+        "amount_cents": 4550
+      }
+    ]
+  },
+  "idempotency_key": "rec-i1",
+  "id_seed": "rec-i1",
+  "replayable": true,
+  "reads": [
+    {
+      "kind": "get",
+      "table": "customer",
+      "id": "cus_d12c87d4a20f7eba",
+      "version": 1,
+      "record": {
+        "id": "cus_d12c87d4a20f7eba",
+        "name": "Acme SRL",
+        "vat_code": "RO123",
+        "currency": "RON"
+      }
+    },
+    {
+      "kind": "get",
+      "table": "invoice",
+      "id": "inv_a79aa4c543ba2729",
+      "version": 0,
+      "record": null
+    }
+  ],
+  "decision": {
+    "status": 200,
+    "ok": true,
+    "data": {
+      "invoice_id": "inv_a79aa4c543ba2729",
+      "total_cents": 34550
+    }
+  },
+  "effects": [
+    {
+      "kind": "insert",
+      "target": "invoice",
+      "summary": "insert invoice inv_a79aa4c543ba2729"
+    }
+  ],
+  "started_at": "2026-12-15T21:12:22Z",
+  "duration_ms": 0
+}

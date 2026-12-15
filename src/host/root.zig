@@ -461,6 +461,59 @@ pub const App = struct {
     }
 };
 
+/// What replaying a trace produced.
+pub const Replayed = struct {
+    /// The replayed decision equals the recorded one.
+    same: bool,
+    /// Both decisions as JSON, for a failure message.
+    recorded: []const u8,
+    replayed: []const u8,
+};
+
+pub const ReplayError = error{ NotReplayable, UnknownOp, BadTrace };
+
+/// Replay trace document `trace_json` (from `GET /_agent/trace/{id}`) against `routes`:
+/// a fresh in-memory store holds exactly the records the trace says the call read, the
+/// call runs again with the recorded input, mode, Idempotency-Key and id seed, and the
+/// new decision is compared with the recorded one (contract §9). Run it on a
+/// simulated `Io` (`Sim`) to keep tokens and timestamps deterministic.
+pub fn replay(io: std.Io, routes: []const Route, arena: std.mem.Allocator, trace_json: []const u8) !Replayed {
+    const t = (std.json.parseFromSliceLeaky(std.json.Value, arena, trace_json, .{}) catch return error.BadTrace).object;
+    if (!(t.get("replayable") orelse return error.BadTrace).bool) return error.NotReplayable;
+    const probe: App = .{ .io = io, .routes = routes, .store = undefined };
+    const r = probe.find(t.get("op").?.string) orelse return error.UnknownOp;
+    const mode = std.meta.stringToEnum(Mode, t.get("mode").?.string) orelse return error.NotReplayable;
+
+    var store = try Store.open(":memory:");
+    defer store.close();
+    for (t.get("reads").?.array.items) |rv| {
+        const rd = rv.object;
+        const table = rd.get("table").?.string;
+        if (rd.get("records")) |list| {
+            for (list.array.items) |item| {
+                const o = item.object;
+                try store.seed(table, o.get("id").?.string, o.get("version").?.integer, try std.json.Stringify.valueAlloc(arena, o.get("record").?, .{}));
+            }
+        } else if (rd.get("record")) |rec| {
+            if (rec != .null) try store.seed(table, rd.get("id").?.string, rd.get("version").?.integer, try std.json.Stringify.valueAlloc(arena, rec, .{}));
+        }
+    }
+
+    const body = if (t.get("input_raw")) |raw| raw.string else try std.json.Stringify.valueAlloc(arena, t.get("input").?, .{});
+    const key: ?[]const u8 = if (t.get("idempotency_key")) |k| (if (k == .string) k.string else null) else null;
+    const seed: ?[]const u8 = if (t.get("id_seed")) |k| (if (k == .string) k.string else null) else null;
+    const app: App = .{ .io = io, .routes = routes, .store = &store };
+    var rec: App.Recording = .{};
+    const res = try app.execute(arena, r, mode, body, key, t.get("trace").?.string, seed orelse "", &rec);
+
+    const opts: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
+    var got = try decisionOf(arena, res);
+    got.replayed = null;
+    const recorded = try std.json.Stringify.valueAlloc(arena, t.get("decision").?, opts);
+    const replayed = try std.json.Stringify.valueAlloc(arena, got, opts);
+    return .{ .same = std.mem.eql(u8, recorded, replayed), .recorded = recorded, .replayed = replayed };
+}
+
 const log = std.log.scoped(.bifrost);
 
 const TraceInput = struct {

@@ -1,0 +1,57 @@
+{
+  "trace": "tr_41b1010a0986a9c2",
+  "op": "customer.search",
+  "mode": "live",
+  "input": {
+    "query": "acme"
+  },
+  "idempotency_key": null,
+  "id_seed": "7b9eda41dfbb54fec84d23669d66c242",
+  "replayable": true,
+  "reads": [
+    {
+      "kind": "list",
+      "table": "customer",
+      "limit": 1000,
+      "records": [
+        {
+          "id": "cus_ca625793d848a739",
+          "version": 2,
+          "record": {
+            "id": "cus_ca625793d848a739",
+            "name": "Globex",
+            "vat_code": null,
+            "currency": "EUR"
+          }
+        },
+        {
+          "id": "cus_d12c87d4a20f7eba",
+          "version": 1,
+          "record": {
+            "id": "cus_d12c87d4a20f7eba",
+            "name": "Acme SRL",
+            "vat_code": "RO123",
+            "currency": "RON"
+          }
+        }
+      ]
+    }
+  ],
+  "decision": {
+    "status": 200,
+    "ok": true,
+    "data": {
+      "customers": [
+        {
+          "id": "cus_d12c87d4a20f7eba",
+          "name": "Acme SRL",
+          "vat_code": "RO123",
+          "currency": "RON"
+        }
+      ]
+    }
+  },
+  "effects": [],
+  "started_at": "2026-12-15T21:12:22Z",
+  "duration_ms": 0
+}

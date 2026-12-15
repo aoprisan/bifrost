@@ -168,6 +168,18 @@ pub fn Harness(comptime ops: anytype) type {
             return if (t.status == 200) t else null;
         }
 
+        /// Replay a recorded trace (the JSON of `GET /_agent/trace/{id}`, e.g. saved from
+        /// production into a fixture) against this app's ops: the store holds exactly
+        /// what the trace read, and the decision must come out the same. Fails with
+        /// error.TraceDiverged, printing both decisions, when it does not.
+        pub fn replayTrace(h: *Self, trace_json: []const u8) !void {
+            const r = try host.replay(h.io(), &table, h.arena(), trace_json);
+            if (!r.same) {
+                std.debug.print("trace replay diverged\n  recorded: {s}\n  replayed: {s}\n", .{ r.recorded, r.replayed });
+                return error.TraceDiverged;
+            }
+        }
+
         /// `GET path` (discovery documents and traces).
         pub fn get(h: *Self, path: []const u8) !Reply {
             return h.request(.GET, path, "", "", null);
