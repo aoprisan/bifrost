@@ -30,6 +30,7 @@ pub fn fixFor(rule: []const u8) []const u8 {
         .{ "mcp-reserved-field", "rename the input field; MCP passes the Idempotency-Key as `idempotency_key`" },
         .{ "handler-io", "do I/O only through `ctx` (read, list, insert, update, delete); remove the import" },
         .{ "one-op-per-file", "move each extra op into its own file under ops/ (`bifrost new op <name>`)" },
+        .{ "untrusted-in-input", "take a plain value in Input and wrap it with `bf.untrusted(...)` where it is stored or returned" },
         .{ "fmt", "run `zig fmt` on the file" },
         .{ "build", "run `zig build` and read the full output" },
     };

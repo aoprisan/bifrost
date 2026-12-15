@@ -12,6 +12,13 @@ pub const schemaOf = schema.schemaOf;
 pub const contract = @import("contract.zig");
 /// Test helpers: run ops through the real pipeline on an in-memory store.
 pub const testing = @import("testing.zig");
+const untrusted_mod = @import("untrusted.zig");
+/// Text from outside the app, sent as `{"untrusted": …}` with `x-untrusted` in the
+/// schema (contract section 8). Use it for output and record fields holding what users
+/// or third parties wrote; read it as `.value`. Not allowed in `Input`.
+pub const Untrusted = untrusted_mod.Untrusted;
+/// Wrap text from outside the app: `.name = bf.untrusted(in.name)`.
+pub const untrusted = untrusted_mod.untrusted;
 
 /// Effect classes an operation may declare (contract section 1).
 pub const Effect = enum { read, write, external, money, irreversible };
@@ -45,6 +52,9 @@ pub fn op(comptime spec: anytype) type {
     comptime {
         validateName(spec.name);
         if (spec.doc.len == 0) @compileError("bifrost: op \"" ++ spec.name ++ "\" needs a doc (rule doc-required)");
+        if (untrusted_mod.untrustedPath(spec.Input)) |p|
+            @compileError("bifrost: op \"" ++ spec.name ++ "\" takes an Untrusted value in its input at " ++ p ++
+                "; Untrusted marks output text (rule untrusted-in-input)");
         for (effects) |e| {
             if (e != .read and idempotency != .key_required) {
                 @compileError("bifrost: op \"" ++ spec.name ++ "\" declares effect ." ++ @tagName(e) ++
@@ -428,6 +438,7 @@ fn checkHandler(comptime O: type, comptime H: type) void {
 test {
     std.testing.refAllDecls(@This());
     _ = schema;
+    _ = untrusted_mod;
 }
 
 test "op rejects writes without idempotency" {
@@ -566,6 +577,8 @@ test "op declaration rules are compile errors" {
     // rule path-unknown-field:
     // _ = op(.{ .name = "x.y", .doc = "d", .effects = &.{.read}, .Input = struct { a: u8 }, .Output = struct {}, .Errors = error{A}, .paths = .{ .A = "/b" } });
     // rule next-unknown-op: serve an op whose `next` names an op that is not served.
+    // rule untrusted-in-input:
+    // _ = op(.{ .name = "x.y", .doc = "d", .effects = &.{.read}, .Input = struct { a: Untrusted([]const u8) }, .Output = struct {}, .Errors = error{} });
     try std.testing.expect(comptime pointerResolves(struct { a: []const struct { b: ?u8 } }, "/a/0/b"));
     try std.testing.expect(!comptime pointerResolves(struct { a: []const struct { b: u8 } }, "/a/x/b"));
     try std.testing.expect(!comptime pointerResolves(struct { a: u8 }, "/b"));
