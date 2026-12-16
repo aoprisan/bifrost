@@ -501,6 +501,16 @@ pub const App = struct {
     /// See `ServeOptions.context_headers`.
     context_headers: []const []const u8 = &.{},
 
+    /// The most a transport reads of a body: `max_body`, or more when a REST binding
+    /// takes more (`rest.Binding.max_body`); each route then checks its own limit.
+    pub fn readLimit(app: *const App) usize {
+        var n = app.max_body;
+        for (app.routes) |r| if (r.http) |b| if (b.max_body) |m| {
+            n = @max(n, m);
+        };
+        return n;
+    }
+
     /// Answer one request. Never fails: an internal failure becomes a 500 envelope.
     pub fn handle(app: *const App, arena: std.mem.Allocator, req: Request) Response {
         const allowed: ?[]const u8 = if (app.cors) |c| (if (req.origin) |o| c.allow(o) else null) else null;
@@ -639,6 +649,8 @@ pub const App = struct {
     }
 
     fn route(app: *const App, arena: std.mem.Allocator, req: Request, trace: []const u8) !Response {
+        if (req.body.len > app.max_body and (std.mem.eql(u8, req.path, "/mcp") or std.mem.startsWith(u8, req.path, "/op/")))
+            return problemResponse(arena, trace, try rest.tooLarge(arena, app.max_body));
         if (std.mem.eql(u8, req.path, "/mcp")) return mcp.handle(app, arena, req, trace);
         if (req.method == .GET) {
             if (try app.document(arena, req, trace)) |res| return res;
@@ -707,7 +719,9 @@ pub const App = struct {
         const b = r.http.?;
         const in: rest.Incoming = .{ .op = r.name, .binding = b, .path = req.path, .query = req.query, .head = head };
         const call: HttpCall = .{ .method = if (head) "HEAD" else @tagName(req.method), .path = req.path };
-        const input = switch (try rest.assemble(arena, b, found.args, req.query, req.body)) {
+        var limited = b;
+        if (limited.max_body == null) limited.max_body = app.max_body;
+        const input = switch (try rest.assemble(arena, limited, found.args, req.query, req.body)) {
             .ok => |text| text,
             .err => |p| return try rest.respond(arena, in, try app.refuseHttp(arena, trace, r.name, req.body, p, call)),
         };

@@ -15,7 +15,7 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const host.App, options: 
     var worker = try io.concurrent(runJobs, .{ io, gpa, app });
     defer worker.cancel(io);
     var adapter: Adapter = .{ .app = app, .gpa = gpa };
-    var server = try httpz.Server(*Adapter).init(io, gpa, .{ .address = .{ .ip = ip }, .request = .{ .max_body_size = app.max_body } }, &adapter);
+    var server = try httpz.Server(*Adapter).init(io, gpa, .{ .address = .{ .ip = ip }, .request = .{ .max_body_size = app.readLimit() } }, &adapter);
     defer server.deinit();
     defer server.stop();
     std.log.info("bifrost: listening on http://{s}:{d}", .{ options.address, options.port });

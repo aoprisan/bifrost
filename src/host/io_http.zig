@@ -109,7 +109,7 @@ fn handleOne(gpa: std.mem.Allocator, arena: std.mem.Allocator, app: *const host.
     if ((req.head.content_length orelse 0) > 0 or req.head.transfer_encoding == .chunked) {
         var tbuf: [256]u8 = undefined;
         const r = try req.readerExpectContinue(&tbuf);
-        body = r.allocRemaining(arena, .limited(app.max_body)) catch |err| switch (err) {
+        body = r.allocRemaining(arena, .limited(app.readLimit())) catch |err| switch (err) {
             error.StreamTooLong => return req.respond("request body too large\n", .{ .status = .payload_too_large, .keep_alive = false }),
             else => |e| return e,
         };
