@@ -29,6 +29,7 @@ holding:
 | `effects` | Subset of `read`, `write`, `external`, `money`, `irreversible`. |
 | `idempotency` | `none` (read-only ops) or `key_required` (any op with a non-read effect). |
 | `cost` | Optional abstract cost units per call. |
+| `job` | Optional; `true` when a call runs in the background as a job (section 2.1). |
 
 Every artifact below (OpenAPI, MCP tools, agent card, llms.txt, op descriptor, typed
 client) MUST be generated from the declaration. Nothing is written twice by hand.
@@ -50,6 +51,16 @@ client) MUST be generated from the declaration. Nothing is written twice by hand
 | `/_agent/trace/{id}` | GET | Recorded input, reads and decision for one request (schemas/trace.schema.json). |
 
 ### 2.1 Jobs
+
+An operation declared with `job: true` (published as `"job": true` in its descriptor)
+runs in the background. A live call, or a commit, that passes input validation answers
+202 with an envelope whose `error.code` is `job_started` (`retryable` false) and whose
+`job` member is the URL of the job document, `/_agent/jobs/{id}`; nothing in the body is
+the operation's output. Input and idempotency errors are still answered synchronously.
+A retry with the same `Idempotency-Key` and input MUST answer 202 with the same `job`
+URL until the job ends, and the job's `response` (with its own status) afterwards, as
+section 6 replays. Plan mode never starts a job. An operation with `money` or
+`irreversible` effects gets its approval (section 2.2) before its job starts.
 
 A job document has a `status` of `queued`, `running`, `succeeded`, `failed` or
 `cancelled`. `succeeded` and `failed` jobs MUST carry `response`, the envelope a
@@ -121,6 +132,7 @@ extensions):
 | --- | --- | --- |
 | 200 | – | Success (including plan mode). |
 | 202 | `approval_required` | `money`/`irreversible` effect awaiting a human; body has `approval` URL. *(Not covered: the suite auto-approves.)* |
+| 202 | `job_started` | The call runs as a job (section 2.1); body has `job` URL. *(Not covered: the reference app has no long-running operation.)* |
 | 400 | `invalid_input` | Schema violation; `path` = JSON Pointer of the first bad field (of the missing field, when a required one is absent). |
 | 404 | `unknown_op` | No such operation; `next` lists close names. |
 | 409 | `plan_stale` | Data read by the plan changed before commit. |
