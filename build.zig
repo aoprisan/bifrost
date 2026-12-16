@@ -57,6 +57,19 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(example);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = example.root_module })).step);
 
+    // The Garden game's multiplayer server ported from Rust (docs/garden-port.md).
+    const garden = b.addExecutable(.{
+        .name = "garden",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/garden/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "bifrost", .module = bifrost }},
+        }),
+    });
+    b.installArtifact(garden);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = garden.root_module })).step);
+
     // The author-agent CLI (`bifrost check`, `bifrost test`, ...). Depends on std only:
     // it drives `zig` as a child process and reads source text.
     const cli = b.addExecutable(.{
