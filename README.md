@@ -249,9 +249,10 @@ the rules and the milestones.
 
 ## Status
 
-0.7.0 (REST routes and app backends; not tagged yet, the latest tag is v0.5.0). All milestones in `AGENTS.md` are done. Public API names are kept stable, and
-any change is recorded in `docs/DECISIONS.md`. Op tests run on `host.Sim`. `sim/norn`
-runs a bifrost server on the `std_io` transport and its clients in a
+0.7.0, tagged v0.7.0 (REST routes and app backends; 0.6.0 was not tagged). All milestones
+in `AGENTS.md` are done. Public API names are kept stable, and any change is recorded in
+`docs/DECISIONS.md`. Op tests run on `host.Sim`. `sim/norn` runs a bifrost server on the
+`std_io` transport and its clients in a
 [norn](https://github.com/aoprisan/norn) world, through partitions and swarm faults
 (`just test-norn`). SQLite does its own I/O, which norn cannot see, so that test keeps
 the database in memory and does not crash the server.

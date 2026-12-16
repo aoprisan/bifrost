@@ -179,7 +179,8 @@ either failing.
       admin ops (`bf.runWith`, `<app> call`). `examples/garden` replicates the Garden
       game's Rust server (`docs/garden-port.md`); `just garden` and
       `tests/garden_live.py` pass on both transports, the contract suite still 13/13
-      (checked 2026-12-16).
+      (checked 2026-12-16). Tagged v0.7.0 on 2026-12-16 (with the REST routes;
+      v0.6.0 was not tagged).
 
 Feeds: apps that relay a live outside source, such as septar (IBKR quotes on the LAN).
 Design and the spike that motivated it: `docs/feeds.md`.
