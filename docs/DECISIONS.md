@@ -3,6 +3,12 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-16: No `bifrost new app`. The README's getting-started section gives the four
+  files of a new app (`build.zig`, `build.zig.zon` via `zig fetch --save`, `main.zig`,
+  `ops.zig` with the marker line). The app's build.zig installs the CLI from the
+  dependency and forwards `-Dsim-seed` to it. `bifrost test` passes `-Dsim-seed` only
+  with `--sim`, so an app that does not forward it still runs its tests. Found by
+  building an app from the v0.4.0 tarball; the walkthrough was checked step by step.
 - 2026-12-16: Job progress (contract 2.1, optional `progress`): `ctx.progress(done,
   total, message)` / `Tx.progress`. A job's run holds the store lock from start to end,
   so progress cannot go through SQLite: GETs and event streams would wait for the run.

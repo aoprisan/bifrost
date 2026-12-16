@@ -1,18 +1,25 @@
 # bifrost
 
-An agent-native web framework for Zig 0.17.
+An agent-native web framework for Zig 0.17. You declare each operation once, in its own
+file. bifrost derives everything an agent needs to find it, call it safely and recover
+from errors: a JSON Schema, an MCP tool, an OpenAPI entry, a dry run, idempotent
+retries, actionable errors and a trace of every call.
 
-- **Written by agents.** One file per operation, comptime-checked contracts, JSON
-  diagnostics, and a generated `AGENTS.md` for your app.
-- **Called by agents.** Every operation gets a JSON Schema, an MCP tool, an OpenAPI entry,
-  an agent card skill, actionable errors and a plan-then-commit dry run, all derived at
-  comptime from one declaration.
-- **Deterministic.** All I/O goes through `std.Io`, so the whole server runs under
-  [norn](https://github.com/aoprisan/norn)'s simulated `Io` and any production trace replays
-  bit for bit.
+- **Called by agents.** `POST /op/{name}` returns a JSON envelope. Errors are
+  problem+json with a `code`, a `next` op to try and the JSON Pointer of the bad input.
+  `?mode=plan` shows the effects without applying them and returns a commit token.
+  Discovery (`/llms.txt`, `/_agent/ops`, `/openapi.json`, the agent card, MCP at `/mcp`)
+  is generated from the declarations.
+- **Written by agents.** Each operation lives in its own file. Contract violations are
+  compile errors that name a rule. `bifrost check --json` and `bifrost test --json`
+  print one diagnostic per line. `bifrost new op` scaffolds an operation with its tests,
+  and `<app> agents-md` writes your app's `AGENTS.md`.
+- **Deterministic.** Handlers never touch I/O: they read and write through `ctx`. Every
+  call records a trace that replays on exactly what it read. Tests run on `host.Sim`, a
+  simulated `std.Io` with seeded entropy and a manual clock.
 
 ```zig
-pub const CreateInvoice = bf.op(.{
+pub const Op = bf.op(.{
     .name = "invoice.create",
     .doc = "Create a draft invoice for an existing customer.",
     .effects = &.{.write},
@@ -20,19 +27,203 @@ pub const CreateInvoice = bf.op(.{
     .Input = struct { customer_id: []const u8, lines: []const Line, currency: Currency = .EUR },
     .Output = struct { invoice_id: []const u8, total_cents: u64 },
     .Errors = error{ CustomerNotFound, CurrencyMismatch },
+    .next = .{ .CustomerNotFound = .{ .op = "customer.search", .why = "find the customer's id" } },
 });
+
+pub fn handle(ctx: *bf.Ctx, in: Op.Input) Op.Result { ... }
 ```
 
-bifrost implements [agent-contract](https://github.com/aoprisan/agent-contract) v0.1
-(copy in `docs/agent-contract.md`).
+## Features
+
+| | |
+| --- | --- |
+| Plan and commit | `?mode=plan` lists the effects and returns a commit token. `POST /op/{name}/commit` applies it, or answers 409 `plan_stale` / 410 `plan_expired`. |
+| Idempotency | Ops with side effects need an `Idempotency-Key`. Record ids derive from the key. A retry replays the response with `Idempotent-Replayed: true`. |
+| Errors | Zig error sets become problem+json, with `.next` hints and `.paths` pointers. A bad input gives `invalid_input` with the pointer to the first bad member. |
+| Store | SQLite: versioned JSON records through `ctx.read / list / insert / update / delete`. |
+| Jobs | Ops declared with `.job = true` answer 202 `job_started`. Their status is at `/_agent/jobs/{id}`, as JSON or server-sent events. Handlers report progress with `ctx.progress`. |
+| Approvals | Ops with `money` or `irreversible` effects wait for a human: 202 `approval_required`, then `<app> approvals approve ID`. |
+| Cost budgets | An op declares `.cost = N`, and `ServeOptions.cost_budget` caps what each caller spends per window (429 `budget_exceeded`). `caller_of` decides who the caller is. |
+| Outside services | `bf.external` declares a service and `ctx.external` calls it. In plan mode the call is planned, not made; on replay it gets the recorded response; in tests it is stubbed. |
+| Traces | Every call (HTTP and MCP) records a trace at `/_agent/trace/{id}`. `bf.testing.Harness.replayTrace` reruns it. |
+| Untrusted text | `bf.Untrusted([]const u8)` serialises as `{"untrusted": …}`, with `x-untrusted` in the schema, so callers treat it as data. |
+| MCP | Streamable HTTP: `initialize`, `ping`, `tools/list`, `tools/call`. The Origin header is checked. |
+
+bifrost implements [agent-contract](https://github.com/aoprisan/agents-web-framework) v0.3.0
+(spec copy in `docs/agent-contract.md`). `just conformance` runs the contract's Hurl
+suite against `examples/invoicing`, and all 13 files pass. Deviations and design choices
+are listed in `docs/DECISIONS.md`.
+
+## Getting started
+
+You need Zig 0.17.1. Make a directory for the app and add bifrost to it:
+
+```bash
+zig init --minimal
+```
+
+```bash
+zig fetch --save=bifrost https://github.com/aoprisan/bifrost/archive/refs/tags/v0.4.0.tar.gz
+```
+
+Replace `build.zig` with the following. It builds the app, installs the `bifrost` CLI
+next to it, and forwards `-Dsim-seed`, which `bifrost test --sim` passes:
+
+```zig
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const bifrost = b.dependency("bifrost", .{
+        .target = target,
+        .optimize = optimize,
+        .@"sim-seed" = b.option(u64, "sim-seed", "Seed for simulated tests (bifrost test --sim)"),
+    });
+
+    const exe = b.addExecutable(.{
+        .name = "todo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "bifrost", .module = bifrost.module("bifrost") }},
+        }),
+    });
+    b.installArtifact(exe);
+    b.installArtifact(bifrost.artifact("bifrost")); // the CLI
+
+    const run = b.addRunArtifact(exe);
+    run.step.dependOn(b.getInstallStep());
+    run.addPassthruArgs();
+    b.step("run", "Run the app (default: serve on :8080)").dependOn(&run.step);
+
+    const tests = b.addTest(.{ .root_module = exe.root_module });
+    b.step("test", "Run the app's tests").dependOn(&b.addRunArtifact(tests).step);
+}
+```
+
+Create `main.zig`:
+
+```zig
+const std = @import("std");
+const bf = @import("bifrost");
+const ops = @import("ops.zig");
+
+pub fn main(init: std.process.Init) !void {
+    return bf.run(init, ops.all, .{
+        .db_path = "todo.sqlite",
+        .info = .{ .name = "todo", .description = "A todo list." },
+    });
+}
+
+test {
+    _ = ops;
+}
+```
+
+Create `ops.zig`, the list of operations. `bifrost new op` adds each new op above the
+marker line:
+
+```zig
+pub const all = .{
+    // bifrost: new ops go above this line
+};
+
+test {
+    inline for (all) |o| @import("std").testing.refAllDecls(o);
+}
+```
+
+Build, then scaffold an operation:
+
+```bash
+zig build && ./zig-out/bin/bifrost new op todo.add
+```
+
+This creates `ops/todo_add.zig` (the op, a plan-mode test and a replay test) and
+`fixtures/todo_add.json`, and registers the op in `ops.zig`. Fill in the declaration and
+the handler:
+
+```zig
+pub const Todo = struct {
+    pub const id_prefix = "todo";
+    id: []const u8 = "",
+    title: []const u8,
+    done: bool = false,
+};
+
+pub const Op = bf.op(.{
+    .name = "todo.add",
+    .doc = "Add an item to the todo list and return its id.",
+    .effects = &.{.write},
+    .idempotency = .key_required,
+    .Input = struct {
+        title: []const u8,
+        pub const constraints = .{ .title = .{ .min_len = 1, .max_len = 200 } };
+    },
+    .Output = struct { id: []const u8 },
+    .Errors = error{},
+});
+
+pub fn handle(ctx: *bf.Ctx, in: Op.Input) Op.Result {
+    return .{ .id = try ctx.insert(Todo, .{ .title = in.title }) };
+}
+```
+
+Then give the generated tests (`Op.Input{ .title = "milk" }`) and the fixture
+(`"input": { "title": "milk" }`) an input. Check and test:
+
+```bash
+./zig-out/bin/bifrost check --json && ./zig-out/bin/bifrost test --json
+```
+
+```bash
+./zig-out/bin/bifrost test --json --sim --seeds 8
+```
+
+Serve it on :8080 and call it:
+
+```bash
+zig build run
+```
+
+```bash
+curl -s localhost:8080/op/todo.add -H 'Content-Type: application/json' -H 'Idempotency-Key: k1' -d '{"title":"milk"}'
+```
+
+```bash
+curl -s 'localhost:8080/op/todo.add?mode=plan' -H 'Content-Type: application/json' -H 'Idempotency-Key: k2' -d '{"title":"eggs"}'
+```
+
+```bash
+curl -s localhost:8080/llms.txt
+```
+
+An agent can also connect over MCP at `http://localhost:8080/mcp`. Other commands:
+`zig build run -- contract` prints the contract, `-- agents-md --write AGENTS.md`
+writes your app's agent guide, and `-- approvals` and `-- jobs` manage pending
+approvals and jobs.
+
+`examples/invoicing` is the full reference app. It shows reads with paging, `.next`
+hints, approvals, jobs with progress, costs and an outside service.
 
 ## Modules
 
 | Module | For |
 | --- | --- |
 | `bifrost` | The framework applications import. |
-| `bifrost_host` | The shared host core (transport, store, idempotency, traces) also used by [galdr](https://github.com/aoprisan/galdr). |
+| `bifrost_host` | The shared host core (transport, store, idempotency, plans, jobs, approvals, traces). [galdr](https://github.com/aoprisan/galdr) uses it too. |
+
+## Working on bifrost
+
+`just check` builds, checks formatting and lints. `just test` runs the unit tests.
+`just conformance` runs the contract suite. `AGENTS.md` describes the architecture,
+the rules and the milestones.
 
 ## Status
 
-Pre-alpha. The skeleton compiles toward the API above; see `AGENTS.md` for milestones.
+v0.4.0. All milestones in `AGENTS.md` are done. Public API names are kept stable, and
+any change is recorded in `docs/DECISIONS.md`. Tests run on `host.Sim`, which
+stands in for the simulated `Io` that [norn](https://github.com/aoprisan/norn) will
+provide. Sim covers `App.handle` but not the socket transport.
