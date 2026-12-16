@@ -18,6 +18,7 @@ pub const Op = bf.op(.{
     },
     .Output = struct { items: []const Item, next_cursor: ?[]const u8 },
     .Errors = error{},
+    .http = .{ .method = .GET, .path = "/invoices" },
 });
 
 pub fn handle(ctx: *bf.Ctx, in: Op.Input) Op.Result {

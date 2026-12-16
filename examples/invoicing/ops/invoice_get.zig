@@ -20,6 +20,7 @@ pub const Op = bf.op(.{
     .Errors = error{InvoiceNotFound},
     .next = .{ .InvoiceNotFound = .{ .op = "invoice.list", .why = "list invoices to find the id" } },
     .paths = .{ .InvoiceNotFound = "/invoice_id" },
+    .http = .{ .method = .GET, .path = "/invoices/{invoice_id}", .errors = .{ .InvoiceNotFound = 404 } },
 });
 
 pub fn handle(ctx: *bf.Ctx, in: Op.Input) Op.Result {

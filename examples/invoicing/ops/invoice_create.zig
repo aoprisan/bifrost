@@ -21,6 +21,7 @@ pub const Op = bf.op(.{
         .CurrencyMismatch = .{ .op = "customer.search", .why = "check the customer's currency" },
     },
     .paths = .{ .CustomerNotFound = "/customer_id", .CurrencyMismatch = "/currency" },
+    .http = .{ .method = .POST, .path = "/invoices", .status = 201, .location = "/invoices/{invoice_id}" },
 });
 
 pub fn handle(ctx: *bf.Ctx, in: Op.Input) Op.Result {

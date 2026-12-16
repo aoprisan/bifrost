@@ -20,6 +20,7 @@ pub const Op = bf.op(.{
     .Errors = error{DuplicateVatCode},
     .next = .{ .DuplicateVatCode = .{ .op = "customer.search", .why = "find the customer that already has this VAT code" } },
     .paths = .{ .DuplicateVatCode = "/vat_code" },
+    .http = .{ .method = .POST, .path = "/customers", .status = 201, .errors = .{ .DuplicateVatCode = 409 } },
 });
 
 pub fn handle(ctx: *bf.Ctx, in: Op.Input) Op.Result {

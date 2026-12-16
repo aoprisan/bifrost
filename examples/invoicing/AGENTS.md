@@ -11,18 +11,18 @@ from the repository root (`just agents-md`).
 
 Reference invoicing app for the agent contract: customers and draft invoices, amounts in integer cents.
 
-| Operation | Effects | Idempotency | Errors → next |
-| --- | --- | --- | --- |
-| `customer.create` | write | key_required | `duplicate_vat_code` → `customer.search` |
-| `customer.search` | read | none | none |
-| `invoice.create` | write | key_required | `customer_not_found` → `customer.search`; `currency_mismatch` → `customer.search` |
-| `invoice.get` | read | none | `invoice_not_found` → `invoice.list` |
-| `invoice.list` | read | none | none |
-| `invoice.issue` | write, irreversible | key_required | `invoice_not_found` → `invoice.list`; `already_issued` → `invoice.get` |
-| `invoice.totals` | read (job) | none | `customer_not_found` → `customer.search` |
-| `invoice.delete` | write, irreversible | key_required | `invoice_not_found` → `invoice.list`; `already_issued` → `invoice.get` |
-| `invoice.export` | read | none | `invoice_not_found` → `invoice.list` |
-| `invoice.send` | external | key_required | `invoice_not_found` → `invoice.list`; `not_issued` → `invoice.issue` |
+| Operation | Effects | Idempotency | Errors → next | HTTP route |
+| --- | --- | --- | --- | --- |
+| `customer.create` | write | key_required | `duplicate_vat_code` → `customer.search` | `POST /customers` |
+| `customer.search` | read | none | none |  |
+| `invoice.create` | write | key_required | `customer_not_found` → `customer.search`; `currency_mismatch` → `customer.search` | `POST /invoices` |
+| `invoice.get` | read | none | `invoice_not_found` → `invoice.list` | `GET /invoices/{invoice_id}` |
+| `invoice.list` | read | none | none | `GET /invoices` |
+| `invoice.issue` | write, irreversible | key_required | `invoice_not_found` → `invoice.list`; `already_issued` → `invoice.get` | `POST /invoices/{invoice_id}/issue` |
+| `invoice.totals` | read (job) | none | `customer_not_found` → `customer.search` |  |
+| `invoice.delete` | write, irreversible | key_required | `invoice_not_found` → `invoice.list`; `already_issued` → `invoice.get` | `DELETE /invoices/{invoice_id}` |
+| `invoice.export` | read | none | `invoice_not_found` → `invoice.list` |  |
+| `invoice.send` | external | key_required | `invoice_not_found` → `invoice.list`; `not_issued` → `invoice.issue` |  |
 
 ## Rules for changing this app
 
@@ -57,6 +57,10 @@ Reference invoicing app for the agent contract: customers and draft invoices, am
   (rule `untrusted-in-input`).
 - `.next` hints must name declared errors and served ops; `.paths` must point into
   the input (rules `next-unknown-error`, `next-unknown-op`, `path-unknown-field`).
+- `.http = .{ .method = .GET, .path = "/things/{id}" }` also serves an op as a plain
+  HTTP route (REST binding) for clients that are not agents: input from the path,
+  query and body, the output itself as the answer, errors as problem+json with the
+  statuses in `.errors` (else 422). Rules `http-*`; test with `Harness.request`.
 - A breaking change to a published op needs `.breaking = "why"` in its declaration,
   or `bifrost contract diff` fails; removing an op needs `--allow-removal`.
 - Replay fixtures live in `fixtures/<op>.json` and run with `Harness.replay`. Traces
