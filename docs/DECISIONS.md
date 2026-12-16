@@ -3,6 +3,31 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-16: `ctx.external` (outside services). The contract only names the `external`
+  effect, so the design is bifrost's own:
+  - **Declaring:** `bf.external(.{ name, doc, Request, Response, planned })` declares a
+    service. Handlers call `ctx.external(E, req)`, which needs `.external`.
+  - **Implementing:** the code that does the I/O is a plain function wired in `main`
+    with `ServeOptions.externals = bf.externals(.{ .{ E, impl } })`. Handlers still never
+    touch I/O. galdr can supply its own `host.Externals`.
+  - **Live mode:** the host calls the service inside the call's transaction (holding the
+    store lock), passing `key`, a hash of the op, its Idempotency-Key and the call's
+    position. A retry after a failure sends the same key, so services with idempotency
+    keys (payment APIs) charge once. A failure is 500 `internal`, retryable, and the
+    call's writes roll back; whatever the service already did stays done.
+  - **Plan mode:** nothing is called; `planned(req)` stands in. The plan lists an
+    `external` effect, `call <service>`.
+  - **Commit:** applying a plan's stored writes would skip the call, so a plan that made
+    outside calls is committed by running the call live again with the planned input,
+    key and ids, after the staleness check. Its `data` can therefore differ from the
+    plan's (the real response, not `planned`), a deviation from "returns the same data"
+    in contract section 5.
+  - **Traces:** the replay record keeps `externals: [{service, request, response}]`;
+    replay hands them back and never calls out. The contract's trace document shows
+    the calls as `external` effects only.
+  - **Tests:** `Harness.stub(E, fn)` answers calls (the simulated Io has no network);
+    `Harness.external_calls` lists them. Without a stub a call fails.
+  - **Not in the example:** the reference app has no outside service.
 - 2026-12-16: Cost budgets (contract sections 3 and 4). An op's `.cost` is what one
   call spends. `ServeOptions.cost_budget = .{ .units, .window_ns }` (default window
   1 h) limits each caller. The spec says neither who a caller is nor how a budget

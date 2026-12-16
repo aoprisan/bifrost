@@ -173,6 +173,55 @@ fn validateName(comptime n: []const u8) void {
     }
 }
 
+/// Declare an outside service (payments, email, a third-party API) that handlers call
+/// with `ctx.external`. `spec` fields:
+/// - `name`: dotted lowercase, e.g. `payments.charge` (rule op-name).
+/// - `doc`: what the service does, for an agent reader.
+/// - `Request`, `Response`: JSON-shaped types.
+/// - `planned`: `fn (Request) Response`, what plan mode pretends the service answered
+///   (plan mode never calls out), e.g. a placeholder charge id.
+/// The implementation, which does the I/O, is given to `serve` with `bf.externals`.
+pub fn external(comptime spec: anytype) type {
+    comptime validateName(spec.name);
+    if (spec.doc.len == 0) @compileError("bifrost: external \"" ++ spec.name ++ "\" needs a doc (rule doc-required)");
+    return struct {
+        pub const name: []const u8 = spec.name;
+        pub const doc: []const u8 = spec.doc;
+        pub const Request = spec.Request;
+        pub const Response = spec.Response;
+        pub const planned: fn (Request) Response = spec.planned;
+    };
+}
+
+/// The implementations of the app's outside services, for `ServeOptions.externals`:
+/// a tuple of `.{ E, impl }` pairs, `E` from `bf.external` and `impl` a
+/// `fn (io: std.Io, arena: std.mem.Allocator, key: []const u8, request: E.Request) anyerror!E.Response`.
+/// `key` is the same whenever the call is retried: send it as the service's idempotency
+/// key. Implementations do I/O, so they live outside `ops/` (rule handler-io).
+pub fn externals(comptime impls: anytype) host.Externals {
+    comptime {
+        for (impls, 0..) |pair, i| for (0..i) |j| {
+            if (std.mem.eql(u8, impls[j][0].name, pair[0].name))
+                @compileError("bifrost: external \"" ++ pair[0].name ++ "\" is implemented twice (rule external-unique)");
+        };
+    }
+    const S = struct {
+        fn call(_: ?*const anyopaque, req: host.ExternalRequest) anyerror![]const u8 {
+            inline for (impls) |pair| {
+                const E = pair[0];
+                if (std.mem.eql(u8, req.service, E.name)) {
+                    const typed = try std.json.parseFromSliceLeaky(E.Request, req.arena, req.request, .{ .allocate = .alloc_always });
+                    const out = try pair[1](req.io, req.arena, req.key, typed);
+                    return std.json.Stringify.valueAlloc(req.arena, out, .{});
+                }
+            }
+            std.log.scoped(.bifrost).warn("no implementation for external service \"{s}\"; add it to ServeOptions.externals", .{req.service});
+            return error.UnknownService;
+        }
+    };
+    return .{ .call = S.call };
+}
+
 /// Mode a request runs in. In `.plan`, writes and external calls are recorded, not applied.
 pub const Mode = host.Mode;
 
@@ -243,6 +292,20 @@ pub const Ctx = struct {
         try ctx.tx.delete(comptime tableOf(T), id);
     }
 
+    /// Call outside service `E` (declared with `bf.external`). Needs `.external`. In
+    /// `.plan` mode nothing is called and `E.planned(request)` comes back; on trace
+    /// replay, the recorded response. The call and its response are recorded in the
+    /// trace and listed as an `external` effect. A failure (or a response that does not
+    /// decode as `E.Response`) is `error.ExternalFailed`: 500, retryable, nothing applied.
+    pub fn external(ctx: *Ctx, comptime E: type, request: E.Request) FrameworkError!E.Response {
+        try ctx.need(.external);
+        const req = try std.json.Stringify.valueAlloc(ctx.arena, request, .{});
+        const planned = try std.json.Stringify.valueAlloc(ctx.arena, E.planned(request), .{});
+        const res = try ctx.tx.external(E.name, req, planned);
+        return std.json.parseFromSliceLeaky(E.Response, ctx.arena, res, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+            error.ExternalFailed;
+    }
+
     fn need(ctx: *const Ctx, e: Effect) error{EffectNotDeclared}!void {
         for (ctx.declared) |d| if (d == e) return;
         return error.EffectNotDeclared;
@@ -298,7 +361,7 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, comptime ops: anytype, options:
     if (info.public_url == null) info.public_url = std.fmt.bufPrint(&url_buf, "http://{s}:{d}", .{ options.address, options.port }) catch null;
     const docs = try contract.build(gpa, ops, info, &descs);
     defer contract.free(gpa, docs);
-    const app: host.App = .{ .io = io, .routes = &table, .store = &store, .docs = docs, .allowed_origins = options.allowed_origins, .auto_approve = options.auto_approve, .cost_budget = options.cost_budget };
+    const app: host.App = .{ .io = io, .routes = &table, .store = &store, .docs = docs, .allowed_origins = options.allowed_origins, .auto_approve = options.auto_approve, .cost_budget = options.cost_budget, .externals = options.externals };
     if (options.auto_approve) std.log.warn("AUTO-APPROVE is on: money/irreversible operations run without a human (conformance testing only)", .{});
     return host.Transport.serve(io, gpa, &app, options);
 }
@@ -353,7 +416,7 @@ fn approvalsCommand(init: std.process.Init, comptime ops: anytype, options: host
     const path = try arena.dupeSentinel(u8, options.db_path, 0);
     var store = try host.Store.open(path);
     defer store.close();
-    const app: host.App = .{ .io = init.io, .routes = &table, .store = &store };
+    const app: host.App = .{ .io = init.io, .routes = &table, .store = &store, .externals = options.externals };
 
     const sub: []const u8 = if (args.len > 0) args[0] else "list";
     if (std.mem.eql(u8, sub, "list")) {
@@ -1349,4 +1412,115 @@ test "budgets: a .cost op spends the caller's budget, then 429" {
     try std.testing.expectEqual(@as(i64, 3600), over.envelope.get("error").?.object.get("retry_after").?.integer);
     h.advance(std.time.ns_per_hour);
     try std.testing.expectEqual(@as(u16, 200), (try h.call("quote.get", .{}, .{})).status);
+}
+
+const ext_app = struct {
+    const ChargeRequest = struct { amount: i64 };
+    const ChargeResponse = struct { charge_id: []const u8 };
+    const Charge = external(.{
+        .name = "payments.charge",
+        .doc = "Charge a card; returns the charge id.",
+        .Request = ChargeRequest,
+        .Response = ChargeResponse,
+        .planned = struct {
+            fn f(_: ChargeRequest) ChargeResponse {
+                return .{ .charge_id = "ch_planned" };
+            }
+        }.f,
+    });
+
+    const Payment = struct { id: []const u8 = "", charge_id: []const u8, amount: i64 };
+
+    const Pay = op(.{
+        .name = "order.pay",
+        .doc = "Charge an amount and record the payment.",
+        .effects = &.{ .write, .external },
+        .idempotency = .key_required,
+        .Input = struct { amount: i64 },
+        .Output = struct { payment_id: []const u8, charge_id: []const u8 },
+        .Errors = error{},
+    });
+
+    fn pay(ctx: *Ctx, in: Pay.Input) Pay.Result {
+        const charge = try ctx.external(Charge, .{ .amount = in.amount });
+        const id = try ctx.insert(Payment, .{ .charge_id = charge.charge_id, .amount = in.amount });
+        return .{ .payment_id = id, .charge_id = charge.charge_id };
+    }
+
+    const Sneaky = op(.{
+        .name = "order.sneaky",
+        .doc = "Calls out without declaring .external.",
+        .effects = &.{.write},
+        .idempotency = .key_required,
+        .Input = struct {},
+        .Output = struct { charge_id: []const u8 },
+        .Errors = error{},
+    });
+
+    fn sneaky(ctx: *Ctx, _: Sneaky.Input) Sneaky.Result {
+        return .{ .charge_id = (try ctx.external(Charge, .{ .amount = 1 })).charge_id };
+    }
+
+    const ops = .{ .{ Pay, pay }, .{ Sneaky, sneaky } };
+
+    fn fakeCharge(req: Charge.Request) anyerror!Charge.Response {
+        return .{ .charge_id = if (req.amount > 0) "ch_real" else return error.Declined };
+    }
+
+    fn realCharge(_: std.Io, arena: std.mem.Allocator, key: []const u8, req: Charge.Request) anyerror!Charge.Response {
+        return .{ .charge_id = try std.fmt.allocPrint(arena, "ch_{d}_{s}", .{ req.amount, key[0..8] }) };
+    }
+};
+
+test "external: ctx.external calls the service live, pretends in a plan, replays from the trace" {
+    var h = try testing.Harness(ext_app.ops).init(std.testing.allocator);
+    defer h.deinit();
+
+    const unstubbed = try h.call("order.pay", .{ .amount = 5 }, .{ .key = "a" });
+    try std.testing.expectEqual(@as(u16, 500), unstubbed.status);
+    try std.testing.expectEqual(@as(usize, 0), try h.recordCount());
+
+    try h.stub(ext_app.Charge, ext_app.fakeCharge);
+    const paid = try h.call("order.pay", .{ .amount = 5 }, .{ .key = "b" });
+    try std.testing.expectEqual(@as(u16, 200), paid.status);
+    try expectEqualStrings("ch_real", paid.data().?.object.get("charge_id").?.string);
+    try std.testing.expectEqual(@as(usize, 1), h.external_calls.items.len);
+    try expectEqualStrings("{\"amount\":5}", h.external_calls.items[0].request);
+    try std.testing.expect(std.mem.startsWith(u8, h.external_calls.items[0].key, "ext_"));
+
+    // The trace replays from the recorded response, without calling the service.
+    try h.replayTrace((try h.replayRecord(paid)).?.body);
+    try std.testing.expectEqual(@as(usize, 1), h.external_calls.items.len);
+
+    const plan = try h.call("order.pay", .{ .amount = 7 }, .{ .mode = .plan, .key = "c" });
+    try expectEqualStrings("ch_planned", plan.data().?.object.get("charge_id").?.string);
+    try std.testing.expectEqual(@as(usize, 1), h.external_calls.items.len);
+    var kinds: [2][]const u8 = undefined;
+    for (plan.plan().?.get("effects").?.array.items, &kinds) |e, *k| k.* = e.object.get("kind").?.string;
+    try expectEqualStrings("insert", kinds[0]);
+    try expectEqualStrings("external", kinds[1]);
+    const committed = try h.commit("order.pay", plan, "c");
+    try std.testing.expectEqual(@as(u16, 200), committed.status);
+    try expectEqualStrings("ch_real", committed.data().?.object.get("charge_id").?.string);
+    try std.testing.expectEqual(@as(usize, 2), h.external_calls.items.len);
+
+    const declined = try h.call("order.pay", .{ .amount = 0 }, .{ .key = "d" });
+    try std.testing.expectEqual(@as(u16, 500), declined.status);
+    try std.testing.expect(declined.envelope.get("error").?.object.get("retryable").?.bool);
+
+    const sneaky = try h.call("order.sneaky", .{}, .{ .key = "e" });
+    try std.testing.expectEqual(@as(u16, 500), sneaky.status);
+    try std.testing.expectEqual(@as(usize, 3), h.external_calls.items.len);
+}
+
+test "external: bf.externals dispatches by service name" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ext = externals(.{.{ ext_app.Charge, ext_app.realCharge }});
+    const req: host.ExternalRequest = .{ .io = std.testing.io, .arena = arena, .service = "payments.charge", .request = "{\"amount\":3}", .key = "ext_0123456789" };
+    try expectEqualStrings("{\"charge_id\":\"ch_3_ext_0123\"}", try ext.call(ext.ctx, req));
+    var other = req;
+    other.service = "mail.send";
+    try std.testing.expectError(error.UnknownService, ext.call(ext.ctx, other));
 }
