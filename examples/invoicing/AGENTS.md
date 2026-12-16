@@ -20,6 +20,9 @@ Reference invoicing app for the agent contract: customers and draft invoices, am
 | `invoice.list` | read | none | none |
 | `invoice.issue` | write, irreversible | key_required | `invoice_not_found` → `invoice.list`; `already_issued` → `invoice.get` |
 | `invoice.totals` | read (job) | none | `customer_not_found` → `customer.search` |
+| `invoice.delete` | write, irreversible | key_required | `invoice_not_found` → `invoice.list`; `already_issued` → `invoice.get` |
+| `invoice.export` | read | none | `invoice_not_found` → `invoice.list` |
+| `invoice.send` | external | key_required | `invoice_not_found` → `invoice.list`; `not_issued` → `invoice.issue` |
 
 ## Rules for changing this app
 
