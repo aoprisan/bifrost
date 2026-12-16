@@ -1733,6 +1733,8 @@ pub const App = struct {
         const resource = name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
         for (app.routes) |r| {
             if (out.items.len == 3) break;
+            // Live-channel commands cannot be called as operations: never suggest one.
+            if (r.live) continue;
             const same_resource = resource.len > 0 and std.mem.startsWith(u8, r.name, resource) and
                 r.name.len > resource.len and r.name[resource.len] == '.';
             if (same_resource or editDistanceAtMost(name, r.name, 3)) {
@@ -2624,6 +2626,24 @@ test "App.handle: unknown op suggests close names" {
     const e = v.object.get("error").?.object;
     try testing.expectEqualStrings("unknown_op", e.get("code").?.string);
     try testing.expect(e.get("next").?.array.items.len >= 1);
+}
+
+test "closeNames never suggests a live-channel command" {
+    const call = struct {
+        fn call(_: *const Call) Outcome {
+            return .{ .ok = .{ .data = "{}" } };
+        }
+    }.call;
+    const routes = [_]Route{
+        .{ .name = "stream.subscribe", .call = call, .live = true },
+        .{ .name = "stream.status", .call = call },
+    };
+    const app: App = .{ .io = testing.io, .routes = &routes, .store = undefined };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const next = try app.closeNames(arena_state.allocator(), "stream.subscrib");
+    try testing.expectEqual(@as(usize, 1), next.len);
+    try testing.expectEqualStrings("stream.status", next[0].op);
 }
 
 test "App.handle: 428 without Idempotency-Key on a keyed op" {

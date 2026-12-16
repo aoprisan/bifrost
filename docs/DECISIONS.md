@@ -3,6 +3,10 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-16: A 404 `unknown_op` no longer suggests live-channel commands
+  (`Route.live`) in `next`: they are hidden from `/op` and MCP, so naming one sent the
+  caller to an op it cannot run (`App.closeNames`; checked by a host test and
+  `tests/quotes.hurl`).
 - 2026-12-16: Feeds, live topics and quiet reads, version 0.8.0 (`docs/feeds.md`,
   `examples/quotes`). App tasks are declared with `bf.task(name, run, .{restart, data})`
   and supervised by the host (`src/host/feed.zig`): an error restarts the task after a
