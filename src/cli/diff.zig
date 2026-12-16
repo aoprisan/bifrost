@@ -6,7 +6,9 @@
 //! a field, a field stops being required, gains enum values or may now be null; any
 //! type change; new effect kinds; idempotency `none` → `key_required`; an op that
 //! becomes a job or stops being one (callers get 202 `job_started` instead of the
-//! result, or the reverse).
+//! result, or the reverse); an op that becomes priced or costs more units (callers'
+//! budgets run out sooner, answering 429 `budget_exceeded`). A lower or dropped cost
+//! is reported as not breaking.
 //! A breaking change to an op is acknowledged when the new descriptor's `breaking`
 //! text is set and differs from the old one. Removals have no declaration left to
 //! carry that text, so they are acknowledged with `--allow-removal`.
@@ -92,6 +94,12 @@ fn compareOp(c: Ctx, o: std.json.ObjectMap, n: std.json.ObjectMap) !void {
     const nj = if (n.get("job")) |v| v == .bool and v.bool else false;
     if (oj != nj) try c.add("/job", if (nj) "now_a_job" else "no_longer_a_job", true);
 
+    // Cost: absent means free. More units per call spend a caller's budget sooner.
+    const oc = costOf(o);
+    const nc = costOf(n);
+    if (nc > oc) try c.add("/cost", if (oc == 0) "cost_added" else "cost_raised", true);
+    if (nc < oc) try c.add("/cost", if (nc == 0) "cost_removed" else "cost_lowered", false);
+
     const oerr = o.get("errors").?.array.items;
     const nerr = n.get("errors").?.array.items;
     for (nerr) |e| if (find2(oerr, e) == null)
@@ -107,6 +115,15 @@ fn compareOp(c: Ctx, o: std.json.ObjectMap, n: std.json.ObjectMap) !void {
 /// before bifrost 0.2.
 fn schemaOf(m: std.json.ObjectMap, comptime which: []const u8) Value {
     return m.get(which ++ "_schema") orelse m.get(which).?;
+}
+
+/// The descriptor's `cost` in units per call; 0 when absent (a free op).
+fn costOf(m: std.json.ObjectMap) i64 {
+    const v = m.get("cost") orelse return 0;
+    return switch (v) {
+        .integer => |i| i,
+        else => 0,
+    };
 }
 
 fn codeOf(e: Value) []const u8 {
@@ -361,6 +378,19 @@ test "an op becoming a job is breaking" {
     const new = doc(op(base_meta ++ "\"job\":true,", obj_in, obj_out));
     try testing.expect(has(try diff(a.allocator(), old, new, .{}), "/job", "now_a_job", true));
     try testing.expect(has(try diff(a.allocator(), new, old, .{}), "/job", "no_longer_a_job", true));
+}
+
+test "a priced op or a higher cost is breaking; a lower cost is not" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const free = doc(op(base_meta, obj_in, obj_out));
+    const two = doc(op(base_meta ++ "\"cost\":2,", obj_in, obj_out));
+    const five = doc(op(base_meta ++ "\"cost\":5,", obj_in, obj_out));
+    try testing.expect(has(try diff(a.allocator(), free, two, .{}), "/cost", "cost_added", true));
+    try testing.expect(has(try diff(a.allocator(), two, five, .{}), "/cost", "cost_raised", true));
+    try testing.expect(has(try diff(a.allocator(), five, two, .{}), "/cost", "cost_lowered", false));
+    try testing.expect(has(try diff(a.allocator(), two, free, .{}), "/cost", "cost_removed", false));
+    try testing.expectEqual(@as(usize, 0), (try diff(a.allocator(), two, two, .{})).len);
 }
 
 test "breaking text acknowledges an op's breaking changes once" {

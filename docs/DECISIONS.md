@@ -3,6 +3,9 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-16: `bifrost contract diff` compares `cost`: `cost_added` (a free op becomes
+  priced) and `cost_raised` are breaking, because callers' budgets run out sooner;
+  `cost_lowered` and `cost_removed` are not. An absent `cost` counts as 0.
 - 2026-12-16: `ctx.external` (outside services). The contract only names the `external`
   effect, so the design is bifrost's own:
   - **Declaring:** `bf.external(.{ name, doc, Request, Response, planned })` declares a
