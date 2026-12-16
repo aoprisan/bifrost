@@ -250,8 +250,10 @@ pub fn agentsMd(arena: std.mem.Allocator, comptime ops: anytype, info: host.Info
         \\  with a `job` URL. Test them with `Harness.runJobs` and `Harness.job`;
         \\  `<app> jobs [list [--all] | cancel ID]` shows and cancels them.
         \\- `.cost = N` makes each call spend N units of the caller's budget
-        \\  (`ServeOptions.cost_budget`, per peer IP address and window); callers get 429
-        \\  `budget_exceeded` with `retry_after` once it is spent. Test with `Harness.cost_budget`.
+        \\  (`ServeOptions.cost_budget`, per caller and window; the caller is the peer IP
+        \\  address unless `ServeOptions.caller_of` says otherwise, e.g.
+        \\  `bf.host.callers.credential`); callers get 429 `budget_exceeded` with
+        \\  `retry_after` once it is spent. Test with `Harness.cost_budget`.
         \\- Output and record fields holding text from users or third parties are
         \\  `bf.Untrusted([]const u8)`, sent as `{{"untrusted": ...}}`; set them with
         \\  `bf.untrusted(text)` and read `.value`. Not allowed in `Input`

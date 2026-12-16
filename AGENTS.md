@@ -113,8 +113,10 @@ either failing.
       `Harness.runJobs` / `Harness.job`; `<app> jobs [list [--all] | cancel ID]`.
       Checked 2026-12-16 by tests, end to end on a server, and `02-jobs.hurl`.
 - [x] **Cost budgets.** `.cost = N` ops report `cost: {units, remaining}`;
-      `ServeOptions.cost_budget` limits each caller (peer IP) per window, answering 429
+      `ServeOptions.cost_budget` limits each caller per window, answering 429
       `budget_exceeded` with `retry_after`; `contract diff` flags a new or higher cost.
+      The caller is the peer IP unless `ServeOptions.caller_of` decides (`host.callers`:
+      `peer`, `header(name)`, `credential`, `forwardedFor(trusted)`).
       `Harness.cost_budget` / `.caller` for tests. Checked 2026-12-16 by tests and end
       to end on a server, and `03-cost.hurl` (contract v0.3.0).
 - [x] **Outside services.** `bf.external` declares a service, `ctx.external` calls it
