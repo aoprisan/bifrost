@@ -14,6 +14,8 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const host.App, options: 
     };
     var worker = try io.concurrent(runJobs, .{ io, gpa, app });
     defer worker.cancel(io);
+    var pinger = try io.concurrent(pingLive, .{ io, app });
+    defer pinger.cancel(io);
     var adapter: Adapter = .{ .app = app, .gpa = gpa };
     var server = try httpz.Server(*Adapter).init(io, gpa, .{ .address = .{ .ip = ip }, .request = .{ .max_body_size = app.readLimit() } }, &adapter);
     defer server.deinit();
@@ -27,6 +29,16 @@ fn runJobs(io: std.Io, gpa: std.mem.Allocator, app: *const host.App) void {
     while (true) {
         _ = app.runJobs(gpa) catch |err| std.log.err("bifrost: running jobs failed: {s}", .{@errorName(err)});
         io.sleep(.fromNanoseconds(host.job_poll_ns), .awake) catch return;
+    }
+}
+
+/// Ping the live channel's sockets every `live.ping_ns`, until cancelled.
+fn pingLive(io: std.Io, app: *const host.App) void {
+    const hub = app.hub orelse return;
+    const ns = (app.live orelse host.live.Options{}).ping_ns;
+    while (true) {
+        io.sleep(.fromNanoseconds(ns), .awake) catch return;
+        hub.pingAll();
     }
 }
 
@@ -89,7 +101,7 @@ const LiveClient = struct {
     }
 
     pub fn afterInit(self: *LiveClient) !void {
-        self.member = try self.hub.join(self.subject, .{ .ctx = self.conn, .send = send });
+        self.member = try self.hub.join(self.subject, .{ .ctx = self.conn, .send = send, .ping = ping });
     }
 
     /// Clients say nothing on the live channel; whatever they send is ignored.
@@ -103,6 +115,11 @@ const LiveClient = struct {
     fn send(ctx: *anyopaque, message: []const u8) void {
         const conn: *httpz.websocket.Conn = @ptrCast(@alignCast(ctx));
         conn.write(message) catch {};
+    }
+
+    fn ping(ctx: *anyopaque) void {
+        const conn: *httpz.websocket.Conn = @ptrCast(@alignCast(ctx));
+        conn.writePing(@constCast("")) catch {};
     }
 };
 

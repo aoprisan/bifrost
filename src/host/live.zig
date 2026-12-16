@@ -14,6 +14,8 @@ const std = @import("std");
 pub const Sink = struct {
     ctx: *anyopaque,
     send: *const fn (ctx: *anyopaque, message: []const u8) void,
+    /// Send a WebSocket ping (`Hub.pingAll`); null when the transport pings by itself.
+    ping: ?*const fn (ctx: *anyopaque) void = null,
 };
 
 /// How the live channel is served.
@@ -88,6 +90,13 @@ pub const Hub = struct {
             if (to) |t| if (!std.mem.eql(u8, t, c.subject)) continue;
             c.sink.send(c.sink.ctx, message);
         }
+    }
+
+    /// Ping every connection whose sink can (keeps idle sockets open through proxies).
+    pub fn pingAll(h: *Hub) void {
+        h.mutex.lockUncancelable(h.io);
+        defer h.mutex.unlock(h.io);
+        for (h.conns.items) |c| if (c.sink.ping) |p| p(c.sink.ctx);
     }
 
     /// Open connections.
