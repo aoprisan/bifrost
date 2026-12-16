@@ -116,7 +116,7 @@ either failing.
       `ServeOptions.cost_budget` limits each caller (peer IP) per window, answering 429
       `budget_exceeded` with `retry_after`; `contract diff` flags a new or higher cost.
       `Harness.cost_budget` / `.caller` for tests. Checked 2026-12-16 by tests and end
-      to end on a server. The suite has no priced op.
+      to end on a server, and `03-cost.hurl` (contract v0.3.0).
 - [x] **Outside services.** `bf.external` declares a service, `ctx.external` calls it
       (`.external` effect): live through `ServeOptions.externals = bf.externals(...)` with
       a retry-stable key, `planned` in plan mode, recorded responses on replay. A plan
@@ -125,11 +125,11 @@ either failing.
 - [x] **Contract v0.2.0.** The pin moves to agent-contract v0.2.0: `just conformance`
       passes all 10 files (94 requests), `02-jobs.hurl` included; traces use outcome
       `job_started`. Tagged v0.2.0 on 2026-12-16.
-- [ ] **Contract v0.3.0.** The reference app's `invoice.delete` (always gated:
+- [x] **Contract v0.3.0.** The reference app's `invoice.delete` (always gated:
       `ServeOptions.auto_approve_except`), `invoice.export` (`.cost = 10` under a 30-unit
       budget) and `invoice.send` (outside service `mail.send`, a fake). `just conformance`
-      passes all 13 files against the contract PR head (checked 2026-12-16); waiting for
-      the contract's v0.3.0 tag.
+      passes all 13 files (126 requests), checked 2026-12-16. Tagged v0.3.0 on
+      2026-12-16.
 
 ## Definition of done
 
