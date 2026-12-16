@@ -39,19 +39,60 @@ client) MUST be generated from the declaration. Nothing is written twice by hand
 | --- | --- | --- |
 | `/op/{name}` | POST | Call. Body = input JSON. `?mode=plan` = dry run. |
 | `/op/{name}/commit` | POST | Apply a plan. Body `{"commit_token": "..."}`. |
-| `/mcp` | POST, GET | MCP over Streamable HTTP. One tool per operation. |
+| `/mcp` | POST, GET | MCP over Streamable HTTP (section 2.3). One tool per operation. |
 | `/openapi.json` | GET | OpenAPI 3.1. |
 | `/.well-known/agent-card.json` | GET | A2A agent card. One skill per operation. |
 | `/llms.txt` | GET | One line per operation + link to its descriptor. |
 | `/_agent/ops` | GET | List of op descriptors. |
 | `/_agent/ops/{name}` | GET | Op descriptor (schemas/op-descriptor.schema.json). |
-| `/_agent/jobs/{id}` | GET | Long-running op status; SSE with `Accept: text/event-stream`. |
-| `/_agent/approvals/{id}` | GET | Human-approval gate state. |
-| `/_agent/trace/{id}` | GET | Recorded input, reads and decision for one request. |
+| `/_agent/jobs/{id}` | GET | Long-running op status (schemas/job.schema.json); SSE with `Accept: text/event-stream`. |
+| `/_agent/approvals/{id}` | GET | Human-approval gate state (schemas/approval.schema.json). |
+| `/_agent/trace/{id}` | GET | Recorded input, reads and decision for one request (schemas/trace.schema.json). |
+
+### 2.1 Jobs
+
+A job document has a `status` of `queued`, `running`, `succeeded`, `failed` or
+`cancelled`. `succeeded` and `failed` jobs MUST carry `response`, the envelope a
+synchronous call would have returned (`ok` true and false respectively); `queued` and
+`running` jobs MUST NOT. With `Accept: text/event-stream` the server sends one event per
+change, named after the status, whose `data` is the full job document, and closes the
+stream after a terminal status. *(Not covered by the suite: the reference app has no
+long-running operation.)*
+
+### 2.2 Approvals
+
+A 202 `approval_required` envelope carries `approval`, the URL of an approval document.
+Its `status` is `pending`, `approved`, `rejected` or `expired`; `effects` lists what the
+call will apply and holds at least one `money` or `irreversible` effect. `approved` and
+`rejected` approvals MUST carry `decided_at`; `pending` ones MUST NOT. Once approved the
+server runs the call and stores its envelope in `response`. A human's `reason` is free
+text and is wrapped as untrusted (section 8). *(Not covered by the suite:
+it runs with `AGENT_CONTRACT_AUTO_APPROVE=1`, so no approval is ever pending.)*
+
+### 2.3 MCP
+
+`/mcp` speaks MCP over Streamable HTTP. To keep three implementations identical and
+testable, the contract pins the choices MCP leaves open:
+
+- The server MUST support protocol version `2025-11-25`.
+- A POST carrying one JSON-RPC request MUST be answered with `Content-Type:
+  application/json`, not an SSE stream. A notification gets 202 with no body.
+- The `initialize` response MUST carry an `Mcp-Session-Id` header; later requests send
+  it back, along with `MCP-Protocol-Version`.
+- `initialize` declares the `tools` capability.
+- `tools/list` returns every tool in one page (no `nextCursor`), one per operation:
+  - `name` is the operation name with each `.` replaced by `_` (`invoice.create` →
+    `invoice_create`), because some clients reject dots in tool names. A framework MUST
+    reject an app in which two operations map to the same tool name. *(Not covered:
+    framework-side check.)*
+  - `description` equals the descriptor's `doc`.
+  - `inputSchema` equals the descriptor's `input_schema`, value for value.
 
 ## 3. Envelope
 
-Every `/op/*` response body is an envelope (schemas/envelope.schema.json):
+Every `/op/*` response body is an envelope (schemas/envelope.schema.json). Framework
+errors (section 4) use `type` `urn:agent-contract:{code}`; domain errors use
+`urn:op:{op}:{code}`.
 
 ```json
 { "ok": true, "data": { }, "trace": "tr_…", "truncated": false, "cost": { "units": 1, "remaining": 999 } }
@@ -79,15 +120,15 @@ extensions):
 | HTTP | `code` | When |
 | --- | --- | --- |
 | 200 | – | Success (including plan mode). |
-| 202 | `approval_required` | `money`/`irreversible` effect awaiting a human; body has `approval` URL. |
-| 400 | `invalid_input` | Schema violation; `path` = JSON Pointer of the first bad field. |
+| 202 | `approval_required` | `money`/`irreversible` effect awaiting a human; body has `approval` URL. *(Not covered: the suite auto-approves.)* |
+| 400 | `invalid_input` | Schema violation; `path` = JSON Pointer of the first bad field (of the missing field, when a required one is absent). |
 | 404 | `unknown_op` | No such operation; `next` lists close names. |
 | 409 | `plan_stale` | Data read by the plan changed before commit. |
 | 410 | `plan_expired` | Commit token expired or already used. |
 | 422 | domain code | A declared domain error. |
 | 428 | `idempotency_key_required` | Non-read op called without `Idempotency-Key`. |
-| 429 | `budget_exceeded` | Cost budget exhausted; `retry_after` set. |
-| 500 | `internal` | Bug. `retryable` true only for transient faults. |
+| 429 | `budget_exceeded` | Cost budget exhausted; `retry_after` set. *(Not covered: a caller cannot exhaust a budget on demand.)* |
+| 500 | `internal` | Bug. `retryable` true only for transient faults. *(Not covered: no way to cause one.)* |
 
 ## 5. Plan and commit
 
@@ -103,14 +144,17 @@ report the same ids.
 ## 6. Idempotency
 
 A repeated `Idempotency-Key` for the same op and same body returns the stored response
-with header `Idempotent-Replayed: true`. The same key with a different body returns 422
+with header `Idempotent-Replayed: true`. Only `trace` differs: the replay gets its own
+trace, whose `decision.outcome` is `replayed` and whose `effects` is empty. The same key with a different body returns 422
 `idempotency_key_reused`.
 
 ## 7. Token budget
 
 Requests MAY send `X-Agent-Budget: <approx tokens>` and `?fields=a,b.c`. Lists use
 `cursor`/`next_cursor`. A trimmed response sets `truncated: true` and says how to fetch
-the rest. Servers MUST NOT cut data silently.
+the rest. Servers MUST NOT cut data silently. *(Tested: `fields` with top-level names,
+`cursor`/`next_cursor`, and `truncated: true` under a small budget. Not tested: dotted
+`fields`, and how the response says to fetch the rest, which this version does not define.)*
 
 ## 8. Untrusted text
 
@@ -119,9 +163,21 @@ Output fields holding free text supplied by users or third parties MUST be seria
 
 ## 9. Traces
 
-Every response has a `trace` id. `/_agent/trace/{id}` returns
-`{ "op", "input", "reads", "decision", "effects", "started_at", "duration_ms" }`.
+Every response has a `trace` id. `/_agent/trace/{id}` returns a trace document
+(schemas/trace.schema.json):
+`{ "id", "op", "mode", "input", "reads", "decision", "effects", "started_at", "duration_ms" }`.
+
+- `mode` is `call`, `plan` or `commit`.
+- `reads` lists every value the handler read through the framework as
+  `{ "target", "key", "version" }`, in order; `version` is `null` when nothing was found.
+  Commit compares these versions to decide `plan_stale` (section 5).
+- `decision` is `{ "outcome", "status", "code"? }` with `outcome` one of `ok`, `error`,
+  `approval_required`, `replayed`; `code` is required when `outcome` is `error`.
+- `effects` lists the effects actually applied (same shape as plan effects), so it is
+  empty for plan mode, errors and replays.
+
 A framework MUST be able to replay a trace in tests and get the same decision.
+*(Not covered by the suite: replay happens in a framework's own tests.)*
 
 ## 10. Author-agent requirements
 
