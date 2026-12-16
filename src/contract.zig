@@ -85,6 +85,7 @@ fn descriptorOpen(comptime O: type) []const u8 {
             ",\"effects\":" ++ effectsJson(O) ++
             ",\"idempotency\":\"" ++ @tagName(O.idempotency_mode) ++ "\"" ++
             (if (O.job) ",\"job\":true" else "") ++
+            (if (O.auth != .none) ",\"auth\":\"" ++ @tagName(O.auth) ++ "\"" else "") ++
             (if (O.cost) |c| std.fmt.comptimePrint(",\"cost\":{d}", .{c}) else "") ++
             ",\"input_schema\":" ++ O.input_schema ++
             ",\"output_schema\":" ++ O.output_schema ++
@@ -205,7 +206,8 @@ pub fn openapiPaths(comptime O: type) []const u8 {
         const failures = ",\"default\":{\"description\":\"Failure envelope (problem+json in `error`)\",\"content\":{\"application/json\":{\"schema\":{\"$ref\":\"#/components/schemas/Failure\"}}}}";
         const common = ",\"description\":" ++ str(O.doc) ++ ",\"x-effects\":" ++ effectsJson(O) ++
             ",\"x-idempotency\":\"" ++ @tagName(O.idempotency_mode) ++ "\"" ++
-            (if (O.job) ",\"x-job\":true" else "");
+            (if (O.job) ",\"x-job\":true" else "") ++
+            (if (O.auth == .required) ",\"security\":[{\"bearer\":[]}]" else if (O.auth == .optional) ",\"security\":[{},{\"bearer\":[]}]" else "");
         var out: []const u8 = "\"/op/" ++ O.name ++ "\":{\"post\":{\"operationId\":" ++ str(O.name) ++ common ++
             ",\"parameters\":[{\"name\":\"mode\",\"in\":\"query\",\"required\":false,\"schema\":{\"type\":\"string\",\"enum\":[\"live\",\"plan\"],\"default\":\"live\"}}" ++ key_param ++ "]" ++
             ",\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":" ++ O.input_schema ++ "}}}" ++
@@ -238,6 +240,7 @@ pub fn llmsLine(comptime O: type) []const u8 {
         const flat = doc;
         return "- [" ++ O.name ++ "](/_agent/ops/" ++ O.name ++ "): " ++ &flat ++
             (if (O.job) " Runs as a job: answers 202 `job_started` with a `job` URL." else "") ++
+            (if (O.auth == .required) " Needs `Authorization: Bearer <token>`." else if (O.auth == .optional) " Takes `Authorization: Bearer <token>`." else "") ++
             (if (O.cost) |c| std.fmt.comptimePrint(" Costs {d} units per call.", .{c}) else "") ++
             (if (O.http != null) " Also served as `" ++ routeText(O) ++ "`." else "") ++ "\n";
     }
@@ -379,7 +382,7 @@ const components =
     \\"Plan":{"type":"object","required":["effects","commit_token","expires_at"],"properties":{"effects":{"type":"array","items":{"type":"object","required":["kind","target","summary"],"properties":{"kind":{"type":"string"},"target":{"type":"string"},"summary":{"type":"string"}}}},"commit_token":{"type":"string"},"expires_at":{"type":"string","format":"date-time"}}},
     \\"Failure":{"type":"object","required":["ok","trace","error"],"properties":{"ok":{"const":false},"trace":{"type":"string"},"error":{"$ref":"#/components/schemas/Problem"}}},
     \\"Problem":{"type":"object","required":["type","code","title","retryable","next"],"properties":{"type":{"type":"string"},"code":{"type":"string"},"title":{"type":"string"},"detail":{"type":"string"},"path":{"type":"string"},"retryable":{"type":"boolean"},"next":{"type":"array","items":{"type":"object","required":["op","why"],"properties":{"op":{"type":"string"},"why":{"type":"string"}}}}}}
-    \\}}
+    \\},"securitySchemes":{"bearer":{"type":"http","scheme":"bearer","description":"a credential an op issued (ops with auth)"}}}
 ;
 
 /// All discovery documents for `ops`. Per-op parts are comptime; `info` is spliced in

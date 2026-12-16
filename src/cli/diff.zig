@@ -94,6 +94,11 @@ fn compareOp(c: Ctx, o: std.json.ObjectMap, n: std.json.ObjectMap) !void {
     const nj = if (n.get("job")) |v| v == .bool and v.bool else false;
     if (oj != nj) try c.add("/job", if (nj) "now_a_job" else "no_longer_a_job", true);
 
+    // Auth: absent means none. Requiring a credential breaks callers that send none.
+    const oa: []const u8 = if (o.get("auth")) |v| (if (v == .string) v.string else "none") else "none";
+    const na: []const u8 = if (n.get("auth")) |v| (if (v == .string) v.string else "none") else "none";
+    if (!std.mem.eql(u8, oa, na)) try c.add("/auth", if (std.mem.eql(u8, na, "required")) "auth_now_required" else "auth_relaxed", std.mem.eql(u8, na, "required"));
+
     // Cost: absent means free. More units per call spend a caller's budget sooner.
     const oc = costOf(o);
     const nc = costOf(n);
