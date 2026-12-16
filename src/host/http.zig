@@ -29,6 +29,7 @@ const Adapter = struct {
         res.status = out.status;
         res.header("Content-Type", out.content_type);
         if (out.replayed) res.header("Idempotent-Replayed", "true");
+        if (out.mcp_session) |sid| res.header("Mcp-Session-Id", sid);
         res.body = out.body;
     }
 };
@@ -45,6 +46,7 @@ fn toHost(req: *httpz.Request) host.Request {
         .body = req.body() orelse "",
         .idempotency_key = req.header("idempotency-key"),
         .origin = req.header("origin"),
+        .budget = if (req.header("x-agent-budget")) |b| std.fmt.parseInt(usize, std.mem.trim(u8, b, " "), 10) catch null else null,
     };
 }
 

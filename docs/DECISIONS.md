@@ -3,6 +3,43 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-16: `Call.now_ns` is the call's clock reading, taken once by the host and
+  stored as `now_ns` in the replay record; replay hands the recorded value back. Handlers
+  (galdr's `now`) read it instead of the system clock, so a call that depends on the time
+  replays to the same decision on any later day. Records without `now_ns` replay on the
+  replaying `Io`'s clock, as before.
+- 2026-12-16: Contract section 7 in the host. `Outcome.ok.next_cursor` is written to
+  the envelope as `next_cursor`. `?fields=a,b.c` keeps only the named members of a
+  successful `data` (dotted names reach into objects; unknown names are skipped).
+  `X-Agent-Budget: N` (tokens, estimated as 4 bytes each) trims a successful envelope
+  until it fits: the largest list is halved, repeatedly, then the longest strings are
+  shortened to half (at least 32 bytes) with `...`; anything cut sets `truncated: true`.
+  The contract does not yet say how to fetch the rest, so nothing more is added.
+  Errors are never trimmed. Shaping happens after the call, so traces, idempotent
+  replays and plans keep the full data.
+- 2026-12-16: MCP: `initialize` answers with an `Mcp-Session-Id` header (random, no
+  server state). `tools/call` resolves `invoice_create` to `invoice.create` (contract
+  2.3 names tools with `_`) and takes the Idempotency-Key from
+  `params._meta.idempotency_key` as well as from the `idempotency_key` argument, so a
+  tool's inputSchema can equal the op's input schema. bifrost's own tool list still
+  uses dotted names and adds the argument; aligning it is left to bifrost's framework.
+- 2026-12-16: Traces follow the pinned agent-contract (7b3e004) trace schema.
+  `GET /_agent/trace/{id}` serves `{id, op, mode (call|plan|commit), input, reads
+  [{target, key, version}], decision {outcome, status, code?}, effects, started_at,
+  duration_ms}`; the earlier document, which replay needs (records read, id seed), moves
+  to `GET /_agent/trace/{id}/replay` unchanged. A list read becomes one read per record
+  returned (`key` "*", version null, when none). A commit's trace shows the planned
+  input and the plan's reads. Refusals of an `/op` request before the handler runs (404
+  unknown_op, 405, 428, bad mode) are traced too, so every trace id resolves. An
+  idempotent replay returns the stored envelope under its own new trace id, traced with
+  outcome `replayed` and no effects (contract section 6).
+- 2026-12-15: `minimum_zig_version` lowered to 0.17.0, and CI runs on both 0.17.0 and
+  0.17.1. galdr follows roc-platform-template-zig, which pins 0.17.0; bifrost builds and
+  its tests pass unchanged there, so 0.17.1 was a stricter floor than needed.
+- 2026-12-15: `SQLITE_TRANSIENT` (the all-ones sentinel `(void*)-1`) and the `bind_text`
+  destructor parameter are `?*align(1) const fn`: on aarch64 function pointers need 4-byte
+  alignment, so `@ptrFromInt(maxInt(usize))` was a compile error there. CI cross-compiles
+  for aarch64-linux-musl, aarch64-macos and x86_64-macos (galdr ships those targets).
 - 2026-12-15: v0.1.0 tagged before the agent-contract Hurl suite could run (the repo
   was unreachable from the build environment). Unit, simulation and trace-replay
   tests pass, and MCP was checked with the official Python SDK; contract conformance is

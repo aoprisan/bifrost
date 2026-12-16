@@ -7,11 +7,15 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # The minimum (build.zig.zon) and the latest 0.17 patch release.
+        zig: [0.17.0, 0.17.1]
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.17.1
+          version: ${{ matrix.zig }}
       - uses: extractions/setup-just@v2
       - run: just check
       - run: just test
@@ -27,6 +31,10 @@ jobs:
           zig build
           ./zig-out/bin/bifrost check --json
           ./zig-out/bin/bifrost test --json
+      # galdr builds bifrost_host for these targets; catches target-specific
+      # errors such as pointer alignment on aarch64.
+      - name: cross-compile
+        run: for t in aarch64-linux-musl aarch64-macos x86_64-macos; do zig build -Dtarget=$t; done
 
   # Enable once the agent-contract repo is reachable from CI.
   # conformance:
