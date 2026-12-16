@@ -77,6 +77,8 @@ conformance transport="httpz":
     # The Garden server port: auth, CORS, body modes and the live channel.
     kill $pid; wait $pid 2>/dev/null || true; trap - EXIT; rm -rf "$dir"
     just garden {{transport}}
+    # The quotes example: app tasks, memory records, live topics, quiet reads, SIGTERM.
+    just quotes {{transport}}
 
 # The Garden server port (examples/garden) end to end on a fresh server on :8787:
 # routes, tokens, the live WebSocket (`just garden std_io` on the std.Io transport)
@@ -90,6 +92,24 @@ garden transport="httpz":
     trap 'kill $pid 2>/dev/null; rm -rf "$dir"' EXIT
     for _ in $(seq 50); do curl -sf --noproxy '*' http://localhost:8787/v1/health >/dev/null && break; sleep 0.1; done
     python3 tests/garden_live.py http://localhost:8787
+
+# The quotes example (examples/quotes) end to end: its fake source on :9100, the server
+# on :8090, tests/quotes.hurl and tests/quotes_live.py (`just quotes std_io`)
+quotes transport="httpz":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    zig build
+    if curl -sf --noproxy '*' http://localhost:8090/health >/dev/null; then echo "quotes: something already answers on :8090; stop it first" >&2; exit 1; fi
+    ./zig-out/bin/quotes source & src=$!
+    ./zig-out/bin/quotes serve --transport {{transport}} & pid=$!
+    trap 'kill $pid $src 2>/dev/null || true' EXIT
+    for _ in $(seq 50); do curl -sf --noproxy '*' http://localhost:8090/health >/dev/null && break; sleep 0.1; done
+    hurl --test --noproxy '*' --variable base=http://localhost:8090 tests/quotes.hurl
+    python3 tests/quotes_live.py http://localhost:8090 $src
+    # SIGTERM: the server stops cleanly (tasks stopped, sockets closed).
+    kill -TERM $pid; for _ in $(seq 50); do kill -0 $pid 2>/dev/null || break; sleep 0.1; done
+    if kill -0 $pid 2>/dev/null; then echo "quotes: still running 5 s after SIGTERM" >&2; exit 1; fi
+    echo "quotes: stopped on SIGTERM"
 
 # The REST bindings (tests/rest.hurl) against a fresh example app on :8080
 # (`just rest std_io` serves it on the std.Io transport)

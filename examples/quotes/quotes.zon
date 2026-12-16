@@ -1,0 +1,8 @@
+.{
+    .server = .{ .address = "127.0.0.1", .port = 8090 },
+    .source = .{ .host = "127.0.0.1", .port = 9100, .stale_ms = 2000 },
+    .tickers = .{ "AAPL", "SPY", "QQQ" },
+    .live = .{ .throttle_ms = 250, .max_connections = 256 },
+    .sink = .{ .interval_ms = 1000, .topic = "septar/quotes" },
+    .fake = .{ .port = 9100, .tick_ms = 100, .seed = 7 },
+}

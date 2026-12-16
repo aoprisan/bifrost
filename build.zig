@@ -70,6 +70,19 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(garden);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = garden.root_module })).step);
 
+    // A septar-shaped quote server: app tasks, memory records, live topics (docs/feeds.md).
+    const quotes = b.addExecutable(.{
+        .name = "quotes",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/quotes/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "bifrost", .module = bifrost }},
+        }),
+    });
+    b.installArtifact(quotes);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = quotes.root_module })).step);
+
     // The author-agent CLI (`bifrost check`, `bifrost test`, ...). Depends on std only:
     // it drives `zig` as a child process and reads source text.
     const cli = b.addExecutable(.{
