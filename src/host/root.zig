@@ -90,6 +90,9 @@ pub const Request = struct {
     idempotency_key: ?[]const u8 = null,
     /// The `Origin` header, if any.
     origin: ?[]const u8 = null,
+    /// `X-Agent-Budget`: the approximate number of tokens the caller wants a response
+    /// to stay under (contract section 7); null when absent or not a number.
+    budget: ?usize = null,
 
     pub const Method = enum { GET, POST, other };
 };
@@ -102,6 +105,8 @@ pub const Response = struct {
     /// Set when this is a stored response replayed for a repeated Idempotency-Key; the
     /// transport sends `Idempotent-Replayed: true`.
     replayed: bool = false,
+    /// Sent as the `Mcp-Session-Id` header (MCP `initialize`).
+    mcp_session: ?[]const u8 = null,
 };
 
 /// One help hint in a problem: an operation that can fix the error, and why.
@@ -129,8 +134,10 @@ pub const Problem = struct {
 
 /// What one operation call produced.
 pub const Outcome = union(enum) {
-    /// `data` is the operation's output, already serialised as JSON.
-    ok: struct { data: []const u8 },
+    /// `data` is the operation's output, already serialised as JSON. `next_cursor`, for
+    /// a list with more items, goes in the envelope (contract section 7); the caller
+    /// passes it back as the op's `cursor` input.
+    ok: struct { data: []const u8, next_cursor: ?[]const u8 = null },
     err: Problem,
 };
 
@@ -208,14 +215,14 @@ pub const App = struct {
             p.detail = try std.fmt.allocPrint(arena, "\"{s}\" has side effects; send a unique Idempotency-Key header and reuse it on retries", .{r.name});
             return app.refuse(arena, trace, name, is_commit, req.body, p);
         }
-        if (is_commit) return app.commitPlan(arena, req.body, key, trace, r);
+        if (is_commit) return shape(arena, req, try app.commitPlan(arena, req.body, key, trace, r));
 
         const mode = parseMode(req.query) orelse {
             var p = Problem.framework(400, "invalid_input", "mode must be live or plan");
             p.path = "?mode";
             return app.refuse(arena, trace, name, is_commit, req.body, p);
         };
-        return app.run(arena, r, mode, req.body, key, trace);
+        return shape(arena, req, try app.run(arena, r, mode, req.body, key, trace));
     }
 
     /// Answer an `/op` request refused before its operation ran (unknown op, wrong
@@ -283,15 +290,15 @@ pub const App = struct {
         const call: Call = .{ .arena = arena, .mode = mode, .body = body, .idempotency_key = key, .tx = &tx };
         const outcome = r.call(&call);
         rec.* = .{ .id_seed = tx.id_seed, .reads = tx.observed.items, .executed = true };
-        const data = switch (outcome) {
+        const data, const next_cursor = switch (outcome) {
             .err => |p| return problemResponse(arena, trace, p),
-            .ok => |ok| ok.data,
+            .ok => |ok| .{ ok.data, ok.next_cursor },
         };
         rec.effects = try tx.effects();
 
         switch (mode) {
             .live => {
-                const envelope = try okEnvelope(arena, trace, data, null);
+                const envelope = try okEnvelopeCursor(arena, trace, data, null, next_cursor);
                 if (r.idempotency_key_required)
                     try app.store.remember(r.name, key.?, .{ .input_hash = input_hash, .status = 200, .response = envelope });
                 try app.store.commit();
@@ -319,7 +326,7 @@ pub const App = struct {
                     .commit_token = token,
                     .expires_at = try rfc3339(arena, expires_ns),
                 }, .{});
-                return .{ .status = 200, .body = try okEnvelope(arena, trace, data, plan_json) };
+                return .{ .status = 200, .body = try okEnvelopeCursor(arena, trace, data, plan_json, next_cursor) };
             },
         }
     }
@@ -719,6 +726,133 @@ const oom_body =
     \\{"ok":false,"trace":"tr_unavailable","error":{"type":"urn:agent-contract:internal","code":"internal","title":"Out of memory","retryable":true,"next":[]}}
 ;
 
+/// The value of query parameter `name`, percent-decoded, or null.
+fn queryParam(arena: std.mem.Allocator, query: []const u8, name: []const u8) !?[]const u8 {
+    var it = std.mem.splitScalar(u8, query, '&');
+    while (it.next()) |pair| {
+        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+        if (!std.mem.eql(u8, pair[0..eq], name)) continue;
+        const raw = try arena.dupe(u8, pair[eq + 1 ..]);
+        for (raw) |*c| if (c.* == '+') {
+            c.* = ' ';
+        };
+        return std.Uri.percentDecodeInPlace(raw);
+    }
+    return null;
+}
+
+/// Apply the caller's response-size controls to a successful `/op` envelope (contract
+/// section 7): `?fields=a,b.c` keeps only the named members of `data` (dotted names
+/// reach into objects), and `X-Agent-Budget` trims `data` until the envelope's
+/// estimated size (4 bytes a token) fits, setting `truncated: true`. Lists are cut from
+/// the end, largest first; then long strings are shortened. Errors pass unchanged.
+fn shape(arena: std.mem.Allocator, req: Request, res: Response) !Response {
+    const fields = try queryParam(arena, req.query, "fields");
+    if (fields == null and req.budget == null) return res;
+    if (res.status != 200) return res;
+    var env = std.json.parseFromSliceLeaky(std.json.Value, arena, res.body, .{}) catch return res;
+    if (env != .object or env.object.get("ok") == null or env.object.get("ok").? != .bool or !env.object.get("ok").?.bool) return res;
+    const data = env.object.getPtr("data") orelse return res;
+    if (fields) |list| data.* = try selectFields(arena, data.*, list);
+    if (req.budget) |budget| {
+        if (try trimToBudget(arena, &env, data, budget *| 4)) try env.object.put(arena, "truncated", .{ .bool = true });
+    }
+    var out = res;
+    out.body = try std.json.Stringify.valueAlloc(arena, env, .{});
+    return out;
+}
+
+fn selectFields(arena: std.mem.Allocator, data: std.json.Value, list: []const u8) !std.json.Value {
+    if (data != .object) return data;
+    var out: std.json.ObjectMap = .empty;
+    var it = std.mem.splitScalar(u8, list, ',');
+    while (it.next()) |raw| {
+        const path = std.mem.trim(u8, raw, " ");
+        if (path.len == 0) continue;
+        try copyPath(arena, data.object, &out, path);
+    }
+    return .{ .object = out };
+}
+
+fn copyPath(arena: std.mem.Allocator, from: std.json.ObjectMap, to: *std.json.ObjectMap, path: []const u8) !void {
+    const dot = std.mem.indexOfScalar(u8, path, '.');
+    const head = path[0 .. dot orelse path.len];
+    const v = from.get(head) orelse return;
+    if (dot == null or v != .object) {
+        try to.put(arena, head, v);
+        return;
+    }
+    const sub = to.getPtr(head) orelse blk: {
+        try to.put(arena, head, .{ .object = .empty });
+        break :blk to.getPtr(head).?;
+    };
+    if (sub.* != .object) return; // already copied whole
+    try copyPath(arena, v.object, &sub.object, path[dot.? + 1 ..]);
+}
+
+fn jsonLen(arena: std.mem.Allocator, v: std.json.Value) !usize {
+    return (try std.json.Stringify.valueAlloc(arena, v, .{})).len;
+}
+
+/// The longest array (by serialised size) inside `v` that still has items.
+fn largestArray(arena: std.mem.Allocator, v: *std.json.Value, best: *?*std.json.Value, best_len: *usize) !void {
+    switch (v.*) {
+        .array => |*a| {
+            if (a.items.len > 0) {
+                const n = try jsonLen(arena, v.*);
+                if (n > best_len.*) {
+                    best.* = v;
+                    best_len.* = n;
+                }
+            }
+            for (a.items) |*item| try largestArray(arena, item, best, best_len);
+        },
+        .object => |*o| for (o.values()) |*item| try largestArray(arena, item, best, best_len),
+        else => {},
+    }
+}
+
+fn longestString(v: *std.json.Value, best: *?*std.json.Value, min: usize) void {
+    switch (v.*) {
+        .string => |str| if (str.len > min and (best.* == null or str.len > best.*.?.string.len)) {
+            best.* = v;
+        },
+        .array => |*a| for (a.items) |*item| longestString(item, best, min),
+        .object => |*o| for (o.values()) |*item| longestString(item, best, min),
+        else => {},
+    }
+}
+
+/// Trim `data` inside `env` until `env` serialises to at most `max_bytes`; true when
+/// anything was cut.
+fn trimToBudget(arena: std.mem.Allocator, env: *std.json.Value, data: *std.json.Value, max_bytes: usize) !bool {
+    const keep_chars = 32;
+    var cut = false;
+    while (try jsonLen(arena, env.*) > max_bytes) {
+        var arr: ?*std.json.Value = null;
+        var arr_len: usize = 0;
+        try largestArray(arena, data, &arr, &arr_len);
+        if (arr) |a| {
+            a.array.shrinkRetainingCapacity(a.array.items.len / 2);
+            cut = true;
+            continue;
+        }
+        var str: ?*std.json.Value = null;
+        longestString(data, &str, keep_chars + 3);
+        if (str) |sv| {
+            const old = sv.string;
+            const keep = @max(keep_chars, old.len / 2);
+            var end = keep;
+            while (end > 0 and (old[end] & 0xC0) == 0x80) end -= 1; // UTF-8 boundary
+            sv.* = .{ .string = try std.mem.concat(arena, u8, &.{ old[0..end], "..." }) };
+            cut = true;
+            continue;
+        }
+        break; // nothing left to cut: the envelope itself exceeds the budget
+    }
+    return cut;
+}
+
 fn parseMode(query: []const u8) ?Mode {
     var it = std.mem.splitScalar(u8, query, '&');
     var mode: Mode = .live;
@@ -731,6 +865,11 @@ fn parseMode(query: []const u8) ?Mode {
 }
 
 pub fn okEnvelope(arena: std.mem.Allocator, trace: []const u8, data: []const u8, plan: ?[]const u8) ![]const u8 {
+    return okEnvelopeCursor(arena, trace, data, plan, null);
+}
+
+/// `okEnvelope` with `next_cursor` for a list that has more items.
+pub fn okEnvelopeCursor(arena: std.mem.Allocator, trace: []const u8, data: []const u8, plan: ?[]const u8, next_cursor: ?[]const u8) ![]const u8 {
     var aw: std.Io.Writer.Allocating = .init(arena);
     const w = &aw.writer;
     try w.writeAll("{\"ok\":true,\"data\":");
@@ -738,6 +877,10 @@ pub fn okEnvelope(arena: std.mem.Allocator, trace: []const u8, data: []const u8,
     if (plan) |p| {
         try w.writeAll(",\"plan\":");
         try w.writeAll(p);
+    }
+    if (next_cursor) |c| {
+        try w.writeAll(",\"next_cursor\":");
+        try std.json.Stringify.value(c, .{}, w);
     }
     try w.writeAll(",\"trace\":");
     try std.json.Stringify.value(trace, .{}, w);
@@ -849,8 +992,12 @@ const test_routes = struct {
             .next = &.{.{ .op = "customer.search", .why = "find it" }},
         } };
     }
+    fn page(_: *const Call) Outcome {
+        return .{ .ok = .{ .data = "{\"items\":[1,2]}", .next_cursor = "c2" } };
+    }
     const all = [_]Route{
         .{ .name = "test.echo", .call = echo },
+        .{ .name = "test.page", .call = page },
         .{ .name = "test.fail", .call = fail },
         .{ .name = "test.write", .call = echo, .idempotency_key_required = true },
     };
@@ -879,6 +1026,62 @@ test "App.handle wraps success in the envelope" {
     const data = v.object.get("data").?.object;
     try testing.expectEqualStrings("plan", data.get("mode").?.string);
     try testing.expectEqual(@as(i64, 1), data.get("body").?.object.get("a").?.integer);
+}
+
+test "App.handle: next_cursor goes in the envelope" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const v = try testHandle(arena_state.allocator(), .{ .method = .POST, .path = "/op/test.page" });
+    try testing.expectEqualStrings("c2", v.object.get("next_cursor").?.string);
+    try testing.expectEqual(@as(usize, 2), v.object.get("data").?.object.get("items").?.array.items.len);
+}
+
+test "App.handle: ?fields keeps the named members of data" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const v = try testHandle(arena_state.allocator(), .{
+        .method = .POST,
+        .path = "/op/test.echo",
+        .query = "fields=mode%2Cbody.b.c,nope",
+        .body = "{\"a\":1,\"b\":{\"c\":2,\"d\":3}}",
+    });
+    const data = v.object.get("data").?.object;
+    try testing.expectEqual(@as(usize, 2), data.count());
+    try testing.expectEqualStrings("live", data.get("mode").?.string);
+    const body = data.get("body").?.object;
+    try testing.expect(body.get("a") == null);
+    try testing.expectEqual(@as(i64, 2), body.get("b").?.object.get("c").?.integer);
+    try testing.expect(body.get("b").?.object.get("d") == null);
+    try testing.expect(!v.object.get("truncated").?.bool);
+}
+
+test "App.handle: X-Agent-Budget trims data and says so" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var body: std.ArrayList(u8) = .empty;
+    try body.appendSlice(arena, "{\"lines\":[");
+    for (0..40) |i| {
+        if (i > 0) try body.append(arena, ',');
+        try body.appendSlice(arena, "\"");
+        try body.appendNTimes(arena, 'x', 500);
+        try body.appendSlice(arena, "\"");
+    }
+    try body.appendSlice(arena, "]}");
+
+    const full = try testHandle(arena, .{ .method = .POST, .path = "/op/test.echo", .body = body.items, .budget = 100_000 });
+    try testing.expect(!full.object.get("truncated").?.bool);
+    try testing.expectEqual(@as(usize, 40), full.object.get("data").?.object.get("body").?.object.get("lines").?.array.items.len);
+
+    var store = try Store.open(":memory:");
+    defer store.close();
+    const app: App = .{ .io = testing.io, .routes = &test_routes.all, .store = &store };
+    const res = app.handle(arena, .{ .method = .POST, .path = "/op/test.echo", .body = body.items, .budget = 500 });
+    try testing.expect(res.body.len <= 2000);
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, res.body, .{});
+    try testing.expect(v.object.get("ok").?.bool);
+    try testing.expect(v.object.get("truncated").?.bool);
+    try testing.expect(v.object.get("data").?.object.get("body").?.object.get("lines").?.array.items.len < 40);
 }
 
 test "App.handle renders problems" {

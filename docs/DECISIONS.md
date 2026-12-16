@@ -3,6 +3,21 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-16: Contract section 7 in the host. `Outcome.ok.next_cursor` is written to
+  the envelope as `next_cursor`. `?fields=a,b.c` keeps only the named members of a
+  successful `data` (dotted names reach into objects; unknown names are skipped).
+  `X-Agent-Budget: N` (tokens, estimated as 4 bytes each) trims a successful envelope
+  until it fits: the largest list is halved, repeatedly, then the longest strings are
+  shortened to half (at least 32 bytes) with `...`; anything cut sets `truncated: true`.
+  The contract does not yet say how to fetch the rest, so nothing more is added.
+  Errors are never trimmed. Shaping happens after the call, so traces, idempotent
+  replays and plans keep the full data.
+- 2026-12-16: MCP: `initialize` answers with an `Mcp-Session-Id` header (random, no
+  server state). `tools/call` resolves `invoice_create` to `invoice.create` (contract
+  2.3 names tools with `_`) and takes the Idempotency-Key from
+  `params._meta.idempotency_key` as well as from the `idempotency_key` argument, so a
+  tool's inputSchema can equal the op's input schema. bifrost's own tool list still
+  uses dotted names and adds the argument; aligning it is left to bifrost's framework.
 - 2026-12-16: Traces follow the pinned agent-contract (7b3e004) trace schema.
   `GET /_agent/trace/{id}` serves `{id, op, mode (call|plan|commit), input, reads
   [{target, key, version}], decision {outcome, status, code?}, effects, started_at,
