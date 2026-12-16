@@ -7,7 +7,7 @@ default: check test
 
 check:
     zig build
-    zig fmt --check build.zig src examples
+    zig fmt --check build.zig src examples sim --exclude sim/norn/zig-pkg --exclude sim/norn/.zig-cache
     ./zig-out/bin/bifrost check
 
 # The same diagnostics as JSON lines {"file","line","col","rule","message","fix"}
@@ -19,6 +19,10 @@ test:
     zig build test --summary all
 
 # The test suite on 8 simulation seeds
+# A bifrost server and its clients in a norn world (sim/norn; NORN_SEED=0x... replays one seed)
+test-norn:
+    cd sim/norn && zig build test --summary all
+
 test-sim:
     zig build
     ./zig-out/bin/bifrost test --json --sim --seeds 8

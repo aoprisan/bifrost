@@ -1,0 +1,14 @@
+.{
+    .name = .bifrost_norn,
+    .version = "0.0.0",
+    .fingerprint = 0x4743374bb8b17664,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .bifrost = .{ .path = "../.." },
+        .norn = .{
+            .url = "git+https://github.com/aoprisan/norn#67b1d0f82d9a3fcfacb848d14ed019f849274088",
+            .hash = "norn-0.1.0-q6eg0XjvBQCA3bJTN5ax7W4EZVYNPlqlnKpHaGYSEZT6",
+        },
+    },
+    .paths = .{""},
+}
