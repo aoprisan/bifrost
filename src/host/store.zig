@@ -56,6 +56,8 @@ const added_columns = [_][:0]const u8{
 pub const Store = struct {
     db: sqlite.Db,
     mutex: std.Io.Mutex = .init,
+    /// Jobs being run, readable without `mutex` (a run holds it throughout).
+    running: Running = .{},
 
     /// Open or create the database at `path` (`":memory:"` for tests) and its tables.
     pub fn open(path: [:0]const u8) Error!Store {
@@ -339,6 +341,125 @@ pub fn listApprovals(s: *Store, arena: std.mem.Allocator, pending_only: bool, li
 }
 
 /// One background run of an operation (contract 2.1), as stored.
+/// How far a running job got (contract 2.1 `progress`): `done` of `total` units of
+/// work, and a short note for the caller.
+pub const Progress = struct {
+    done: u64,
+    total: ?u64 = null,
+    message: []const u8 = "",
+};
+
+/// A running job as `Running` keeps it; slices point into the board's buffers and are
+/// copied out by `Running.snapshot`.
+pub const RunningJob = struct {
+    id: []const u8,
+    op: []const u8,
+    trace: []const u8,
+    created_ns: i64,
+    updated_ns: i64,
+    progress: ?Progress = null,
+};
+
+/// The jobs being run and their progress. A run holds `Store.mutex` from start to end,
+/// so a GET or an event stream that waited for it would see nothing until the job
+/// ended; they read running jobs here instead, under this board's own lock. Fixed size
+/// and allocation-free: a job that does not fit (too many at once, a name or message
+/// too long) is simply not listed, and readers fall back to the store, waiting as
+/// before. Messages longer than the buffer are cut.
+pub const Running = struct {
+    mutex: std.Io.Mutex = .init,
+    slots: [max]Slot = @splat(.{}),
+
+    pub const max = 16;
+
+    const Slot = struct {
+        used: bool = false,
+        id: Buf(64) = .{},
+        op: Buf(128) = .{},
+        trace: Buf(32) = .{},
+        created_ns: i64 = 0,
+        updated_ns: i64 = 0,
+        has_progress: bool = false,
+        done: u64 = 0,
+        total: ?u64 = null,
+        message: Buf(256) = .{},
+    };
+
+    fn Buf(comptime n: usize) type {
+        return struct {
+            bytes: [n]u8 = undefined,
+            len: usize = 0,
+            fn set(b: *@This(), v: []const u8) bool {
+                if (v.len > n) return false;
+                @memcpy(b.bytes[0..v.len], v);
+                b.len = v.len;
+                return true;
+            }
+            fn setCut(b: *@This(), v: []const u8) void {
+                const k = @min(v.len, n);
+                @memcpy(b.bytes[0..k], v[0..k]);
+                b.len = k;
+            }
+            fn get(b: *const @This()) []const u8 {
+                return b.bytes[0..b.len];
+            }
+        };
+    }
+
+    fn find(r: *Running, id: []const u8) ?*Slot {
+        for (&r.slots) |*sl| if (sl.used and std.mem.eql(u8, sl.id.get(), id)) return sl;
+        return null;
+    }
+
+    /// List job `j` as running.
+    pub fn start(r: *Running, io: std.Io, j: Job) void {
+        r.mutex.lockUncancelable(io);
+        defer r.mutex.unlock(io);
+        const sl = r.find(j.id) orelse for (&r.slots) |*free| {
+            if (!free.used) break free;
+        } else return;
+        sl.* = .{};
+        if (!sl.id.set(j.id) or !sl.op.set(j.op) or !sl.trace.set(j.trace)) return;
+        sl.created_ns = j.created_ns;
+        sl.updated_ns = j.updated_ns;
+        sl.used = true;
+    }
+
+    /// Record job `id`'s progress at `now_ns`; nothing when it is not listed.
+    pub fn report(r: *Running, io: std.Io, id: []const u8, now_ns: i64, p: Progress) void {
+        r.mutex.lockUncancelable(io);
+        defer r.mutex.unlock(io);
+        const sl = r.find(id) orelse return;
+        sl.has_progress = true;
+        sl.done = p.done;
+        sl.total = p.total;
+        sl.message.setCut(p.message);
+        sl.updated_ns = now_ns;
+    }
+
+    /// Drop job `id`: it ended (call while still holding `Store.mutex`, after saving it).
+    pub fn finish(r: *Running, io: std.Io, id: []const u8) void {
+        r.mutex.lockUncancelable(io);
+        defer r.mutex.unlock(io);
+        if (r.find(id)) |sl| sl.used = false;
+    }
+
+    /// A copy of running job `id`, allocated from `arena`; null when it is not listed.
+    pub fn snapshot(r: *Running, io: std.Io, arena: std.mem.Allocator, id: []const u8) Error!?RunningJob {
+        r.mutex.lockUncancelable(io);
+        defer r.mutex.unlock(io);
+        const sl = r.find(id) orelse return null;
+        return .{
+            .id = try arena.dupe(u8, sl.id.get()),
+            .op = try arena.dupe(u8, sl.op.get()),
+            .trace = try arena.dupe(u8, sl.trace.get()),
+            .created_ns = sl.created_ns,
+            .updated_ns = sl.updated_ns,
+            .progress = if (sl.has_progress) .{ .done = sl.done, .total = sl.total, .message = try arena.dupe(u8, sl.message.get()) } else null,
+        };
+    }
+};
+
 pub const Job = struct {
     id: []const u8,
     op: []const u8,
@@ -540,6 +661,17 @@ pub const Tx = struct {
     recorded_externals: ?[]const ExternalCall = null,
     /// Outside calls made (or, in `.plan` mode, planned), in order.
     calls: std.ArrayList(ExternalCall) = .empty,
+    /// The job this call runs as, if any: `progress` reports go to it.
+    job_id: ?[]const u8 = null,
+
+    /// Report how far the running job got (contract 2.1 `progress`), visible at once to
+    /// GETs and event streams of the job. Does nothing outside a job run (live calls,
+    /// plans, replays).
+    pub fn progress(tx: *Tx, p: Progress) void {
+        const id = tx.job_id orelse return;
+        const io = tx.io orelse return;
+        tx.store.running.report(io, id, @intCast(std.Io.Clock.real.now(io).nanoseconds), p);
+    }
 
     /// The JSON body of record `id` in `table`, or null when absent.
     pub fn get(tx: *Tx, table: []const u8, id: []const u8) Error!?[]const u8 {

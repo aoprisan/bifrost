@@ -638,10 +638,14 @@ pub const App = struct {
         defer app.store.mutex.unlock(app.io);
         var j = (try store_mod.loadJob(app.store, arena, id)) orelse return true;
         if (!std.mem.eql(u8, j.status, "running")) return true;
+        // Listed while it runs, so GETs and event streams see it (and its progress)
+        // without waiting for the store lock this run holds.
+        app.store.running.start(app.io, j);
+        defer app.store.running.finish(app.io, id);
         const key: ?[]const u8 = if (j.idem_key.len > 0) j.idem_key else null;
         const body = if (j.commit_token) |token| try std.json.Stringify.valueAlloc(arena, .{ .commit_token = token }, .{}) else j.input;
         const started = std.Io.Clock.real.now(app.io).nanoseconds;
-        var rec: Recording = .{};
+        var rec: Recording = .{ .job_id = id };
         const res: Response = if (app.find(j.op)) |r| blk: {
             const out = if (j.commit_token != null)
                 app.commitLocked(arena, body, key, trace, r, &rec, true)
@@ -677,6 +681,7 @@ pub const App = struct {
 
     /// The job document served at `/_agent/jobs/{id}`, or null.
     pub fn job(app: *const App, arena: std.mem.Allocator, id: []const u8) !?[]const u8 {
+        if (try app.store.running.snapshot(app.io, arena, id)) |rj| return try runningJson(arena, rj);
         app.store.mutex.lockUncancelable(app.io);
         defer app.store.mutex.unlock(app.io);
         const j = (try store_mod.loadJob(app.store, arena, id)) orelse return null;
@@ -710,27 +715,32 @@ pub const App = struct {
     }
 
     /// Send job `id` as server-sent events until it ends (contract 2.1): one event per
-    /// status change, named after the status, whose `data` is the job document, then
-    /// return. Returns at once for an unknown job. `sink.send(bytes)` writes one event;
-    /// `gpa` backs the scratch memory of each look at the job.
+    /// change (of status, or of a running job's progress), named after the status, whose
+    /// `data` is the job document, then return. Returns at once for an unknown job.
+    /// `sink.send(bytes)` writes one event; `gpa` backs the scratch memory of each look.
     pub fn streamJob(app: *const App, gpa: std.mem.Allocator, id: []const u8, sink: anytype) !void {
-        var last_buf: [16]u8 = undefined;
-        var last: []const u8 = "";
+        var last: std.ArrayList(u8) = .empty;
+        defer last.deinit(gpa);
         while (true) {
             var state: std.heap.ArenaAllocator = .init(gpa);
             defer state.deinit();
             const arena = state.allocator();
-            const j = blk: {
+            const status: []const u8, const doc: []const u8 = if (try app.store.running.snapshot(app.io, arena, id)) |rj|
+                .{ "running", try runningJson(arena, rj) }
+            else blk: {
                 app.store.mutex.lockUncancelable(app.io);
                 defer app.store.mutex.unlock(app.io);
-                break :blk try store_mod.loadJob(app.store, arena, id);
-            } orelse return;
-            if (!std.mem.eql(u8, j.status, last)) {
-                try sink.send(try std.fmt.allocPrint(arena, "event: {s}\ndata: {s}\n\n", .{ j.status, try jobJson(arena, j) }));
-                @memcpy(last_buf[0..j.status.len], j.status);
-                last = last_buf[0..j.status.len];
+                const j = (try store_mod.loadJob(app.store, arena, id)) orelse return;
+                break :blk .{ j.status, try jobJson(arena, j) };
+            };
+            // `updated_at` moves with each progress report, so the document says when
+            // something changed.
+            if (!std.mem.eql(u8, doc, last.items)) {
+                try sink.send(try std.fmt.allocPrint(arena, "event: {s}\ndata: {s}\n\n", .{ status, doc }));
+                last.clearRetainingCapacity();
+                try last.appendSlice(gpa, doc);
             }
-            if (jobEnded(j.status)) return;
+            if (jobEnded(status)) return;
             try app.io.sleep(.fromNanoseconds(job_poll_ns), .awake);
         }
     }
@@ -794,6 +804,9 @@ pub const App = struct {
         plan_reads: []const store_mod.Read = &.{},
         /// Outside calls the handler made, with their responses (replay hands them back).
         externals: []const store_mod.ExternalCall = &.{},
+        /// Set by the caller before a job's run: the job the handler's `Tx.progress`
+        /// reports to. An input, kept when the rest is filled in.
+        job_id: ?[]const u8 = null,
     };
 
     /// `run` without the lock and the trace. `id_seed` overrides the seed for new
@@ -823,11 +836,12 @@ pub const App = struct {
             .externals = app.externals,
             .io = app.io,
             .recorded_externals = recorded_externals,
+            .job_id = rec.job_id,
         };
         const now: i64 = now_ns orelse @intCast(std.Io.Clock.real.now(app.io).nanoseconds);
         const call: Call = .{ .arena = arena, .mode = mode, .body = body, .idempotency_key = key, .now_ns = now, .tx = &tx };
         const outcome = r.call(&call);
-        rec.* = .{ .id_seed = tx.id_seed, .now_ns = now, .reads = tx.observed.items, .executed = true, .externals = tx.calls.items };
+        rec.* = .{ .id_seed = tx.id_seed, .now_ns = now, .reads = tx.observed.items, .executed = true, .externals = tx.calls.items, .job_id = rec.job_id };
         const data, const next_cursor = switch (outcome) {
             .err => |p| return problemResponse(arena, trace, p),
             .ok => |ok| .{ ok.data, ok.next_cursor },
@@ -1587,6 +1601,33 @@ fn jobJson(arena: std.mem.Allocator, j: store_mod.Job) ![]const u8 {
     return aw.written();
 }
 
+/// The document of a job being run, from `Store.running`, with its progress if any.
+fn runningJson(arena: std.mem.Allocator, j: store_mod.RunningJob) ![]const u8 {
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    const w = &aw.writer;
+    try w.writeAll("{\"id\":");
+    try std.json.Stringify.value(j.id, .{}, w);
+    try w.writeAll(",\"op\":");
+    try std.json.Stringify.value(j.op, .{}, w);
+    try w.writeAll(",\"status\":\"running\",\"created_at\":");
+    try std.json.Stringify.value(try rfc3339(arena, j.created_ns), .{}, w);
+    try w.writeAll(",\"updated_at\":");
+    try std.json.Stringify.value(try rfc3339(arena, j.updated_ns), .{}, w);
+    try w.writeAll(",\"trace\":");
+    try std.json.Stringify.value(j.trace, .{}, w);
+    if (j.progress) |p| {
+        try w.print(",\"progress\":{{\"done\":{d}", .{p.done});
+        if (p.total) |t| try w.print(",\"total\":{d}", .{t});
+        if (p.message.len > 0) {
+            try w.writeAll(",\"message\":");
+            try std.json.Stringify.value(p.message, .{}, w);
+        }
+        try w.writeAll("}");
+    }
+    try w.writeAll("}");
+    return aw.written();
+}
+
 /// The approval document (contract schema approval.schema.json).
 fn approvalJson(arena: std.mem.Allocator, a: store_mod.Approval, now: i64) ![]const u8 {
     var aw: std.Io.Writer.Allocating = .init(arena);
@@ -2142,6 +2183,86 @@ test "jobs: a gated job op starts its job once approved" {
     try testing.expectEqual(@as(usize, 1), try f.app.runJobs(testing.allocator));
     const done, _ = try f.call(arena, req);
     try testing.expectEqual(@as(u16, 200), done.status);
+}
+
+/// The progress test's view of its own job, taken from inside the handler mid-run.
+const progress_probe = struct {
+    var app: ?*const App = null;
+    var job_id: []const u8 = "";
+    var seen: [512]u8 = undefined;
+    var seen_len: usize = 0;
+    var events: [2048]u8 = undefined;
+    var events_len: usize = 0;
+
+    fn call(c: *const Call) Outcome {
+        if (c.validate_only) return .{ .ok = .{ .data = "null" } };
+        c.tx.progress(.{ .done = 1, .total = 4, .message = "first of four" });
+        c.tx.progress(.{ .done = 2, .total = 4, .message = "halfway" });
+        // What a GET of the job answers right now, while this run holds the store lock.
+        var buf: [4096]u8 = undefined;
+        var fba: std.heap.FixedBufferAllocator = .init(&buf);
+        if (app) |a| if (a.job(fba.allocator(), job_id) catch null) |doc| {
+            @memcpy(seen[0..doc.len], doc);
+            seen_len = doc.len;
+        };
+        return .{ .ok = .{ .data = "{\"counted\":4}" } };
+    }
+};
+
+test "jobs: progress is visible while the job runs, and gone once it ends" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try Store.open(":memory:");
+    defer store.close();
+    const routes = [_]Route{.{ .name = "test.slow", .call = progress_probe.call, .idempotency_key_required = true, .job = true }};
+    const app: App = .{ .io = testing.io, .routes = &routes, .store = &store };
+    progress_probe.app = &app;
+
+    const started = app.handle(arena, .{ .method = .POST, .path = "/op/test.slow", .body = "{}", .idempotency_key = "p" });
+    try testing.expectEqual(@as(u16, 202), started.status);
+    const env = (try std.json.parseFromSliceLeaky(std.json.Value, arena, started.body, .{})).object;
+    const url = env.get("job").?.string;
+    progress_probe.job_id = url["/_agent/jobs/".len..];
+
+    try testing.expectEqual(@as(usize, 1), try app.runJobs(testing.allocator));
+    const mid = (try std.json.parseFromSliceLeaky(std.json.Value, arena, progress_probe.seen[0..progress_probe.seen_len], .{})).object;
+    try testing.expectEqualStrings("running", mid.get("status").?.string);
+    const p = mid.get("progress").?.object;
+    try testing.expectEqual(@as(i64, 2), p.get("done").?.integer);
+    try testing.expectEqual(@as(i64, 4), p.get("total").?.integer);
+    try testing.expectEqualStrings("halfway", p.get("message").?.string);
+
+    // Once it ended the store answers, without progress.
+    const done = (try std.json.parseFromSliceLeaky(std.json.Value, arena, (try app.job(arena, progress_probe.job_id)).?, .{})).object;
+    try testing.expectEqualStrings("succeeded", done.get("status").?.string);
+    try testing.expect(done.get("progress") == null);
+
+    // Outside a job run, progress reports go nowhere.
+    var tx: Tx = .{ .store = &store, .arena = arena, .mode = .live, .op = "x", .id_seed = "s", .io = testing.io };
+    tx.progress(.{ .done = 1 });
+}
+
+test "Running: start, report, snapshot, finish; long messages are cut" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var r: store_mod.Running = .{};
+    const j: store_mod.Job = .{ .id = "job_1", .op = "a.b", .idem_key = "", .input = "{}", .input_hash = "", .status = "running", .created_ns = 1, .updated_ns = 2, .trace = "tr_1" };
+    try testing.expect((try r.snapshot(testing.io, arena, "job_1")) == null);
+    r.start(testing.io, j);
+    const plain = (try r.snapshot(testing.io, arena, "job_1")).?;
+    try testing.expect(plain.progress == null);
+    try testing.expectEqualStrings("a.b", plain.op);
+    r.report(testing.io, "job_1", 9, .{ .done = 3, .message = &@as([300]u8, @splat('x')) });
+    const reported = (try r.snapshot(testing.io, arena, "job_1")).?;
+    try testing.expectEqual(@as(i64, 9), reported.updated_ns);
+    try testing.expectEqual(@as(u64, 3), reported.progress.?.done);
+    try testing.expect(reported.progress.?.total == null);
+    try testing.expectEqual(@as(usize, 256), reported.progress.?.message.len);
+    r.report(testing.io, "job_2", 9, .{ .done = 1 });
+    r.finish(testing.io, "job_1");
+    try testing.expect((try r.snapshot(testing.io, arena, "job_1")) == null);
 }
 
 test "auto_approve runs gated ops at once, except those in auto_approve_except" {
