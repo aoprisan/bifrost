@@ -3,6 +3,23 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-16: Backends for apps, version 0.7.0, driven by porting the Garden game's
+  Rust server (`examples/garden`, `docs/garden-port.md`). Bearer credentials are
+  issued by the host (`Tx.issueCredential`: 32 random bytes as hex, only the SHA-256
+  kept), recorded as the call `credential.issue` and shown as `<credential>` in
+  traces. The caller and the request context reach ops as the input members
+  `_caller` and `_request`, which clients may not send; idempotency keys are scoped
+  per subject and `_request` is left out of the input hash. Live notices are the call
+  `live.notify`, sent after commit and never in plan mode or replay. Last-seen times
+  are records in the host table `_seen`, so they replay (reading one makes a plan
+  stale when the subject is seen again). Random codes are the recorded call
+  `random.bytes`; a plan draws zeros. CORS preflights are answered before routing.
+  Raw bodies arrive base64 in a string member (rule http-body-raw-string), so the
+  input stays JSON. REST problems carry an `"error"` member for clients that read
+  `{"error": msg}`. `Tx.find` compares with `json_extract(...) IS` so booleans and
+  null match (a missing member matches null). Zig 0.17 dropped the `**` array
+  operator; literals stand in. Admin ops (`bf.runWith`) replace app-specific CLI
+  subcommands and are never served.
 - 2026-12-16: REST bindings (`.http` on an op, `host.Route.http`, `src/host/rest.zig`),
   an extension beyond agent-contract: a plain HTTP route into an op, answering the
   output itself and `application/problem+json` instead of the envelope
