@@ -51,10 +51,24 @@ pub const FrameworkError = error{ OutOfMemory, StoreFailed, ExternalFailed, Effe
 /// - `breaking` (optional): why this release changes the op incompatibly. Published in
 ///   the descriptor; `bifrost contract diff` accepts breaking changes to an op only when
 ///   its new `breaking` text is set and differs from the old one.
+/// - `http` (optional): a plain HTTP route into the op for clients that are not agents
+///   (REST binding, docs/rest-bindings.md), besides `POST /op/{name}`:
+///   `.{ .method = .GET, .path = "/invoices/{invoice_id}" }`. More members:
+///   `.status` (200, 201, 202 or 204; default 200, or 204 for an empty `Output`),
+///   `.location` (a `Location` template filled from `Output`, e.g. with 201),
+///   `.idempotency = .optional` (a keyed op runs without an Idempotency-Key, once per
+///   call; not for money/irreversible ops) and `.errors` (per error name, the status
+///   instead of 422, e.g. `.{ .InvoiceNotFound = 404 }`). The input is assembled from
+///   the `{field}` path parameters, the query and the JSON body; the answer is the
+///   output itself, or `application/problem+json`. Rules `http-*` (see
+///   `host.rest.check`) are compile errors.
 pub fn op(comptime spec: anytype) type {
     const S = @TypeOf(spec);
     const effects: []const Effect = spec.effects;
     const idempotency: Idempotency = if (@hasField(S, "idempotency")) spec.idempotency else .none;
+    // Evaluated here, not lazily in the returned type, so an `http-*` rule error has a
+    // note at the author's `bf.op(...)` (where `bifrost check` reports it).
+    const binding: ?host.rest.Binding = if (@hasField(S, "http")) bindingOf(spec.name, spec.http, spec.Input, spec.Output, spec.Errors, effects) else null;
 
     comptime {
         validateName(spec.name);
@@ -102,6 +116,8 @@ pub fn op(comptime spec: anytype) type {
         pub const cost: ?u32 = if (@hasField(S, "cost")) spec.cost else null;
         pub const job: bool = if (@hasField(S, "job")) spec.job else false;
         pub const breaking: ?[]const u8 = if (@hasField(S, "breaking")) spec.breaking else null;
+        /// The op's REST binding (`spec.http`), or null.
+        pub const http: ?host.rest.Binding = binding;
 
         /// The `next` hints declared for domain error `err` (by name).
         pub fn hints(comptime err: []const u8) []const host.Next {
@@ -130,6 +146,71 @@ pub fn op(comptime spec: anytype) type {
             for (declared_effects) |d| if (d == e) return true;
             return false;
         }
+    };
+}
+
+/// The `host.rest.Binding` for `op_name`'s `.http` declaration, checked by
+/// `host.rest.check` (a broken rule is a compile error).
+fn bindingOf(comptime op_name: []const u8, comptime h: anytype, comptime Input: type, comptime Output: type, comptime Errors: type, comptime effects: []const Effect) host.rest.Binding {
+    comptime {
+        const H = @TypeOf(h);
+        const where = "bifrost: op \"" ++ op_name ++ "\" binds " ++ @tagName(@as(host.rest.Method, h.method)) ++ " " ++ h.path;
+        if (@typeInfo(Input) != .@"struct") @compileError(where ++ ": a bound op's Input must be a struct (rule http-param-type)");
+        const in = @typeInfo(Input).@"struct";
+        var fields: []const host.rest.Field = &.{};
+        for (in.field_names, in.field_types) |n, t| fields = fields ++ &[_]host.rest.Field{.{ .name = n, .kind = kindOf(t) }};
+        var errors: []const host.rest.ErrorStatus = &.{};
+        if (@hasField(H, "errors")) for (@typeInfo(@TypeOf(h.errors)).@"struct".field_names) |n| {
+            if (!hasError(Errors, n))
+                @compileError(where ++ ": .errors names " ++ n ++ ", which is not in Errors (rule http-error-unknown)");
+            errors = errors ++ &[_]host.rest.ErrorStatus{.{ .code = host.errorCode(n), .status = @field(h.errors, n) }};
+        };
+        const empty_output = Output == void or (@typeInfo(Output) == .@"struct" and @typeInfo(Output).@"struct".field_names.len == 0);
+        const b: host.rest.Binding = .{
+            .method = h.method,
+            .path = h.path,
+            .status = if (@hasField(H, "status")) h.status else if (empty_output) 204 else 200,
+            .location = if (@hasField(H, "location")) h.location else null,
+            .key = if (@hasField(H, "idempotency")) h.idempotency else .required,
+            .errors = errors,
+            .fields = fields,
+        };
+        var codes: []const []const u8 = &.{};
+        for (@typeInfo(Errors).error_set.error_names orelse &.{}) |n| codes = codes ++ &[_][]const u8{host.errorCode(n)};
+        var outs: ?[]const []const u8 = null;
+        if (@typeInfo(Output) == .@"struct") {
+            var names: []const []const u8 = &.{};
+            for (@typeInfo(Output).@"struct".field_names) |n| names = names ++ &[_][]const u8{n};
+            outs = names;
+        }
+        var read_only = true;
+        var gated = false;
+        for (effects) |e| {
+            if (e != .read) read_only = false;
+            if (e == .money or e == .irreversible) gated = true;
+        }
+        if (host.rest.check(b, .{ .read_only = read_only, .gated = gated, .error_codes = codes, .output_fields = outs })) |v|
+            @compileError(where ++ ": " ++ v.message ++ (if (v.subject.len > 0) " (" ++ v.subject ++ ")" else "") ++ " (rule " ++ v.rule ++ ")");
+        const final = b;
+        return final;
+    }
+}
+
+fn hasError(comptime E: type, comptime name: []const u8) bool {
+    for (@typeInfo(E).error_set.error_names orelse &.{}) |n| if (std.mem.eql(u8, n, name)) return true;
+    return false;
+}
+
+/// How a path or query string converts to an input member of type `T`.
+fn kindOf(comptime T: type) host.rest.Kind {
+    return switch (@typeInfo(T)) {
+        .optional => |o| kindOf(o.child),
+        .int, .comptime_int => .integer,
+        .float, .comptime_float => .number,
+        .bool => .boolean,
+        .@"enum" => .string,
+        .pointer => |p| if (p.size == .slice and p.child == u8) .string else .other,
+        else => .other,
     };
 }
 
@@ -534,8 +615,12 @@ pub fn routes(comptime ops: anytype) [ops.len]host.Route {
                 .gated_effects = gatedEffects(O),
                 .job = O.job,
                 .cost = O.cost orelse 0,
+                .http = O.http,
             };
         }
+        if (host.rest.duplicate(&table)) |pair|
+            @compileError("bifrost: ops \"" ++ table[pair[0]].name ++ "\" and \"" ++ table[pair[1]].name ++ "\" both bind " ++
+                @tagName(table[pair[1]].http.?.method) ++ " " ++ table[pair[1]].http.?.path ++ " (rule http-route-duplicate)");
         for (ops) |entry| {
             const O = contract.opOf(entry);
             for (@typeInfo(@TypeOf(O.next)).@"struct".field_names) |err| {
