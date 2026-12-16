@@ -83,8 +83,19 @@ Its `status` is `pending`, `approved`, `rejected` or `expired`; `effects` lists 
 call will apply and holds at least one `money` or `irreversible` effect. `approved` and
 `rejected` approvals MUST carry `decided_at`; `pending` ones MUST NOT. Once approved the
 server runs the call and stores its envelope in `response`. A human's `reason` is free
-text and is wrapped as untrusted (section 8). *(Not covered by the suite:
-it runs with `AGENT_CONTRACT_AUTO_APPROVE=1`, so no approval is ever pending.)*
+text and is wrapped as untrusted (section 8).
+
+A gated call runs its logic without applying anything before asking, so input,
+idempotency and domain errors are answered at once and no approval is created for them.
+A retry with the same `Idempotency-Key` and input answers 202 with the same `approval`
+URL while the approval is `pending`, and the stored `response` once the call ran; the
+same key with another input answers 422 `idempotency_key_reused`. Plan mode needs no
+approval: it applies nothing and answers 200 with the plan. The request that asked for
+approval is traced with outcome `approval_required` (section 9).
+*(Tested with `invoice.delete`, which the reference app never approves on its own: the
+202 envelope, the `pending` approval document, the retry, key reuse, a domain error,
+plan mode and the trace. Not tested: `approved`, `rejected` and `expired` approvals,
+which need a human.)*
 
 ### 2.3 MCP
 
@@ -123,7 +134,9 @@ envelopes: `units` is what this call spent (0 for a replay or a refused call) an
 Who a caller is (an address, a credential) and how a budget renews are the server's
 choice; a call the caller cannot afford answers 429 `budget_exceeded`, `retryable` true,
 with `retry_after` the seconds until the budget renews. Operations without a `cost`
-have no `cost` member. *(Not covered: the reference app declares no costs.)*
+have no `cost` member. *(Tested with `invoice.export` under the reference app's
+budget of 30 units: `units` and `remaining` on three calls, then 429 `budget_exceeded`
+with `retry_after` and `units` 0, and no `cost` on an operation without one.)*
 
 In plan mode the success envelope also carries:
 
@@ -147,7 +160,7 @@ extensions):
 | HTTP | `code` | When |
 | --- | --- | --- |
 | 200 | – | Success (including plan mode). |
-| 202 | `approval_required` | `money`/`irreversible` effect awaiting a human; body has `approval` URL. *(Not covered: the suite auto-approves.)* |
+| 202 | `approval_required` | `money`/`irreversible` effect awaiting a human; body has `approval` URL (section 2.2). |
 | 202 | `job_started` | The call runs as a job (section 2.1); body has `job` URL. |
 | 400 | `invalid_input` | Schema violation; `path` = JSON Pointer of the first bad field (of the missing field, when a required one is absent). |
 | 404 | `unknown_op` | No such operation; `next` lists close names. |
@@ -155,7 +168,7 @@ extensions):
 | 410 | `plan_expired` | Commit token expired or already used. |
 | 422 | domain code | A declared domain error. |
 | 428 | `idempotency_key_required` | Non-read op called without `Idempotency-Key`. |
-| 429 | `budget_exceeded` | Cost budget exhausted (section 3.1); `retry_after` set. *(Not covered: a caller cannot exhaust a budget on demand.)* |
+| 429 | `budget_exceeded` | Cost budget exhausted (section 3.1); `retry_after` set. |
 | 500 | `internal` | Bug. `retryable` true only for transient faults. *(Not covered: no way to cause one.)* |
 
 ## 5. Plan and commit
@@ -165,7 +178,9 @@ extensions):
 3. `POST /op/{name}/commit` with the token and the same `Idempotency-Key` applies exactly
    the planned effects and returns the same `data`. A plan with `external` effects made
    no outside call, so its commit makes them: `data` that depends on an outside
-   response (a charge id) MAY then differ from the plan's.
+   response (a charge id) MAY then differ from the plan's. *(Tested with `invoice.send`:
+   the plan lists the `external` effect, and its commit answers with a message id and
+   traces the effect.)*
 4. If any value the plan read has changed, commit returns 409 `plan_stale` and applies nothing.
 
 Ids created by a plan MUST be derived from the idempotency key so that plan and commit

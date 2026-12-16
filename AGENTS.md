@@ -125,6 +125,11 @@ either failing.
 - [x] **Contract v0.2.0.** The pin moves to agent-contract v0.2.0: `just conformance`
       passes all 10 files (94 requests), `02-jobs.hurl` included; traces use outcome
       `job_started`. Tagged v0.2.0 on 2026-12-16.
+- [ ] **Contract v0.3.0.** The reference app's `invoice.delete` (always gated:
+      `ServeOptions.auto_approve_except`), `invoice.export` (`.cost = 10` under a 30-unit
+      budget) and `invoice.send` (outside service `mail.send`, a fake). `just conformance`
+      passes all 13 files against the contract PR head (checked 2026-12-16); waiting for
+      the contract's v0.3.0 tag.
 
 ## Definition of done
 
