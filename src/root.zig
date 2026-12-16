@@ -372,12 +372,13 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, comptime ops: anytype, options:
     defer contract.free(gpa, docs);
     const app: host.App = .{ .io = io, .routes = &table, .store = &store, .docs = docs, .allowed_origins = options.allowed_origins, .auto_approve = options.auto_approve, .auto_approve_except = options.auto_approve_except, .cost_budget = options.cost_budget, .caller_of = options.caller_of, .externals = options.externals };
     if (options.auto_approve) std.log.warn("AUTO-APPROVE is on: money/irreversible operations run without a human (conformance testing only)", .{});
-    return host.Transport.serve(io, gpa, &app, options);
+    return host.serve(io, gpa, &app, options);
 }
 
 /// The app's entry point: `pub fn main(init: std.process.Init) !void { return bf.run(init, ops.all, .{...}); }`.
 /// Subcommands (first argument):
-/// - none or `serve`: serve HTTP (see `serve`).
+/// - none or `serve`: serve HTTP (see `serve`). `serve --transport std_io` (or `httpz`)
+///   overrides `options.transport`, e.g. to run the conformance suite on both.
 /// - `contract`: print `{"ops":[descriptor...]}` (the `/_agent/ops` descriptors, each
 ///   with the op's `breaking` text) and exit; input for `bifrost contract diff`.
 /// - `approvals [list [--all]]`: print pending (or all) approval documents, one JSON
@@ -395,7 +396,19 @@ pub fn run(init: std.process.Init, comptime ops: anytype, options: host.ServeOpt
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const cmd: []const u8 = if (args.len > 1) args[1] else "serve";
     const out = std.Io.File.stdout();
-    if (std.mem.eql(u8, cmd, "serve")) return serve(init.io, init.gpa, ops, options);
+    if (std.mem.eql(u8, cmd, "serve")) {
+        var o = options;
+        if (args.len == 4 and std.mem.eql(u8, args[2], "--transport")) {
+            o.transport = std.meta.stringToEnum(host.TransportKind, args[3]) orelse {
+                std.log.err("bifrost: unknown transport \"{s}\" (httpz or std_io)", .{args[3]});
+                return error.InvalidArgument;
+            };
+        } else if (args.len > 2) {
+            std.log.err("bifrost: usage: <app> serve [--transport httpz|std_io]", .{});
+            return error.InvalidArgument;
+        }
+        return serve(init.io, init.gpa, ops, o);
+    }
     if (std.mem.eql(u8, cmd, "contract")) {
         return out.writeStreamingAll(init.io, comptime contract.contractDoc(ops) ++ "\n");
     }
@@ -415,7 +428,7 @@ pub fn run(init: std.process.Init, comptime ops: anytype, options: host.ServeOpt
         }
         if (args.len == 2) return out.writeStreamingAll(init.io, md);
     }
-    try std.Io.File.stderr().writeStreamingAll(init.io, "usage: <app> [serve | contract | agents-md [--write FILE] | approvals [list [--all] | approve ID | reject ID] [--reason TEXT] | jobs [list [--all] | cancel ID]]\n");
+    try std.Io.File.stderr().writeStreamingAll(init.io, "usage: <app> [serve [--transport httpz|std_io] | contract | agents-md [--write FILE] | approvals [list [--all] | approve ID | reject ID] [--reason TEXT] | jobs [list [--all] | cancel ID]]\n");
     std.process.exit(2);
 }
 

@@ -51,7 +51,8 @@ example:
     zig build run-example
 
 # Fetch the pinned agent-contract suite and run it against the example app
-conformance:
+# (`just conformance std_io` serves it on the std.Io transport)
+conformance transport="httpz":
     #!/usr/bin/env bash
     set -euo pipefail
     if [ "$(git -C .contract rev-parse HEAD 2>/dev/null)" != "{{contract_rev}}" ]; then
@@ -63,7 +64,7 @@ conformance:
     # The suite needs a fresh server (03-cost spends the whole budget): refuse a busy port.
     if curl -sf http://localhost:8080/llms.txt >/dev/null; then echo "conformance: something already answers on :8080; stop it first" >&2; exit 1; fi
     dir=$(mktemp -d)
-    (cd "$dir" && AGENT_CONTRACT_AUTO_APPROVE=1 exec "$OLDPWD/zig-out/bin/invoicing" serve) & pid=$!
+    (cd "$dir" && AGENT_CONTRACT_AUTO_APPROVE=1 exec "$OLDPWD/zig-out/bin/invoicing" serve --transport {{transport}}) & pid=$!
     trap 'kill $pid 2>/dev/null; rm -rf "$dir"' EXIT
     for _ in $(seq 50); do curl -sf http://localhost:8080/llms.txt >/dev/null && break; sleep 0.1; done
     hurl --test --variable base=http://localhost:8080 --variable run_id=$(date +%s%N) .contract/tests/*.hurl
