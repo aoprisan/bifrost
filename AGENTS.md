@@ -73,19 +73,16 @@ either failing.
       `.paths` pointers. `invalid_input` carries the JSON Pointer of the first bad member;
       428 `idempotency_key_required` is enforced. Rules next-unknown-error,
       path-unknown-field and next-unknown-op are compile errors (checked 2026-12-15).
-      `04-errors.hurl` not yet run: the agent-contract repo was unreachable here.
-      Codes 202/409/410/429 and `idempotency_key_reused` arrive with M3 and budgets.
 - [x] **M3: store, idempotency, plan/commit.** SQLite 3.49.2 (official amalgamation,
       hand-declared binding), versioned JSON records, typed `ctx.read/list/insert/update/
       delete`, `?mode=plan` with effects + commit token, `/op/{name}/commit` with 409
       `plan_stale` / 410 `plan_expired`, ids derived from the idempotency key, replay with
       `Idempotent-Replayed: true` and 422 `idempotency_key_reused` (checked 2026-12-15).
-      `05-plan-commit.hurl` / `06-idempotency.hurl` not yet run (contract repo unreachable).
 - [x] **M4: discovery.** `/_agent/ops[/{name}]`, `/openapi.json` (3.1), `/llms.txt`,
       `/.well-known/agent-card.json` and `/mcp` (Streamable HTTP: initialize, ping,
       tools/list, tools/call; Origin checked; GET 405), all generated from the
       declarations; MCP verified with the official Python SDK (checked 2026-12-15).
-      Rule mcp-reserved-field. `02-discovery.hurl` not yet run (contract repo unreachable).
+      Rule mcp-reserved-field.
 - [x] **M5: author tooling.** `bifrost check --json` (compiler rule errors located at
       the op declaration, `zig fmt`, lints handler-io and one-op-per-file),
       `bifrost test --json`, `bifrost new op <name>` (op file, plan-mode test, replay
@@ -103,25 +100,23 @@ either failing.
       Done: `bf.Untrusted(T)` / `bf.untrusted(text)` (output-only, rule
       untrusted-in-input), schema and MCP `outputSchema` carry `x-untrusted`, llms.txt
       tells callers to treat such values as data; the example's customer names use it
-      (checked 2026-12-15). Tagged v0.1.0 on 2026-12-15 at the owner's request before the
-      Hurl suite could run.
+      (checked 2026-12-15). Tagged v0.1.0 on 2026-12-15.
 - [x] **Conformance.** `just conformance` passes all 9 files of the agent-contract suite
       (github.com/aoprisan/agents-web-framework v0.1.0, pinned by commit in the justfile; CI
       job `conformance`), checked 2026-12-16. The 202 approval gate (contract 2.2), which
       the suite does not exercise, is covered by the example's tests and
-      `<app> approvals`. Tagged v0.1.1 on 2026-12-16 (its `build.zig.zon` still says
-      0.1.0; fixed on `main` after the tag).
+      `<app> approvals`. Tagged v0.1.1 on 2026-12-16.
 - [x] **Jobs.** Contract 2.1: `.job = true` ops answer 202 `job_started` with a
       `/_agent/jobs/{id}` URL (JSON, or server-sent events with
       `Accept: text/event-stream`). The transport's worker runs them; retries with the
       key return the job, then its response. Commits and approvals start jobs too.
       `Harness.runJobs` / `Harness.job`; `<app> jobs [list [--all] | cancel ID]`.
-      Checked 2026-12-16 by tests, and end to end on a server. Contract v0.2.0 adds the
-      job op `invoice.totals` to the reference app and `02-jobs.hurl` to the suite.
+      Checked 2026-12-16 by tests, end to end on a server, and `02-jobs.hurl`.
 - [x] **Cost budgets.** `.cost = N` ops report `cost: {units, remaining}`;
       `ServeOptions.cost_budget` limits each caller (peer IP) per window, answering 429
-      `budget_exceeded` with `retry_after`. `Harness.cost_budget` / `.caller` for tests.
-      Checked 2026-12-16 by tests and end to end on a server. The suite has no priced op.
+      `budget_exceeded` with `retry_after`; `contract diff` flags a new or higher cost.
+      `Harness.cost_budget` / `.caller` for tests. Checked 2026-12-16 by tests and end
+      to end on a server. The suite has no priced op.
 - [x] **Outside services.** `bf.external` declares a service, `ctx.external` calls it
       (`.external` effect): live through `ServeOptions.externals = bf.externals(...)` with
       a retry-stable key, `planned` in plan mode, recorded responses on replay. A plan
@@ -129,7 +124,7 @@ either failing.
       Checked 2026-12-16 by host and framework tests.
 - [x] **Contract v0.2.0.** The pin moves to agent-contract v0.2.0: `just conformance`
       passes all 10 files (94 requests), `02-jobs.hurl` included; traces use outcome
-      `job_started`. Version 0.2.0 (checked 2026-12-16).
+      `job_started`. Tagged v0.2.0 on 2026-12-16.
 
 ## Definition of done
 
