@@ -3,6 +3,10 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-16: bifrost v0.3.0 was first tagged on e716b97, with version strings at 0.2.0
+  and the conformance pin on the contract PR head f0e0f46. Nobody had fetched it, so the
+  tag moves to the commit that sets version 0.3.0 and pins the contract's v0.3.0 tag
+  (3c69e5b; its suite, schemas and spec match f0e0f46).
 - 2026-12-16: Contract v0.3.0 (agents-web-framework PR head f0e0f46): the example gains
   `invoice.delete`, `invoice.export` and `invoice.send`, and conformance runs 13 files.
   - `ServeOptions.auto_approve_except` (and `App.auto_approve_except`) names gated ops
