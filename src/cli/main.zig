@@ -148,14 +148,22 @@ pub fn check(io: Io, arena: std.mem.Allocator, c: Common) !u8 {
     var root_dir = try Io.Dir.cwd().openDir(io, c.root, .{ .iterate = true });
     defer root_dir.close(io);
 
-    // zig fmt --check over the project's own sources (not fetched packages or caches).
+    // zig fmt --check over the project's own sources: every .zig and .zon file outside
+    // fetched packages, caches and build output, at any depth (a nested package such as
+    // a test harness has its own zig-pkg/).
     var fmt_argv: std.ArrayList([]const u8) = .empty;
     try fmt_argv.appendSlice(arena, &.{ "zig", "fmt", "--check" });
-    var top = root_dir.iterate();
-    while (try top.next(io)) |e| {
-        if (skipDir(e.name)) continue;
-        if (e.kind == .directory or std.mem.endsWith(u8, e.name, ".zig") or std.mem.endsWith(u8, e.name, ".zon"))
-            try fmt_argv.append(arena, try arena.dupe(u8, e.name));
+    {
+        var files = try root_dir.walkSelectively(arena);
+        defer files.deinit();
+        while (try files.next(io)) |e| {
+            if (e.kind == .directory) {
+                if (!skipDir(e.basename)) try files.enter(io, e);
+                continue;
+            }
+            if (e.kind == .file and (std.mem.endsWith(u8, e.basename, ".zig") or std.mem.endsWith(u8, e.basename, ".zon")))
+                try fmt_argv.append(arena, try arena.dupe(u8, e.path));
+        }
     }
     if (fmt_argv.items.len > 3) {
         const fmt = try zig(io, arena, c.root, fmt_argv.items);
