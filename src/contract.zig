@@ -104,22 +104,32 @@ pub fn contractEntry(comptime O: type) []const u8 {
     return comptime descriptorOpen(O) ++ (if (O.breaking) |b| ",\"breaking\":" ++ str(b) else "") ++ "}";
 }
 
-/// The MCP tool for `O` (`tools/list`). Ops that need an Idempotency-Key take it as the
-/// `idempotency_key` argument; nothing else is added to the op's input.
+/// The MCP tool name of op `O`: its name with each `.` written as `_` (contract 2.3).
+pub fn toolName(comptime name: []const u8) []const u8 {
+    comptime {
+        var out: [name.len]u8 = name[0..name.len].*;
+        for (&out) |*c| if (c.* == '.') {
+            c.* = '_';
+        };
+        const final = out;
+        return &final;
+    }
+}
+
+/// The MCP tool for `O` (`tools/list`): named `toolName(O.name)`, described by the
+/// op's doc, with the op's input schema as its inputSchema (contract 2.3). Ops that
+/// need an Idempotency-Key take it from `params._meta.idempotency_key` (or an
+/// `idempotency_key` argument, which is then not passed to the op).
 pub fn mcpTool(comptime O: type) []const u8 {
     comptime {
         const keyed = O.idempotency_mode == .key_required;
         if (keyed and @hasField(O.Input, mcp_key_argument))
             @compileError("bifrost: op \"" ++ O.name ++ "\" has an input field named " ++ mcp_key_argument ++
                 ", which MCP uses for the Idempotency-Key (rule mcp-reserved-field)");
-        const input = if (keyed) schema.objectSchema(O.Input, &.{.{
-            .name = mcp_key_argument,
-            .schema = "{\"type\":\"string\",\"minLength\":1,\"description\":\"Unique per intended change; reuse it to retry safely.\"}",
-        }}) else O.input_schema;
         const read_only = !has(O, .write) and !has(O, .external) and !has(O, .money) and !has(O, .irreversible);
-        return "{\"name\":" ++ str(O.name) ++
+        return "{\"name\":" ++ str(toolName(O.name)) ++
             ",\"description\":" ++ str(O.doc) ++
-            ",\"inputSchema\":" ++ input ++
+            ",\"inputSchema\":" ++ O.input_schema ++
             ",\"outputSchema\":" ++ O.output_schema ++
             ",\"annotations\":{\"readOnlyHint\":" ++ (if (read_only) "true" else "false") ++
             ",\"destructiveHint\":" ++ (if (has(O, .irreversible)) "true" else "false") ++

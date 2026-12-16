@@ -338,6 +338,9 @@ pub fn routes(comptime ops: anytype) [ops.len]host.Route {
             for (table[0..i]) |prev| {
                 if (std.mem.eql(u8, prev.name, O.name))
                     @compileError("bifrost: op \"" ++ O.name ++ "\" is served twice (rule op-unique)");
+                if (std.mem.eql(u8, contract.toolName(prev.name), contract.toolName(O.name)))
+                    @compileError("bifrost: ops \"" ++ prev.name ++ "\" and \"" ++ O.name ++ "\" both become MCP tool \"" ++
+                        contract.toolName(O.name) ++ "\" (rule mcp-tool-unique)");
             }
             table[i] = .{
                 .name = O.name,
@@ -871,8 +874,8 @@ test "contract: per-op documents are valid JSON with the declared facts" {
     try expectEqualStrings("greet.shorten", err0.get("next").?.array.items[0].object.get("op").?.string);
 
     const keyed = (try expectJson(arena, comptime contract.mcpTool(counter_app.Bump))).object;
-    const req = keyed.get("inputSchema").?.object.get("required").?.array.items;
-    try expectEqualStrings("idempotency_key", req[req.len - 1].string);
+    try expectEqualStrings("counter_bump", keyed.get("name").?.string);
+    try expectEqualStrings(counter_app.Bump.input_schema, try std.json.Stringify.valueAlloc(arena, keyed.get("inputSchema").?, .{}));
     try std.testing.expect(!keyed.get("annotations").?.object.get("readOnlyHint").?.bool);
     const ro = (try expectJson(arena, comptime contract.mcpTool(counter_app.Get))).object;
     try std.testing.expect(ro.get("annotations").?.object.get("readOnlyHint").?.bool);
@@ -975,7 +978,7 @@ test "MCP: initialize, list, call, errors" {
     const no_key = (try d.rpc("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"counter.create\",\"arguments\":{}}}")).get("result").?.object;
     try std.testing.expect(no_key.get("isError").?.bool);
 
-    const created = (try d.rpc("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"counter.create\",\"arguments\":{\"idempotency_key\":\"k\"}}}")).get("result").?.object;
+    const created = (try d.rpc("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"counter_create\",\"arguments\":{},\"_meta\":{\"idempotency_key\":\"k\"}}}")).get("result").?.object;
     try std.testing.expect(!created.get("isError").?.bool);
     const id = created.get("structuredContent").?.object.get("id").?.string;
     try expectEqual(@as(?i64, 0), try d.h.countOf(id));
