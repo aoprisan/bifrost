@@ -181,6 +181,28 @@ either failing.
       `tests/garden_live.py` pass on both transports, the contract suite still 13/13
       (checked 2026-12-16).
 
+Feeds: apps that relay a live outside source, such as septar (IBKR quotes on the LAN).
+Design and the spike that motivated it: `docs/feeds.md`.
+
+- [ ] **Feeds (v0.8.0).** `ServeOptions.tasks` (`host.Task`, `bf.Task`): app tasks
+      started by both transports, restarted with backoff, canceled on shutdown, outside
+      `ops/` (rule feed-in-ops). `host.Feed` writes (`put`, `delete`, `batch`) under the
+      store lock with no idempotency row or trace; `durability = .memory` records;
+      `Harness.feed()`. SIGINT/SIGTERM shutdown in `bf.run` (tasks get
+      `shutdown_grace_ns`). `bf.config.load` (ZON/JSON + `PREFIX_SECTION__KEY`).
+- [ ] **Live topics (v0.8.0).** `live.Options.commands`, `on_connect`, `throttle_ms`
+      (newest per key wins), `max_connections` (503 `live_full`), `max_message`;
+      `.live = true` ops (rule live-op-read-only) with `ctx.subscribe`/`unsubscribe`/
+      `topics`/`reply`; `ctx.publish` / `feed.publish` by topic; close 1001 on shutdown.
+      The current broadcast behaviour stays the default.
+- [ ] **Quiet reads (v0.8.0).** `ServeOptions.trace` (`.all` default, `.writes`,
+      `.errors`) and per-op `.trace`, 404 `trace_not_kept`; `ServeOptions.not_found =
+      .rest` (string `error` on unbound paths). Deviations in `docs/DECISIONS.md`.
+- [ ] **examples/quotes.** A septar-shaped app on a fake source and a fake sink:
+      septar's REST paths and `/api/v1/ws` protocol, Harness tests, `tests/quotes.hurl`,
+      `tests/quotes_live.py` on both transports, a norn scenario where a source
+      partition marks quotes stale. The contract suite still 13/13.
+
 ## Definition of done
 
 `just check`, `just test` and `just conformance` pass; new public API has a doc comment
