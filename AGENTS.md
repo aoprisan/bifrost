@@ -137,6 +137,9 @@ either failing.
 - [x] **v0.4.0.** `ServeOptions.caller_of` (who a caller is for cost budgets, with
       `host.callers`) and job progress (`ctx.progress`, served from `Store.running`).
       Version 0.4.0 (checked 2026-12-16).
+- [x] **v0.4.1.** README with a getting-started walkthrough run on a new app;
+      `bifrost test` passes `-Dsim-seed` only with `--sim`, and a fresh database
+      logs no upgrade-column errors. Version 0.4.1 (checked 2026-12-16).
 
 ## Definition of done
 

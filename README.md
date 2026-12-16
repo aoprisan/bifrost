@@ -63,7 +63,7 @@ zig init --minimal
 ```
 
 ```bash
-zig fetch --save=bifrost https://github.com/aoprisan/bifrost/archive/refs/tags/v0.4.0.tar.gz
+zig fetch --save=bifrost https://github.com/aoprisan/bifrost/archive/refs/tags/v0.4.1.tar.gz
 ```
 
 Replace `build.zig` with the following. It builds the app, installs the `bifrost` CLI
@@ -223,7 +223,7 @@ the rules and the milestones.
 
 ## Status
 
-v0.4.0. All milestones in `AGENTS.md` are done. Public API names are kept stable, and
+v0.4.1. All milestones in `AGENTS.md` are done. Public API names are kept stable, and
 any change is recorded in `docs/DECISIONS.md`. Tests run on `host.Sim`, which
 stands in for the simulated `Io` that [norn](https://github.com/aoprisan/norn) will
 provide. Sim covers `App.handle` but not the socket transport.
