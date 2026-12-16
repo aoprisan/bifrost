@@ -41,6 +41,10 @@ pub const FrameworkError = error{ OutOfMemory, StoreFailed, ExternalFailed, Effe
 /// - `paths` (optional): per error name, the JSON Pointer of the input field it is
 ///   about, e.g. `.CustomerNotFound = "/customer_id"` (rule path-unknown-field).
 /// - `cost` (optional): abstract cost units per call, published in descriptors.
+/// - `job` (optional, default false): the op runs in the background (contract 2.1). A
+///   live call (or a commit) with valid input answers 202 `job_started` with a `job`
+///   URL, `/_agent/jobs/{id}`; the job's `response` there is the envelope a synchronous
+///   call would have returned. Plan mode still answers at once. For long-running work.
 /// - `breaking` (optional): why this release changes the op incompatibly. Published in
 ///   the descriptor; `bifrost contract diff` accepts breaking changes to an op only when
 ///   its new `breaking` text is set and differs from the old one.
@@ -93,6 +97,7 @@ pub fn op(comptime spec: anytype) type {
         pub const output_schema = if (has_cursor) schema.objectSchemaSkipping(Output, &.{}, "next_cursor") else schemaOf(Output);
         pub const next = if (@hasField(S, "next")) spec.next else .{};
         pub const cost: ?u32 = if (@hasField(S, "cost")) spec.cost else null;
+        pub const job: bool = if (@hasField(S, "job")) spec.job else false;
         pub const breaking: ?[]const u8 = if (@hasField(S, "breaking")) spec.breaking else null;
 
         /// The `next` hints declared for domain error `err` (by name).
@@ -305,6 +310,8 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, comptime ops: anytype, options:
 ///   the approval with its `response`; `approvals reject ID [--reason TEXT]` refuses it.
 ///   This is how a human decides: it works on the app's database directly and is not
 ///   reachable over HTTP, so an agent cannot approve its own request.
+/// - `jobs [list [--all]]`: print queued and running (or all) job documents, one JSON
+///   per line. `jobs cancel ID` cancels a queued job. Jobs themselves run in `serve`.
 /// - `agents-md [--write FILE]`: print the generated AGENTS.md section, or splice it into
 ///   FILE between the `bifrost:begin`/`bifrost:end` markers (appending if absent).
 pub fn run(init: std.process.Init, comptime ops: anytype, options: host.ServeOptions) !void {
@@ -316,6 +323,7 @@ pub fn run(init: std.process.Init, comptime ops: anytype, options: host.ServeOpt
         return out.writeStreamingAll(init.io, comptime contract.contractDoc(ops) ++ "\n");
     }
     if (std.mem.eql(u8, cmd, "approvals")) return approvalsCommand(init, ops, options, args[2..]);
+    if (std.mem.eql(u8, cmd, "jobs")) return jobsCommand(init, ops, options, args[2..]);
     if (std.mem.eql(u8, cmd, "agents-md")) {
         const arena = init.arena.allocator();
         const md = try contract.agentsMd(arena, ops, options.info);
@@ -330,7 +338,7 @@ pub fn run(init: std.process.Init, comptime ops: anytype, options: host.ServeOpt
         }
         if (args.len == 2) return out.writeStreamingAll(init.io, md);
     }
-    try std.Io.File.stderr().writeStreamingAll(init.io, "usage: <app> [serve | contract | agents-md [--write FILE] | approvals [list [--all] | approve ID | reject ID] [--reason TEXT]]\n");
+    try std.Io.File.stderr().writeStreamingAll(init.io, "usage: <app> [serve | contract | agents-md [--write FILE] | approvals [list [--all] | approve ID | reject ID] [--reason TEXT] | jobs [list [--all] | cancel ID]]\n");
     std.process.exit(2);
 }
 
@@ -368,6 +376,37 @@ fn approvalsCommand(init: std.process.Init, comptime ops: anytype, options: host
     std.process.exit(2);
 }
 
+fn jobsCommand(init: std.process.Init, comptime ops: anytype, options: host.ServeOptions, args: []const [:0]const u8) !void {
+    const arena = init.arena.allocator();
+    const out = std.Io.File.stdout();
+    const table = comptime routes(ops);
+    const path = try arena.dupeSentinel(u8, options.db_path, 0);
+    var store = try host.Store.open(path);
+    defer store.close();
+    const app: host.App = .{ .io = init.io, .routes = &table, .store = &store };
+
+    const sub: []const u8 = if (args.len > 0) args[0] else "list";
+    if (std.mem.eql(u8, sub, "list") and args.len <= 2) {
+        const all = args.len == 2 and std.mem.eql(u8, args[1], "--all");
+        for (try app.jobs(arena, !all)) |doc| try out.writeStreamingAll(init.io, try std.mem.concat(arena, u8, &.{ doc, "\n" }));
+        return;
+    }
+    if (std.mem.eql(u8, sub, "cancel") and args.len == 2) {
+        const doc = app.cancelJob(arena, args[1]) catch |err| {
+            const msg = switch (err) {
+                error.JobNotFound => "no such job\n",
+                error.JobNotQueued => "job is not queued (already running or ended)\n",
+                else => return err,
+            };
+            try std.Io.File.stderr().writeStreamingAll(init.io, msg);
+            std.process.exit(1);
+        };
+        return out.writeStreamingAll(init.io, try std.mem.concat(arena, u8, &.{ doc, "\n" }));
+    }
+    try std.Io.File.stderr().writeStreamingAll(init.io, "usage: <app> jobs [list [--all] | cancel ID]\n");
+    std.process.exit(2);
+}
+
 /// The comptime routing table for `ops` (same tuple as `serve`). Exposed so tests can
 /// drive an app through `host.App.handle` without a socket.
 pub fn routes(comptime ops: anytype) [ops.len]host.Route {
@@ -390,6 +429,7 @@ pub fn routes(comptime ops: anytype) [ops.len]host.Route {
                 .call = Adapter(O, contract.handlerOf(entry)).call,
                 .idempotency_key_required = O.idempotency_mode == .key_required,
                 .gated_effects = gatedEffects(O),
+                .job = O.job,
             };
         }
         for (ops) |entry| {
@@ -429,6 +469,8 @@ fn Adapter(comptime O: type, comptime handler: anytype) type {
                 .ok => |v| v,
                 .err => |p| return .{ .err = p },
             };
+            // A job's start only checks the input; the job runs the handler later.
+            if (c.validate_only) return .{ .ok = .{ .data = "null" } };
             var ctx: Ctx = .{ .arena = c.arena, .mode = c.mode, .tx = c.tx, .declared = O.declared_effects };
             const output = handler(&ctx, input) catch |err| return .{ .err = problemFor(O, err) };
             if (comptime O.has_cursor) {
@@ -1205,4 +1247,63 @@ test "traces replay to the same decision; a changed handler diverges" {
     // Commits are recorded but not replayable.
     const cm = try h.commit("counter.create", planned, "k2");
     try std.testing.expectError(error.NotReplayable, h.replayTrace((try h.replayRecord(cm)).?.body));
+}
+
+const job_app = struct {
+    const Sum = op(.{
+        .name = "sum.run",
+        .doc = "Add the numbers 1 to n, in the background.",
+        .effects = &.{.read},
+        .job = true,
+        .Input = struct { n: i64 },
+        .Output = struct { n: i64, total: i64 },
+        .Errors = error{TooBig},
+    });
+
+    fn sum(_: *Ctx, in: Sum.Input) Sum.Result {
+        if (in.n > 1000) return error.TooBig;
+        var total: i64 = 0;
+        var i: i64 = 1;
+        while (i <= in.n) : (i += 1) total += i;
+        return .{ .n = in.n, .total = total };
+    }
+
+    const ops = .{.{ Sum, sum }};
+};
+
+test "jobs: a .job op answers 202 job_started and its job holds the result" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const d = (try expectJson(arena, comptime contract.descriptor(job_app.Sum))).object;
+    try std.testing.expect(d.get("job").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, comptime contract.llmsLine(job_app.Sum), "job_started") != null);
+    try std.testing.expect((try expectJson(arena, comptime contract.descriptor(test_app.Greet))).object.get("job") == null);
+
+    var h = try testing.Harness(job_app.ops).init(std.testing.allocator);
+    defer h.deinit();
+    const started = try h.call("sum.run", .{ .n = 4 }, .{ .key = "s1" });
+    try std.testing.expectEqual(@as(u16, 202), started.status);
+    try expectEqualStrings("job_started", started.errorCode().?);
+    try expectEqualStrings("queued", (try h.job(started)).envelope.get("status").?.string);
+
+    const bad = try h.callRaw("sum.run", "{\"m\":1}", .{ .key = "s2" });
+    try std.testing.expectEqual(@as(u16, 400), bad.status);
+    const too_big = try h.call("sum.run", .{ .n = 5000 }, .{});
+    try std.testing.expectEqual(@as(u16, 202), too_big.status);
+    const plan = try h.call("sum.run", .{ .n = 3 }, .{ .mode = .plan });
+    try std.testing.expectEqual(@as(i64, 6), plan.data().?.object.get("total").?.integer);
+
+    try std.testing.expectEqual(@as(usize, 2), try h.runJobs());
+    const done = try h.job(started);
+    try expectEqualStrings("succeeded", done.envelope.get("status").?.string);
+    try std.testing.expectEqual(@as(i64, 10), done.envelope.get("response").?.object.get("data").?.object.get("total").?.integer);
+    const failed = (try h.job(too_big)).envelope;
+    try expectEqualStrings("failed", failed.get("status").?.string);
+    try expectEqualStrings("too_big", failed.get("response").?.object.get("error").?.object.get("code").?.string);
+
+    const again = try h.call("sum.run", .{ .n = 4 }, .{ .key = "s1" });
+    try std.testing.expectEqual(@as(u16, 200), again.status);
+    try std.testing.expect(again.replayed);
 }

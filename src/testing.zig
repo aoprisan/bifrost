@@ -206,6 +206,24 @@ pub fn Harness(comptime ops: anytype) type {
             return h.decide(waiting, true, null);
         }
 
+        /// Run every queued job now, as the server's worker would, and return how many
+        /// ran. Jobs never run on their own in a Harness, so a test sees `queued` until
+        /// it calls this.
+        pub fn runJobs(h: *Self) !usize {
+            const app: host.App = .{ .io = h.io(), .routes = &table, .store = &h.store };
+            return app.runJobs(h.arena_state.child_allocator);
+        }
+
+        /// The job document a 202 `job_started` reply points to (`GET /_agent/jobs/{id}`):
+        /// `status`, and once it is `succeeded` or `failed`, `response`, the envelope the
+        /// call would have returned.
+        pub fn job(h: *Self, started: Reply) !Reply {
+            const url = (started.envelope.get("job") orelse return error.NoJob).string;
+            const doc = try h.get(url);
+            if (doc.status != 200) return error.NoJob;
+            return doc;
+        }
+
         /// `GET path` (discovery documents and traces).
         pub fn get(h: *Self, path: []const u8) !Reply {
             return h.request(.GET, path, "", "", null);

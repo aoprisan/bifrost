@@ -3,12 +3,43 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-16: Jobs (contract 2.1). `bf.op(.{ .job = true, ... })` sets `Route.job` and
+  `"job": true` in the descriptor. A live call or commit only decodes the input
+  (`Call.validate_only`) before answering 202 `job_started`; business errors arrive in
+  the job's `response`, since checking them would mean running the handler twice. Choices
+  the spec leaves open:
+  - Jobs run one at a time, each under the store lock like any call. The worker in
+    `host.Transport.serve` runs `App.runJobs` every `job_poll_ns` (50 ms). So a job frees
+    the caller's connection but not the store, and other calls wait while it runs.
+  - Tests and `Harness.runJobs` run jobs explicitly, so simulation stays deterministic.
+  - A job left `running` by a stopped process runs again on the next poll. Its writes
+    were never committed, and replay uses its Idempotency-Key, so ids stay the same.
+  - No `progress` yet: a handler has no way to report it, and it would need the lock
+    released mid-run.
+  - Cancel is `<app> jobs cancel ID`, for queued jobs only; the contract defines no
+    HTTP cancel. A retry after a cancel starts a new job.
+  - A committed plan's job skips the plan-expiry check when it runs (the token was
+    valid when queued) but still answers 409 `plan_stale` if the data changed.
+  - A gated job op asks for approval first; approving starts the job, and the approval's
+    `response` is then the 202 `job_started` envelope.
+  - trace.schema.json has no job outcome, so a start is traced as outcome `error` with
+    code `job_started`, status 202. The run gets its own trace, named by the job's
+    `trace`. Worth a contract follow-up.
+  - SSE polls the job every 50 ms and sends one event per status change; the transport
+    writes them as chunks.
+  - The invoicing example declares no job op: the suite pins it at exactly 6 ops. Jobs
+    are covered by the host and framework tests, and were checked end to end on a server
+    with `invoice.list` made a job (job and envelope documents validated with the
+    contract's schemas).
+- 2026-12-16: `approvals` and `contract diff` bounds were missing from `main`: their
+  commits (06a1719, bfd80e2) were made after PR #4's head and dropped when the branch
+  was reset. Cherry-picked back; the approval docs had landed in #6 without the code.
 - 2026-12-16: v0.1.1 was tagged (9051a4e) with `build.zig.zon` and the example's
   `info.version` still at 0.1.0; both say 0.1.1 from the next commit on `main`. The tag
   was left where it is. Bump both before tagging the next release.
 - 2026-12-16: Conformance pin moved to agents-web-framework dd74790 (spec 2.1 now says
   how a call starts a job: 202 `job_started` with a `job` URL, descriptor `"job": true`).
-  bifrost does not implement jobs yet; it declares no job ops, so it still conforms.
+  bifrost did not implement jobs yet (it does now, see above).
 - 2026-12-16: `bifrost contract diff` compares JSON Schema bounds (`minLength`,
   `maxLength`, `minimum`, `maximum`, `minItems`, `maxItems`): `bound_tightened` (a
   lower bound raised, an upper bound lowered or added) breaks an input,

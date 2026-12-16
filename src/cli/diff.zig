@@ -4,7 +4,9 @@
 //! Breaking: an op removed; input gains a required field, loses a field, a field
 //! becomes required, accepts fewer enum values or stops accepting null; output loses
 //! a field, a field stops being required, gains enum values or may now be null; any
-//! type change; new effect kinds; idempotency `none` → `key_required`.
+//! type change; new effect kinds; idempotency `none` → `key_required`; an op that
+//! becomes a job or stops being one (callers get 202 `job_started` instead of the
+//! result, or the reverse).
 //! A breaking change to an op is acknowledged when the new descriptor's `breaking`
 //! text is set and differs from the old one. Removals have no declaration left to
 //! carry that text, so they are acknowledged with `--allow-removal`.
@@ -85,6 +87,10 @@ fn compareOp(c: Ctx, o: std.json.ObjectMap, n: std.json.ObjectMap) !void {
     const ni = n.get("idempotency").?.string;
     if (!std.mem.eql(u8, oi, ni))
         try c.add("/idempotency", if (std.mem.eql(u8, ni, "key_required")) "idempotency_key_now_required" else "idempotency_relaxed", std.mem.eql(u8, ni, "key_required"));
+
+    const oj = if (o.get("job")) |v| v == .bool and v.bool else false;
+    const nj = if (n.get("job")) |v| v == .bool and v.bool else false;
+    if (oj != nj) try c.add("/job", if (nj) "now_a_job" else "no_longer_a_job", true);
 
     const oerr = o.get("errors").?.array.items;
     const nerr = n.get("errors").?.array.items;
@@ -346,6 +352,15 @@ test "output changes, effects, idempotency, ops added and removed" {
 
     const allowed = try diff(a.allocator(), old, new, .{ .allow_removal = true });
     for (allowed) |x| if (std.mem.eql(u8, x.change, "op_removed")) try testing.expect(x.acknowledged);
+}
+
+test "an op becoming a job is breaking" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const old = doc(op(base_meta, obj_in, obj_out));
+    const new = doc(op(base_meta ++ "\"job\":true,", obj_in, obj_out));
+    try testing.expect(has(try diff(a.allocator(), old, new, .{}), "/job", "now_a_job", true));
+    try testing.expect(has(try diff(a.allocator(), new, old, .{}), "/job", "no_longer_a_job", true));
 }
 
 test "breaking text acknowledges an op's breaking changes once" {

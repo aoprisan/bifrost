@@ -11,7 +11,7 @@ src/root.zig        public API: op(), Ctx, serve(), Effect, Idempotency
 src/schema.zig      comptime JSON Schema generation from Zig types
 src/contract.zig    op descriptors, OpenAPI, MCP tools, agent card, llms.txt (generated)
 src/host/mcp.zig    MCP JSON-RPC over Streamable HTTP; tools/call runs through App.run
-src/host/root.zig   bifrost_host: App.handle (routing, envelope, plan/commit, idempotency)
+src/host/root.zig   bifrost_host: App.handle (routing, envelope, plan/commit, idempotency, approvals, jobs)
 src/host/store.zig  SQLite records, Tx (reads, writes, derived ids), plans, idempotency rows
 src/host/sqlite.zig hand-declared SQLite binding (amalgamation compiled by build.zig)
 src/host/http.zig   host.Transport on http.zig; the only file that imports httpz
@@ -110,6 +110,12 @@ either failing.
       the suite does not exercise, is covered by the example's tests and
       `<app> approvals`. Tagged v0.1.1 on 2026-12-16 (its `build.zig.zon` still says
       0.1.0; fixed on `main` after the tag).
+- [x] **Jobs.** Contract 2.1: `.job = true` ops answer 202 `job_started` with a
+      `/_agent/jobs/{id}` URL (JSON, or server-sent events with
+      `Accept: text/event-stream`). The transport's worker runs them; retries with the
+      key return the job, then its response. Commits and approvals start jobs too.
+      `Harness.runJobs` / `Harness.job`; `<app> jobs [list [--all] | cancel ID]`.
+      Checked 2026-12-16 by tests, and end to end on a server. The suite has no job op.
 
 ## Definition of done
 
