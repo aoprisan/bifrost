@@ -3,6 +3,11 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-16: `Call.now_ns` is the call's clock reading, taken once by the host and
+  stored as `now_ns` in the replay record; replay hands the recorded value back. Handlers
+  (galdr's `now`) read it instead of the system clock, so a call that depends on the time
+  replays to the same decision on any later day. Records without `now_ns` replay on the
+  replaying `Io`'s clock, as before.
 - 2026-12-16: Not done yet: the human-approval gate (contract 2.2, 202
   `approval_required`, `/_agent/approvals/{id}`). The suite runs with
   `AGENT_CONTRACT_AUTO_APPROVE=1` and never exercises it, and the contract does not say

@@ -148,6 +148,9 @@ pub const Call = struct {
     /// Raw request body; the adapter decodes it against the operation's input schema.
     body: []const u8,
     idempotency_key: ?[]const u8,
+    /// The call's clock reading (Unix nanoseconds). Handlers that need the time use this,
+    /// not the system clock: it is recorded in the replay record and reused on replay.
+    now_ns: i64 = 0,
     /// Reads and writes for this call. Writes are applied in `.live` mode and only
     /// recorded in `.plan` mode; either way the host commits or discards them.
     tx: *Tx,
@@ -246,7 +249,7 @@ pub const App = struct {
         app.store.mutex.lockUncancelable(app.io);
         defer app.store.mutex.unlock(app.io);
         var rec: Recording = .{};
-        const res = try app.execute(arena, r, mode, body, key, trace, null, &rec);
+        const res = try app.execute(arena, r, mode, body, key, trace, null, null, &rec);
         app.record(arena, trace, r.name, @tagName(mode), body, key, started, res, rec);
         return res;
     }
@@ -254,6 +257,7 @@ pub const App = struct {
     /// What a call leaves behind for its trace.
     const Recording = struct {
         id_seed: ?[]const u8 = null,
+        now_ns: ?i64 = null,
         reads: []const store_mod.Observed = &.{},
         effects: []const Effect = &.{},
         /// The handler ran (so the call can be replayed).
@@ -266,7 +270,8 @@ pub const App = struct {
 
     /// `run` without the lock and the trace. `id_seed` overrides the seed for new
     /// ids (trace replay); otherwise it is the key, or random.
-    fn execute(app: *const App, arena: std.mem.Allocator, r: Route, mode: Mode, body: []const u8, key: ?[]const u8, trace: []const u8, id_seed: ?[]const u8, rec: *Recording) !Response {
+    /// `now_ns` likewise overrides the call's clock (trace replay).
+    fn execute(app: *const App, arena: std.mem.Allocator, r: Route, mode: Mode, body: []const u8, key: ?[]const u8, trace: []const u8, id_seed: ?[]const u8, now_ns: ?i64, rec: *Recording) !Response {
         const input_hash = try store_mod.hashHex(arena, body);
         if (r.idempotency_key_required and id_seed == null) {
             if (try app.store.recall(arena, r.name, key.?)) |m| {
@@ -287,9 +292,10 @@ pub const App = struct {
             .op = r.name,
             .id_seed = id_seed orelse key orelse try app.randomHex(arena, 16),
         };
-        const call: Call = .{ .arena = arena, .mode = mode, .body = body, .idempotency_key = key, .tx = &tx };
+        const now: i64 = now_ns orelse @intCast(std.Io.Clock.real.now(app.io).nanoseconds);
+        const call: Call = .{ .arena = arena, .mode = mode, .body = body, .idempotency_key = key, .now_ns = now, .tx = &tx };
         const outcome = r.call(&call);
-        rec.* = .{ .id_seed = tx.id_seed, .reads = tx.observed.items, .executed = true };
+        rec.* = .{ .id_seed = tx.id_seed, .now_ns = now, .reads = tx.observed.items, .executed = true };
         const data, const next_cursor = switch (outcome) {
             .err => |p| return problemResponse(arena, trace, p),
             .ok => |ok| .{ ok.data, ok.next_cursor },
@@ -536,7 +542,8 @@ pub fn replay(io: std.Io, routes: []const Route, arena: std.mem.Allocator, trace
     const seed: ?[]const u8 = if (t.get("id_seed")) |k| (if (k == .string) k.string else null) else null;
     const app: App = .{ .io = io, .routes = routes, .store = &store };
     var rec: App.Recording = .{};
-    const res = try app.execute(arena, r, mode, body, key, t.get("trace").?.string, seed orelse "", &rec);
+    const now: ?i64 = if (t.get("now_ns")) |n| (if (n == .integer) n.integer else null) else null;
+    const res = try app.execute(arena, r, mode, body, key, t.get("trace").?.string, seed orelse "", now, &rec);
 
     const opts: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
     var got = try decisionOf(arena, res);
@@ -562,7 +569,9 @@ const TraceInput = struct {
 
 /// The replay record of a call, served at `/_agent/trace/{id}/replay` and read by
 /// `replay`: `{trace, op, mode, input, idempotency_key,
-/// id_seed, replayable, reads, decision, effects, started_at, duration_ms}`.
+/// id_seed, now_ns, replayable, reads, decision, effects, started_at, duration_ms}`.
+/// `now_ns` is the clock the handler saw (`Call.now_ns`); records without it replay on
+/// the replaying `Io`'s clock.
 /// `input` is the request body as JSON, or `input_raw` (a string) when it is not JSON.
 /// `decision` is `{status, ok, data}` or `{status, ok, code}`, plus `replayed` for an
 /// idempotent replay.
@@ -587,6 +596,10 @@ fn traceJson(arena: std.mem.Allocator, t: TraceInput) ![]const u8 {
     try w.write(t.key);
     try w.objectField("id_seed");
     try w.write(t.rec.id_seed);
+    if (t.rec.now_ns) |n| {
+        try w.objectField("now_ns");
+        try w.write(n);
+    }
     try w.objectField("replayable");
     try w.write(t.rec.executed and !std.mem.eql(u8, t.mode, "commit"));
     try w.objectField("reads");
@@ -993,12 +1006,16 @@ const test_routes = struct {
             .next = &.{.{ .op = "customer.search", .why = "find it" }},
         } };
     }
+    fn clock(c: *const Call) Outcome {
+        return .{ .ok = .{ .data = std.fmt.allocPrint(c.arena, "{{\"now_ns\":{d}}}", .{c.now_ns}) catch return .{ .err = Problem.framework(500, "internal", "oom") } } };
+    }
     fn page(_: *const Call) Outcome {
         return .{ .ok = .{ .data = "{\"items\":[1,2]}", .next_cursor = "c2" } };
     }
     const all = [_]Route{
         .{ .name = "test.echo", .call = echo },
         .{ .name = "test.page", .call = page },
+        .{ .name = "test.clock", .call = clock },
         .{ .name = "test.fail", .call = fail },
         .{ .name = "test.write", .call = echo, .idempotency_key_required = true },
     };
@@ -1083,6 +1100,30 @@ test "App.handle: X-Agent-Budget trims data and says so" {
     try testing.expect(v.object.get("ok").?.bool);
     try testing.expect(v.object.get("truncated").?.bool);
     try testing.expect(v.object.get("data").?.object.get("body").?.object.get("lines").?.array.items.len < 40);
+}
+
+test "replay reuses the call's clock" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sim: Sim = .init(0);
+    sim.advance(5 * std.time.ns_per_s);
+    var store = try Store.open(":memory:");
+    defer store.close();
+    const app: App = .{ .io = sim.io(), .routes = &test_routes.all, .store = &store };
+    const res = app.handle(arena, .{ .method = .POST, .path = "/op/test.clock", .body = "{}" });
+    const env = try std.json.parseFromSliceLeaky(std.json.Value, arena, res.body, .{});
+    const now = env.object.get("data").?.object.get("now_ns").?.integer;
+    try testing.expect(now > 0);
+    const id = env.object.get("trace").?.string;
+    const rec = app.handle(arena, .{ .method = .GET, .path = try std.fmt.allocPrint(arena, "/_agent/trace/{s}/replay", .{id}) });
+    try testing.expectEqual(@as(u16, 200), rec.status);
+
+    // An hour later the clock differs; the replay still sees the recorded time.
+    var later: Sim = .init(1);
+    later.advance(std.time.ns_per_hour);
+    const r = try replay(later.io(), &test_routes.all, arena, rec.body);
+    try testing.expect(r.same);
 }
 
 test "App.handle renders problems" {
