@@ -103,13 +103,19 @@ fn handleOne(gpa: std.mem.Allocator, arena: std.mem.Allocator, app: *const host.
     };
 
     var body: []const u8 = "";
-    if (req.head.method.requestHasBody() or (req.head.content_length orelse 0) > 0 or req.head.transfer_encoding == .chunked) {
+    // RFC 9112 6.3: without Content-Length or chunked encoding a request has no body
+    // (std.http would otherwise read a PUT or POST until the peer closes).
+    if ((req.head.content_length orelse 0) > 0 or req.head.transfer_encoding == .chunked) {
         var tbuf: [256]u8 = undefined;
         const r = try req.readerExpectContinue(&tbuf);
         body = r.allocRemaining(arena, .limited(max_body)) catch |err| switch (err) {
             error.StreamTooLong => return req.respond("request body too large\n", .{ .status = .payload_too_large, .keep_alive = false }),
             else => |e| return e,
         };
+    } else if (req.server.reader.state == .received_head) {
+        // No body to read or discard: the next request on the connection comes next
+        // (std.http asserts a POST or PUT has a length before discarding one).
+        req.server.reader.state = .ready;
     }
 
     const q = std.mem.indexOfScalar(u8, target, '?');
@@ -294,4 +300,13 @@ test "std.Io transport: REST routes get their status, headers and a DELETE answe
     try std.testing.expect(std.mem.startsWith(u8, out[second..], "HTTP/1.1 405 "));
     try std.testing.expect(std.mem.indexOf(u8, out[second..], "Allow: PUT\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out[second..], "application/problem+json") != null);
+}
+
+test "std.Io transport: a PUT without Content-Length has no body and does not hang" {
+    const gpa = std.testing.allocator;
+    // Kept alive first: the reader must be ready for the next request on the connection.
+    const out = try roundTrip(gpa, &rest_routes, "PUT /things/t1 HTTP/1.1\r\nHost: t\r\n\r\nPUT /things/t2 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    defer gpa.free(out);
+    try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 201 Created\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, out, "{\"id\":\"t2\"}") != null);
 }
