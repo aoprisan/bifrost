@@ -577,6 +577,14 @@ pub const App = struct {
 
     /// The client's address: the peer, or the last `X-Forwarded-For` hop when the peer
     /// is a trusted proxy.
+    /// Whether the request came through a trusted proxy (`trusted_proxies`): only then
+    /// may headers a proxy sets (`X-Forwarded-For`, a country header) be believed.
+    pub fn fromProxy(app: *const App, req: Request) bool {
+        const p = req.peer orelse req.caller orelse return false;
+        for (app.trusted_proxies) |t| if (std.mem.eql(u8, t, p)) return true;
+        return false;
+    }
+
     pub fn clientIp(app: *const App, req: Request) ?[]const u8 {
         const peer = req.peer orelse req.caller;
         const p = peer orelse return null;
@@ -615,6 +623,7 @@ pub const App = struct {
             const ctx_json = try std.json.Stringify.valueAlloc(arena, .{
                 .peer = if (r.context.request) req.peer orelse req.caller else null,
                 .client_ip = if (r.context.request) app.clientIp(req) else null,
+                .proxied = r.context.request and app.fromProxy(req),
                 .headers = std.json.Value{ .object = headers },
                 .online = if (r.context.presence) (if (app.hub) |h| h.online() else 0) else 0,
                 .active_day = if (r.context.presence) try app.activeDay() else 0,

@@ -372,6 +372,9 @@ pub const Ctx = struct {
         /// The client's address: the last `X-Forwarded-For` hop when the peer is a
         /// trusted proxy (`ServeOptions.trusted_proxies`), else the peer.
         client_ip: ?[]const u8 = null,
+        /// The connection came from a trusted proxy (`ServeOptions.trusted_proxies`):
+        /// believe headers a proxy sets (a country header) only when this is true.
+        proxied: bool = false,
         /// The request headers named in `ServeOptions.context_headers`.
         headers: ?std.json.ObjectMap = null,
         /// Open live-channel connections (`.context = .{ .presence = true }`).
@@ -916,6 +919,7 @@ fn decodeCall(comptime T: type, arena: std.mem.Allocator, body: []const u8, ctx:
             cx.info = .{
                 .peer = str.f(r, "peer"),
                 .client_ip = str.f(r, "client_ip"),
+                .proxied = if (r.get("proxied")) |v| v == .bool and v.bool else false,
                 .headers = if (r.get("headers")) |h| (if (h == .object) h.object else null) else null,
                 .online = str.n(r, "online"),
                 .active_day = str.n(r, "active_day"),
