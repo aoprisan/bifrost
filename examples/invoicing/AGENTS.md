@@ -1,0 +1,48 @@
+# invoicing
+
+Reference app for the agent contract. The section below is generated; regenerate it
+with `zig build && ./zig-out/bin/invoicing agents-md --write examples/invoicing/AGENTS.md`
+from the repository root (`just agents-md`).
+
+<!-- bifrost:begin -->
+<!-- Generated from the op declarations by `<app> agents-md`; edit the ops, not this section. -->
+
+## invoicing: operations
+
+Reference invoicing app for the agent contract: customers and draft invoices, amounts in integer cents.
+
+| Operation | Effects | Idempotency | Errors → next |
+| --- | --- | --- | --- |
+| `customer.create` | write | key_required | none |
+| `customer.search` | read | none | none |
+| `invoice.create` | write | key_required | `customer_not_found` → `customer.search`; `currency_mismatch` → `customer.search` |
+
+## Rules for changing this app
+
+- One operation per file under `ops/`, exporting `pub const Op = bf.op(...)` and
+  `pub fn handle(ctx: *bf.Ctx, in: Op.Input) Op.Result`, registered in `ops.zig`.
+  `bifrost new op <name>` creates the file, a plan-mode test and a replay fixture.
+- Handlers reach data only through `ctx` (`read`, `list`, `insert`, `update`,
+  `delete`) and allocate from `ctx.arena`. Importing `std.net`, `std.fs`, `std.http`,
+  `std.process`, `std.posix` or `std.Io.Dir`/`File`/`net` in an op file is rule
+  `handler-io`; a second `bf.op` in one file is rule `one-op-per-file`.
+- Any effect other than `.read` needs `.idempotency = .key_required`
+  (rule `idempotency-required`).
+- Output and record fields holding text from users or third parties are
+  `bf.Untrusted([]const u8)`, sent as `{"untrusted": ...}`; set them with
+  `bf.untrusted(text)` and read `.value`. Not allowed in `Input`
+  (rule `untrusted-in-input`).
+- `.next` hints must name declared errors and served ops; `.paths` must point into
+  the input (rules `next-unknown-error`, `next-unknown-op`, `path-unknown-field`).
+- A breaking change to a published op needs `.breaking = "why"` in its declaration,
+  or `bifrost contract diff` fails; removing an op needs `--allow-removal`.
+- Replay fixtures live in `fixtures/<op>.json` and run with `Harness.replay`. Traces
+  from a running app (`GET /_agent/trace/{id}`) go in `fixtures/traces/` and must
+  replay to the same decision with `Harness.replayTrace`.
+
+## Loop
+
+Run `bifrost check --json` and `bifrost test --json` after every change; fix every
+line they print. Before release: `<app> contract > new.json` and
+`bifrost contract diff old.json new.json`.
+<!-- bifrost:end -->

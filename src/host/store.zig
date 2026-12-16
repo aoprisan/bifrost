@@ -21,6 +21,7 @@ const schema =
     \\  token TEXT PRIMARY KEY, op TEXT NOT NULL, idem_key TEXT NOT NULL, input_hash TEXT NOT NULL,
     \\  reads TEXT NOT NULL, writes TEXT NOT NULL, data TEXT NOT NULL,
     \\  expires_ns INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);
+    \\CREATE TABLE IF NOT EXISTS traces (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, body TEXT NOT NULL);
     \\CREATE TABLE IF NOT EXISTS idempotency (
     \\  op TEXT NOT NULL, idem_key TEXT NOT NULL, input_hash TEXT NOT NULL,
     \\  status INTEGER NOT NULL, response TEXT NOT NULL,
@@ -58,6 +59,14 @@ pub const Store = struct {
         s.db.exec("ROLLBACK") catch {};
     }
 
+    /// Number of stored records, across all tables.
+    pub fn recordCount(s: *Store) Error!usize {
+        var st = s.db.prepare("SELECT count(*) FROM records") catch return error.StoreFailed;
+        defer st.deinit();
+        _ = st.step() catch return error.StoreFailed;
+        return @intCast(st.int(0));
+    }
+
     /// Current version of a record, 0 when absent.
     pub fn version(s: *Store, table: []const u8, id: []const u8) Error!i64 {
         var st = s.db.prepare("SELECT version FROM records WHERE tbl = ? AND id = ?") catch return error.StoreFailed;
@@ -74,13 +83,42 @@ pub const Store = struct {
         return .{ .version = st.int(0), .body = (try st.text(arena, 1)) orelse "" };
     }
 
-    fn list(s: *Store, arena: std.mem.Allocator, table: []const u8, limit: usize) Error![]const []const u8 {
-        var st = s.db.prepare("SELECT body FROM records WHERE tbl = ? ORDER BY id LIMIT ?") catch return error.StoreFailed;
+    fn list(s: *Store, arena: std.mem.Allocator, table: []const u8, limit: usize) Error![]const Listed {
+        var st = s.db.prepare("SELECT id, version, body FROM records WHERE tbl = ? ORDER BY id LIMIT ?") catch return error.StoreFailed;
         defer st.deinit();
         st.bindAll(.{ table, limit }) catch return error.StoreFailed;
-        var out: std.ArrayList([]const u8) = .empty;
-        while (st.step() catch return error.StoreFailed) try out.append(arena, (try st.text(arena, 0)) orelse "");
+        var out: std.ArrayList(Listed) = .empty;
+        while (st.step() catch return error.StoreFailed) try out.append(arena, .{
+            .id = (try st.text(arena, 0)) orelse "",
+            .version = st.int(1),
+            .record = (try st.text(arena, 2)) orelse "",
+        });
         return out.items;
+    }
+
+    /// Put a record in place with a given version (trace replay only; the store-wide
+    /// counter is raised past it so later writes still get fresh versions).
+    pub fn seed(s: *Store, table: []const u8, id: []const u8, ver: i64, body: []const u8) Error!void {
+        s.db.run("INSERT OR REPLACE INTO records (tbl, id, version, body) VALUES (?, ?, ?, ?)", .{ table, id, ver, body }) catch return error.StoreFailed;
+        s.db.run("UPDATE meta SET v = max(v, ?) WHERE k = 'version'", .{ver}) catch return error.StoreFailed;
+    }
+
+    // ---- traces ----
+
+    /// How many traces are kept; older ones are dropped as new ones arrive.
+    pub const trace_retention = 10_000;
+
+    pub fn saveTrace(s: *Store, id: []const u8, body: []const u8) Error!void {
+        s.db.run("INSERT OR REPLACE INTO traces (id, body) VALUES (?, ?)", .{ id, body }) catch return error.StoreFailed;
+        s.db.run("DELETE FROM traces WHERE seq <= (SELECT max(seq) FROM traces) - ?", .{@as(i64, trace_retention)}) catch return error.StoreFailed;
+    }
+
+    pub fn loadTrace(s: *Store, arena: std.mem.Allocator, id: []const u8) Error!?[]const u8 {
+        var st = s.db.prepare("SELECT body FROM traces WHERE id = ?") catch return error.StoreFailed;
+        defer st.deinit();
+        st.bindAll(.{id}) catch return error.StoreFailed;
+        if (!(st.step() catch return error.StoreFailed)) return null;
+        return try st.text(arena, 0);
     }
 
     fn nextVersion(s: *Store) Error!i64 {
@@ -172,6 +210,71 @@ pub const Store = struct {
 
 const Loaded = struct { version: i64, body: []const u8 };
 
+/// One record returned by a list read.
+pub const Listed = struct {
+    id: []const u8,
+    version: i64,
+    record: []const u8,
+
+    /// `record` is embedded as JSON, not as a string.
+    pub fn jsonStringify(l: Listed, jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("id");
+        try jw.write(l.id);
+        try jw.objectField("version");
+        try jw.write(l.version);
+        try jw.objectField("record");
+        try writeRaw(jw, l.record);
+        try jw.endObject();
+    }
+};
+
+fn writeRaw(jw: anytype, json: []const u8) !void {
+    try jw.beginWriteRaw();
+    try jw.writer.writeAll(json);
+    jw.endWriteRaw();
+}
+
+/// What one read saw, kept for the call's trace so it can be replayed: a `get` of one
+/// record (`record` null when absent) or a `list` of a table (`records`).
+pub const Observed = struct {
+    kind: enum { get, list },
+    table: []const u8,
+    id: ?[]const u8 = null,
+    version: ?i64 = null,
+    /// The record's JSON text, for `get`.
+    record: ?[]const u8 = null,
+    limit: ?usize = null,
+    records: ?[]const Listed = null,
+
+    /// Absent members are omitted; `record` is embedded as JSON (null when the record
+    /// did not exist).
+    pub fn jsonStringify(o: Observed, jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("kind");
+        try jw.write(@tagName(o.kind));
+        try jw.objectField("table");
+        try jw.write(o.table);
+        switch (o.kind) {
+            .get => {
+                try jw.objectField("id");
+                try jw.write(o.id);
+                try jw.objectField("version");
+                try jw.write(o.version);
+                try jw.objectField("record");
+                if (o.record) |r| try writeRaw(jw, r) else try jw.write(null);
+            },
+            .list => {
+                try jw.objectField("limit");
+                try jw.write(o.limit);
+                try jw.objectField("records");
+                try jw.write(o.records);
+            },
+        }
+        try jw.endObject();
+    }
+};
+
 /// A record version observed by a call; commit re-checks it.
 pub const Read = struct { table: []const u8, id: []const u8, version: i64 };
 
@@ -198,6 +301,8 @@ pub const Tx = struct {
     id_seed: []const u8,
     reads: std.ArrayList(Read) = .empty,
     writes: std.ArrayList(Write) = .empty,
+    /// Every read as seen, in order, for the trace.
+    observed: std.ArrayList(Observed) = .empty,
     seq: u32 = 0,
 
     /// The JSON body of record `id` in `table`, or null when absent.
@@ -205,13 +310,30 @@ pub const Tx = struct {
         if (tx.pending(table, id)) |w| return if (w.kind == .delete) null else w.body;
         const found = try tx.store.load(tx.arena, table, id);
         try tx.noteRead(table, id, if (found) |f| f.version else 0);
+        try tx.observed.append(tx.arena, .{
+            .kind = .get,
+            .table = table,
+            .id = id,
+            .version = if (found) |f| f.version else 0,
+            .record = if (found) |f| f.body else null,
+        });
         return if (found) |f| f.body else null;
     }
 
     /// Up to `limit` record bodies of `table`, ordered by id. Committed records only;
     /// list reads are not re-checked at commit (no phantom detection).
     pub fn list(tx: *Tx, table: []const u8, limit: usize) Error![]const []const u8 {
-        return tx.store.list(tx.arena, table, limit);
+        const rows = try tx.store.list(tx.arena, table, limit);
+        const bodies = try tx.arena.alloc([]const u8, rows.len);
+        // Records this call wrote itself (live mode) are its own doing, not input:
+        // replay recreates them, so the trace leaves them out.
+        var seen: std.ArrayList(Listed) = .empty;
+        for (rows, bodies) |r, *b| {
+            b.* = r.record;
+            if (tx.pending(table, r.id) == null) try seen.append(tx.arena, r);
+        }
+        try tx.observed.append(tx.arena, .{ .kind = .list, .table = table, .limit = limit, .records = seen.items });
+        return bodies;
     }
 
     /// A new id for `table`, the same on every call with the same op, idempotency key
@@ -248,17 +370,7 @@ pub const Tx = struct {
 
     /// Effects as shown to a caller: `insert invoice inv_…`.
     pub fn effects(tx: *const Tx) Error![]const root.Effect {
-        const out = try tx.arena.alloc(root.Effect, tx.writes.items.len);
-        for (tx.writes.items, out) |w, *e| e.* = .{
-            .kind = switch (w.kind) {
-                .insert => .insert,
-                .update => .update,
-                .delete => .delete,
-            },
-            .target = w.table,
-            .summary = try std.fmt.allocPrint(tx.arena, "{s} {s} {s}", .{ @tagName(w.kind), w.table, w.id }),
-        };
-        return out;
+        return effectsOf(tx.arena, tx.writes.items);
     }
 
     fn record(tx: *Tx, w: Write) Error!void {
@@ -283,6 +395,21 @@ pub const Tx = struct {
         try tx.reads.append(tx.arena, .{ .table = table, .id = id, .version = version });
     }
 };
+
+/// The caller-visible effects of `writes`.
+pub fn effectsOf(arena: std.mem.Allocator, writes: []const Write) Error![]const root.Effect {
+    const out = try arena.alloc(root.Effect, writes.len);
+    for (writes, out) |w, *e| e.* = .{
+        .kind = switch (w.kind) {
+            .insert => .insert,
+            .update => .update,
+            .delete => .delete,
+        },
+        .target = w.table,
+        .summary = try std.fmt.allocPrint(arena, "{s} {s} {s}", .{ @tagName(w.kind), w.table, w.id }),
+    };
+    return out;
+}
 
 /// Lowercase hex SHA-256 of `bytes`.
 pub fn hashHex(arena: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}![]const u8 {

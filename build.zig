@@ -34,6 +34,11 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "bifrost_host", .module = host }},
     });
 
+    // Seed for the simulated Io that bf.testing.Harness runs on (`bifrost test --sim`).
+    const build_options = b.addOptions();
+    build_options.addOption(u64, "sim_seed", b.option(u64, "sim-seed", "Seed for simulated tests (default 0)") orelse 0);
+    bifrost.addOptions("build_options", build_options);
+
     const test_step = b.step("test", "Run unit tests");
     for ([_]*std.Build.Module{ bifrost, host }) |mod| {
         const t = b.addTest(.{ .root_module = mod });
@@ -50,6 +55,20 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(example);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = example.root_module })).step);
+
+    // The author-agent CLI (`bifrost check`, `bifrost test`, ...). Depends on std only:
+    // it drives `zig` as a child process and reads source text.
+    const cli = b.addExecutable(.{
+        .name = "bifrost",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cli/main.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    b.installArtifact(cli);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cli.root_module })).step);
 
     const run_example = b.addRunArtifact(example);
     b.step("run-example", "Run the invoicing reference app").dependOn(&run_example.step);

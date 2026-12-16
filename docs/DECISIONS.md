@@ -10,6 +10,65 @@ here, newest first, one short entry each: date, decision, why.
   destructor parameter are `?*align(1) const fn`: on aarch64 function pointers need 4-byte
   alignment, so `@ptrFromInt(maxInt(usize))` was a compile error there. CI cross-compiles
   for aarch64-linux-musl, aarch64-macos and x86_64-macos (galdr ships those targets).
+- 2026-12-15: v0.1.0 tagged before the agent-contract Hurl suite could run (the repo
+  was unreachable from the build environment). Unit, simulation and trace-replay
+  tests pass, and MCP was checked with the official Python SDK; contract conformance is
+  unverified.
+- 2026-12-15: M7 `bf.Untrusted(T)` is a wrapper struct (`.value`) whose JSON is
+  `{"untrusted": value}` and whose schema is the closed object
+  `{"type":"object","properties":{"untrusted":T},"required":["untrusted"],
+  "additionalProperties":false,"x-untrusted":true}` (the contract does not say where
+  `x-untrusted` goes; it is on the wrapper). It is output-only: an `Input` containing
+  one is rule untrusted-in-input, since the caller supplied that text itself. Records
+  store the wrapped form; parsing also accepts a bare value so earlier records load.
+- 2026-12-15: The invoicing example marks `Customer.name` untrusted. `vat_code` is an
+  identifier and stays plain; `Line.description` stays plain because `Line` is part of
+  `invoice.create`'s input. The contract snapshot and trace fixtures were re-recorded
+  without `.breaking`: nothing had been released.
+- 2026-12-15: M6 simulation without norn (github.com/aoprisan/norn was not reachable
+  from this environment). `host.Sim` is `std.Io.failing` (no files, network or
+  concurrency) with a seeded PRNG and a clock moved only by `advance` or `sleep`. Tests
+  drive `App.handle` on it, so the transport (http.zig sockets) is not simulated;
+  swap Sim for norn's `Io` when available. `bf.testing.Harness` always runs on Sim
+  (seed from `-Dsim-seed`, default 0); `bifrost test --sim` reruns the suite on seeds
+  1..8. SQLite stays outside `Io` (`:memory:` does no I/O).
+- 2026-12-15: Trace document: `{trace, op, mode (live|plan|commit), input (or input_raw
+  when the body is not JSON), idempotency_key, id_seed, replayable, reads, decision,
+  effects, started_at, duration_ms}`. `reads` lists what each `get` (`{table, id,
+  version, record}`, record null when absent) and `list` (`{table, limit, records[]}`)
+  saw, records embedded as JSON; list reads omit records the call wrote itself.
+  `decision` is `{status, ok, data}` or `{status, ok, code}`, plus `replayed: true` for
+  an idempotent replay. `id_seed` is kept so keyless calls replay to the same ids.
+- 2026-12-15: Traces are recorded for operation calls that reach the store lock (HTTP
+  run and commit, MCP tools/call), including domain errors, invalid input and
+  idempotent replays; refusals before that (404, 405, 428, bad `?mode`) are not, and
+  their trace ids answer 404 `trace_not_found`. The newest 10000 are kept, in the app
+  database. Traces hold inputs and read records and the endpoint has no auth, like the
+  rest of the surface for now. Commit and idempotent-replay traces are not replayable
+  (`replayable: false`): a commit's decision comes from a stored plan, not a handler.
+- 2026-12-15: Replay compares the decision only (status, ok, data or code), not trace
+  ids, tokens or timestamps.
+- 2026-12-15: M5 author tooling is a separate `bifrost` executable (`src/cli/`, std
+  only) that drives `zig` as a child process; app-specific output (`contract`,
+  `agents-md`) comes from the app binary through `bf.run`, because only the app knows
+  its ops. `check` reports a bifrost rule error at the first `note:` outside the
+  framework (the author's `bf.op` call), not inside `src/root.zig`. handler-io is a
+  textual lint over files under an `ops/` directory (std.net, std.fs, std.http,
+  std.process, std.posix, std.os, std.Io.Dir/File/net, @cImport; comments ignored).
+- 2026-12-15: `test --json` lines: `{"event":"fail","test","message","file","line"}`,
+  `{"event":"diagnostic",...}` for compile errors, and a final `{"event":"summary",
+  "passed","failed","skipped","total","cached","ok"}`. Zig does not rerun unchanged test
+  binaries, so their tests are counted in `cached` (binaries), not in `passed`.
+- 2026-12-15: Replay fixtures (`<app>/fixtures/<op>.json`, `{"calls":[{op, input, mode
+  (live|plan|commit), key, expect{status, code, replayed}}]}`) are a provisional format
+  until M6 records real traces; `Harness.replay` runs them through `App.handle`.
+- 2026-12-15: `contract diff` input is `<app> contract` output. Breaking: op removed;
+  input field removed, required field added, field made required, enum value removed,
+  null no longer accepted; output field removed, field no longer required, enum value
+  added, null now possible; any type change; effect kind added; idempotency none →
+  key_required. Non-breaking: op/optional field/error added, effects or errors removed.
+  An op's breaking changes are acknowledged when its `.breaking` text is set and differs
+  from the old one; removed ops by `--allow-removal`.
 - 2026-12-15: M4 op descriptor fields (the contract's op-descriptor schema was not
   available): `name, doc, effects, idempotency, cost?, input, output, errors[{code,
   type, title, status, path?, next}], http{call, plan, commit?, headers?}, mcp{tool,
