@@ -9,6 +9,10 @@ here, newest first, one short entry each: date, decision, why.
 - 2026-12-16: Conformance pin moved to agents-web-framework dd74790 (spec 2.1 now says
   how a call starts a job: 202 `job_started` with a `job` URL, descriptor `"job": true`).
   bifrost does not implement jobs yet; it declares no job ops, so it still conforms.
+- 2026-12-16: `bifrost contract diff` compares JSON Schema bounds (`minLength`,
+  `maxLength`, `minimum`, `maximum`, `minItems`, `maxItems`): `bound_tightened` (a
+  lower bound raised, an upper bound lowered or added) breaks an input,
+  `bound_loosened` breaks an output.
 - 2026-12-16: `Call.now_ns` is the call's clock reading, taken once by the host and
   stored as `now_ns` in the replay record; replay hands the recorded value back. Handlers
   (galdr's `now`) read it instead of the system clock, so a call that depends on the time
