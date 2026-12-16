@@ -33,6 +33,7 @@ pub fn fixFor(rule: []const u8) []const u8 {
         .{ "untrusted-in-input", "take a plain value in Input and wrap it with `bf.untrusted(...)` where it is stored or returned" },
         .{ "fmt", "run `zig fmt` on the file" },
         .{ "build", "run `zig build` and read the full output" },
+        .{ "sim-seed", "declare `const seed = b.option(u64, \"sim-seed\", \"Seed for simulated tests\");` in build.zig and pass `.@\"sim-seed\" = seed` to `b.dependency(\"bifrost\", ...)`" },
     };
     inline for (table) |e| if (std.mem.eql(u8, rule, e[0])) return e[1];
     return "fix the code at this location; the message is the compiler's";
@@ -60,6 +61,22 @@ fn ruleOf(msg: []const u8) []const u8 {
     const open = std.mem.lastIndexOf(u8, msg, "(rule ") orelse return "compile";
     const close = std.mem.indexOfScalarPos(u8, msg, open, ')') orelse return "compile";
     return msg[open + "(rule ".len .. close];
+}
+
+/// The text of the first line of `stderr` that starts with `error: `, for a build that
+/// failed without a located compile error (an unknown `-D` option, a missing step).
+pub fn firstError(stderr: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, stderr, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (std.mem.startsWith(u8, line, "error: ")) return line["error: ".len..];
+    }
+    return null;
+}
+
+test "firstError: the first unlocated build error" {
+    try testing.expectEqualStrings("invalid option: \"sim-seed\"", firstError("info: x\nerror: invalid option: \"sim-seed\"\nerror: configure failed\n").?);
+    try testing.expect(firstError("all good\n") == null);
 }
 
 /// Compiler errors in `stderr` (from `zig build`). A bifrost rule error raised inside
