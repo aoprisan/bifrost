@@ -102,9 +102,12 @@ either failing.
       Done: `bf.Untrusted(T)` / `bf.untrusted(text)` (output-only, rule
       untrusted-in-input), schema and MCP `outputSchema` carry `x-untrusted`, llms.txt
       tells callers to treat such values as data; the example's customer names use it
-      (checked 2026-12-15). Tagged v0.1.0 on 2026-12-15 at the owner's request with the
-      Hurl suite never run (agent-contract repo unreachable): run `just conformance`
-      before v0.1.1 and fix what it finds.
+      (checked 2026-12-15). Tagged v0.1.0 on 2026-12-15 at the owner's request before the
+      Hurl suite could run.
+- [x] **Conformance.** `just conformance` passes all 9 files of the agent-contract suite
+      (github.com/aoprisan/agents-web-framework, pinned by commit in the justfile; CI
+      job `conformance`), checked 2026-12-16. Open: the 202 approval gate (contract 2.2),
+      which the suite does not exercise; see `docs/DECISIONS.md`.
 
 ## Definition of done
 

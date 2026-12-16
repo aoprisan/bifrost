@@ -3,6 +3,37 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-16: Not done yet: the human-approval gate (contract 2.2, 202
+  `approval_required`, `/_agent/approvals/{id}`). The suite runs with
+  `AGENT_CONTRACT_AUTO_APPROVE=1` and never exercises it, and the contract does not say
+  how a human decides; an HTTP endpoint the agent can reach would let it approve itself.
+  Until it lands, ops with `money`/`irreversible` effects (the example's
+  `invoice.issue`) run without approval regardless of that variable.
+- 2026-12-16: The agent-contract repo is now github.com/aoprisan/agents-web-framework
+  (it has no tags); `just conformance` fetches it at a pinned commit (`contract_rev`)
+  and `docs/agent-contract.md` is a copy of its spec at that commit. All 9 Hurl files
+  pass; CI runs them with Hurl 8.1.0.
+- 2026-12-16: Op descriptors follow `op-descriptor.schema.json` (closed): `input_schema`,
+  `output_schema`, errors `{code, title, next}`; `/_agent/ops` is a bare array. The
+  `http`/`mcp` hints and error `type`/`status`/`path` left the descriptor (they are in
+  OpenAPI and in each problem). `breaking` is no longer served; it lives only in the
+  `<app> contract` snapshot, which `bifrost contract diff` reads (and still accepts
+  snapshots with the old `input`/`output` keys).
+- 2026-12-16: Field bounds: a struct may declare `pub const constraints = .{ .field = .{
+  .min_len, .max_len, .min, .max, .min_items, .max_items } }`, emitted as JSON Schema
+  keywords and enforced by `schema.check` (400 `invalid_input` with the field's
+  pointer). Rules constraint-unknown-field and constraint-unknown-bound.
+- 2026-12-16: Pagination: an `Output` field `next_cursor: ?[]const u8` goes in the
+  envelope, not in `data` or the output schema (rule cursor-type); `ctx.listAfter(T,
+  after, limit)` reads one page by id. The example's cursor is the last id returned.
+- 2026-12-16: MCP tools are named with `_` for `.`, their inputSchema is the op's input
+  schema exactly, and the Idempotency-Key comes from `params._meta.idempotency_key`
+  (contract 2.3). Two ops that map to one tool name are a compile error (rule
+  mcp-tool-unique). This supersedes the galdr entry below that left dotted names.
+- 2026-12-16: The invoicing example matches reference-app/invoicing.md: six ops,
+  `duplicate_vat_code`, required `currency` on customer.create, `items`/`next_cursor`
+  on customer.search (both declared `.breaking`), untrusted line descriptions in
+  invoice.get. Its recorded traces were re-recorded from a running server.
 - 2026-12-16: Contract section 7 in the host. `Outcome.ok.next_cursor` is written to
   the envelope as `next_cursor`. `?fields=a,b.c` keeps only the named members of a
   successful `data` (dotted names reach into objects; unknown names are skipped).

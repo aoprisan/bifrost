@@ -36,14 +36,18 @@ jobs:
       - name: cross-compile
         run: for t in aarch64-linux-musl aarch64-macos x86_64-macos; do zig build -Dtarget=$t; done
 
-  # Enable once the agent-contract repo is reachable from CI.
-  # conformance:
-  #   needs: build
-  #   runs-on: ubuntu-latest
-  #   steps:
-  #     - uses: actions/checkout@v4
-  #     - uses: mlugg/setup-zig@v2
-  #       with: { version: 0.17.1 }
-  #     - uses: extractions/setup-just@v2
-  #     - uses: gacts/install-hurl@v1
-  #     - run: just conformance
+  # The agent-contract Hurl suite (pinned in the justfile) against the example app.
+  conformance:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - uses: extractions/setup-just@v2
+      - name: install hurl 8.1.0
+        run: |
+          curl -fsSLO https://github.com/Orange-OpenSource/hurl/releases/download/8.1.0/hurl_8.1.0_amd64.deb
+          sudo apt-get install -y ./hurl_8.1.0_amd64.deb
+      - run: just conformance
