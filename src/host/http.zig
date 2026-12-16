@@ -14,14 +14,32 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const host.App, options: 
     };
     var worker = try io.concurrent(runJobs, .{ io, gpa, app });
     defer worker.cancel(io);
-    var pinger = try io.concurrent(pingLive, .{ io, app });
-    defer pinger.cancel(io);
     var adapter: Adapter = .{ .app = app, .gpa = gpa };
-    var server = try httpz.Server(*Adapter).init(io, gpa, .{ .address = .{ .ip = ip }, .request = .{ .max_body_size = app.readLimit() } }, &adapter);
+    const max_message = if (app.live) |l| l.max_message else 64 << 10;
+    var server = try httpz.Server(*Adapter).init(io, gpa, .{
+        .address = .{ .ip = ip },
+        .request = .{ .max_body_size = app.readLimit() },
+        .websocket = .{ .max_message_size = max_message },
+    }, &adapter);
     defer server.deinit();
-    defer server.stop();
+    // Stop once: on shutdown `stopOnShutdown` already has (a second stop writes to a
+    // closed fd and logs an error).
+    defer if (options.shutdown == null or !options.shutdown.?.isRequested()) server.stop();
+    var stopper: ?std.Io.Future(void) = null;
+    if (options.shutdown) |sd| stopper = try io.concurrent(stopOnShutdown, .{ io, app, sd, &server });
+    defer if (stopper) |*f| f.cancel(io);
     std.log.info("bifrost: listening on http://{s}:{d}", .{ options.address, options.port });
     try server.listen();
+}
+
+/// On shutdown: close live connections with 1001, then stop the server (`listen`
+/// returns).
+fn stopOnShutdown(io: std.Io, app: *const host.App, sd: *const host.Shutdown, server: *httpz.Server(*Adapter)) void {
+    sd.wait(io) catch return;
+    std.log.info("bifrost: shutting down", .{});
+    if (app.hub) |h| h.closeAll(1001);
+    io.sleep(.fromNanoseconds(2 * host.job_poll_ns), .awake) catch {};
+    server.stop();
 }
 
 /// The job worker: run queued jobs, then wait `job_poll_ns`, until cancelled.
@@ -29,16 +47,6 @@ fn runJobs(io: std.Io, gpa: std.mem.Allocator, app: *const host.App) void {
     while (true) {
         _ = app.runJobs(gpa) catch |err| std.log.err("bifrost: running jobs failed: {s}", .{@errorName(err)});
         io.sleep(.fromNanoseconds(host.job_poll_ns), .awake) catch return;
-    }
-}
-
-/// Ping the live channel's sockets every `live.ping_ns`, until cancelled.
-fn pingLive(io: std.Io, app: *const host.App) void {
-    const hub = app.hub orelse return;
-    const ns = (app.live orelse host.live.Options{}).ping_ns;
-    while (true) {
-        io.sleep(.fromNanoseconds(ns), .awake) catch return;
-        hub.pingAll();
     }
 }
 
@@ -53,7 +61,7 @@ const Adapter = struct {
         const out = self.app.handle(req.arena, toHost(req));
         if (out.live) |subject| {
             // The live channel: upgrade, then the connection joins the hub.
-            const ctx: LiveClient.Context = .{ .hub = self.app.hub orelse return refuseUpgrade(res), .subject = subject };
+            const ctx: LiveClient.Context = .{ .app = self.app, .gpa = self.gpa, .hub = self.app.hub orelse return refuseUpgrade(res), .subject = subject, .query = out.live_query };
             if (!(httpz.upgradeWebsocket(LiveClient, req, res, &ctx) catch false)) refuseUpgrade(res);
             return;
         }
@@ -90,26 +98,46 @@ fn refuseUpgrade(res: *httpz.Response) void {
 /// The hub writes to it from any thread (`websocket.Conn.write` takes its own lock).
 const LiveClient = struct {
     conn: *httpz.websocket.Conn,
+    app: *const host.App,
+    gpa: std.mem.Allocator,
     hub: *host.live.Hub,
-    subject: []const u8,
+    /// Copies (the request's arena ends with the handshake).
+    subject: []u8,
+    query: []u8,
     member: ?*host.live.Hub.Conn = null,
 
-    const Context = struct { hub: *host.live.Hub, subject: []const u8 };
+    const Context = struct { app: *const host.App, gpa: std.mem.Allocator, hub: *host.live.Hub, subject: []const u8, query: []const u8 };
 
     pub fn init(conn: *httpz.websocket.Conn, ctx: *const Context) !LiveClient {
-        return .{ .conn = conn, .hub = ctx.hub, .subject = ctx.subject };
+        const subject = try ctx.gpa.dupe(u8, ctx.subject);
+        errdefer ctx.gpa.free(subject);
+        return .{ .conn = conn, .app = ctx.app, .gpa = ctx.gpa, .hub = ctx.hub, .subject = subject, .query = try ctx.gpa.dupe(u8, ctx.query) };
     }
 
     pub fn afterInit(self: *LiveClient) !void {
-        self.member = try self.hub.join(self.subject, .{ .ctx = self.conn, .send = send, .ping = ping });
+        const m = try self.hub.join(self.subject, .{ .ctx = self.conn, .send = send, .ping = ping, .close = closeWith });
+        self.member = m;
+        self.app.liveOpened(self.gpa, m, self.subject, self.query);
     }
 
-    /// Clients say nothing on the live channel; whatever they send is ignored.
-    pub fn clientMessage(_: *LiveClient, _: []const u8) !void {}
+    /// A client's text frame: a live-channel command (`App.liveCommand`).
+    pub fn clientMessage(self: *LiveClient, data: []const u8) !void {
+        const m = self.member orelse return;
+        self.app.liveCommand(self.gpa, m, self.subject, data);
+    }
 
     pub fn close(self: *LiveClient) void {
         if (self.member) |m| self.hub.leave(m);
         self.member = null;
+        self.gpa.free(self.subject);
+        self.gpa.free(self.query);
+        self.subject = &.{};
+        self.query = &.{};
+    }
+
+    fn closeWith(ctx: *anyopaque, code: u16) void {
+        const conn: *httpz.websocket.Conn = @ptrCast(@alignCast(ctx));
+        conn.close(.{ .code = code }) catch {};
     }
 
     fn send(ctx: *anyopaque, message: []const u8) void {

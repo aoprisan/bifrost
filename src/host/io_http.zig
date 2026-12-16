@@ -133,7 +133,7 @@ fn handleOne(gpa: std.mem.Allocator, arena: std.mem.Allocator, app: *const host.
         .event_stream = if (accept) |a| std.mem.indexOf(u8, a, "text/event-stream") != null else false,
         .budget = if (headers.get("x-agent-budget")) |b| std.fmt.parseInt(usize, std.mem.trim(u8, b, " "), 10) catch null else null,
     });
-    if (out.live) |subject| return runLive(gpa, app, req, subject, headers.get("sec-websocket-key"));
+    if (out.live) |subject| return runLive(gpa, app, req, subject, out.live_query, headers.get("sec-websocket-key"));
     const status: http.Status = @fromBackingInt(@intCast(out.status));
 
     if (out.job_stream) |id| {
@@ -181,11 +181,12 @@ fn handleOne(gpa: std.mem.Allocator, arena: std.mem.Allocator, app: *const host.
 }
 
 /// The live channel on this connection: upgrade it, join the hub, then write what the
-/// hub queues (and a ping every `ping_ns`) until the client goes away. The client's own
-/// messages are read and dropped by a second task, which notices the close.
+/// hub queues (and a ping every `ping_ns`) until the client goes away or the hub closes
+/// it. A second task reads the client's frames (live-channel commands) and notices the
+/// close.
 /// `key` is the request's `Sec-WebSocket-Key` (the head was read, and its reader moved
 /// on, before the call was answered, so `upgradeRequested` can no longer look).
-fn runLive(gpa: std.mem.Allocator, app: *const host.App, req: *http.Server.Request, subject: []const u8, ws_key: ?[]const u8) !void {
+fn runLive(gpa: std.mem.Allocator, app: *const host.App, req: *http.Server.Request, subject: []const u8, query: []const u8, ws_key: ?[]const u8) !void {
     const io = app.io;
     const key = ws_key orelse return req.respond("missing Sec-WebSocket-Key\n", .{ .status = .bad_request, .keep_alive = false });
     const hub = app.hub orelse return req.respond("no live channel\n", .{ .status = .not_found, .keep_alive = false });
@@ -195,8 +196,9 @@ fn runLive(gpa: std.mem.Allocator, app: *const host.App, req: *http.Server.Reque
     defer outbox.deinit();
     const member = try hub.join(subject, outbox.sink());
     defer hub.leave(member);
+    app.liveOpened(gpa, member, subject, query);
     var closed: std.atomic.Value(bool) = .init(false);
-    var reader = try io.concurrent(readLive, .{ &ws, &closed });
+    var reader = try io.concurrent(readLive, .{ &ws, &closed, LiveReader{ .app = app, .gpa = gpa, .member = member, .subject = subject } });
     defer reader.cancel(io);
     const ping_ns: i96 = (app.live orelse host.live.Options{}).ping_ns;
     var last_ping = Io.Clock.awake.now(io).nanoseconds;
@@ -207,6 +209,13 @@ fn runLive(gpa: std.mem.Allocator, app: *const host.App, req: *http.Server.Reque
             gpa.free(msgs);
         }
         for (msgs) |m| try ws.writeMessage(m, .text);
+        const code = outbox.close_code.load(.acquire);
+        if (code != 0) {
+            var payload: [2]u8 = undefined;
+            std.mem.writeInt(u16, &payload, code, .big);
+            ws.writeMessage(&payload, .connection_close) catch {};
+            return;
+        }
         const now = Io.Clock.awake.now(io).nanoseconds;
         if (now - last_ping >= ping_ns) {
             try ws.writeMessage("", .ping);
@@ -216,11 +225,17 @@ fn runLive(gpa: std.mem.Allocator, app: *const host.App, req: *http.Server.Reque
     }
 }
 
-fn readLive(ws: *http.Server.WebSocket, closed: *std.atomic.Value(bool)) void {
+const LiveReader = struct { app: *const host.App, gpa: std.mem.Allocator, member: *host.live.Hub.Conn, subject: []const u8 };
+
+fn readLive(ws: *http.Server.WebSocket, closed: *std.atomic.Value(bool), r: LiveReader) void {
     defer closed.store(true, .release);
     while (true) {
         const msg = ws.readSmallMessage() catch return;
-        if (msg.opcode == .connection_close) return;
+        switch (msg.opcode) {
+            .connection_close => return,
+            .text => r.app.liveCommand(r.gpa, r.member, r.subject, msg.data),
+            else => {},
+        }
     }
 }
 

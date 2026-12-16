@@ -52,7 +52,7 @@ pub fn handle(app: *const root.App, arena: std.mem.Allocator, req: root.Request,
 
 /// The route whose tool name (`toolName`) or op name is `tool`.
 fn findTool(app: *const root.App, tool: []const u8) ?root.Route {
-    for (app.routes) |r| if (std.mem.eql(u8, r.name, tool) or isToolOf(r.name, tool)) return r;
+    for (app.routes) |r| if (!r.live and (std.mem.eql(u8, r.name, tool) or isToolOf(r.name, tool))) return r;
     return null;
 }
 

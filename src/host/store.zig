@@ -8,6 +8,7 @@
 const std = @import("std");
 const sqlite = @import("sqlite.zig");
 const root = @import("root.zig");
+const live_mod = @import("live.zig");
 
 pub const Error = error{ StoreFailed, OutOfMemory };
 
@@ -49,6 +50,24 @@ const schema =
     \\CREATE INDEX IF NOT EXISTS credentials_by_seen ON credentials (seen_ns);
 ;
 
+/// Memory tables (`Store.markMemory`): the same `records` shape in an attached
+/// in-memory database.
+const memory_schema =
+    \\ATTACH DATABASE ':memory:' AS mem;
+    \\CREATE TABLE IF NOT EXISTS mem.records (
+    \\  tbl TEXT NOT NULL, id TEXT NOT NULL, version INTEGER NOT NULL, body TEXT NOT NULL,
+    \\  PRIMARY KEY (tbl, id)) WITHOUT ROWID;
+;
+
+/// `query` with its `records` table read from the memory database.
+fn memSql(comptime query: []const u8) []const u8 {
+    comptime {
+        const needle = " records";
+        const i = std.mem.indexOf(u8, query, needle) orelse @compileError("no records table in: " ++ query);
+        return query[0..i] ++ " mem.records" ++ query[i + needle.len ..];
+    }
+}
+
 /// Columns added after a table first shipped: a database made by an older version
 /// gets them on open. Each is added only when missing, so a fresh database logs nothing.
 const added_columns = [_]struct { table: []const u8, column: []const u8, sql: [:0]const u8 }{
@@ -78,6 +97,15 @@ pub const Store = struct {
     mutex: std.Io.Mutex = .init,
     /// Jobs being run, readable without `mutex` (a run holds it throughout).
     running: Running = .{},
+    /// Tables kept in memory (`markMemory`): in the attached in-memory database `mem`,
+    /// never written to disk, empty after a restart.
+    memory: [max_memory_tables][]const u8 = undefined,
+    memory_len: usize = 0,
+    /// The version counter of memory records: they change often (a feed's ticks) and
+    /// must not write the disk's counter. Starts far above the disk counter at open.
+    mem_version: i64 = 0,
+
+    pub const max_memory_tables = 32;
 
     /// Open or create the database at `path` (`":memory:"` for tests) and its tables.
     pub fn open(path: [:0]const u8) Error!Store {
@@ -89,7 +117,36 @@ pub const Store = struct {
             const has = hasColumn(db, c.table, c.column) catch return error.StoreFailed;
             if (!has) db.exec(c.sql) catch return error.StoreFailed;
         }
-        return .{ .db = db };
+        db.exec(memory_schema) catch return error.StoreFailed;
+        var s: Store = .{ .db = db };
+        s.mem_version = (try s.diskVersion()) + (1 << 40);
+        return s;
+    }
+
+    fn diskVersion(s: *Store) Error!i64 {
+        var st = s.db.prepare("SELECT v FROM meta WHERE k = 'version'") catch return error.StoreFailed;
+        defer st.deinit();
+        _ = st.step() catch return error.StoreFailed;
+        return st.int(0);
+    }
+
+    /// Keep `table` in memory from now on (a record type declared `durability =
+    /// .memory`, or `ServeOptions.memory_tables`). `table` must outlive the store.
+    /// Call it before the table is first written; marking twice is harmless.
+    pub fn markMemory(s: *Store, table: []const u8) void {
+        if (s.isMemory(table)) return;
+        if (s.memory_len == max_memory_tables) {
+            std.log.scoped(.bifrost).err("more than {d} memory tables; \"{s}\" stays on disk", .{ max_memory_tables, table });
+            return;
+        }
+        s.memory[s.memory_len] = table;
+        s.memory_len += 1;
+    }
+
+    /// Whether `table` is kept in memory (`markMemory`).
+    pub fn isMemory(s: *const Store, table: []const u8) bool {
+        for (s.memory[0..s.memory_len]) |t| if (std.mem.eql(u8, t, table)) return true;
+        return false;
     }
 
     pub fn close(s: *Store) void {
@@ -110,7 +167,7 @@ pub const Store = struct {
 
     /// Number of stored records, across all tables.
     pub fn recordCount(s: *Store) Error!usize {
-        var st = s.db.prepare("SELECT count(*) FROM records") catch return error.StoreFailed;
+        var st = s.db.prepare("SELECT (SELECT count(*) FROM records) + (SELECT count(*) FROM mem.records)") catch return error.StoreFailed;
         defer st.deinit();
         _ = st.step() catch return error.StoreFailed;
         return @intCast(st.int(0));
@@ -118,14 +175,14 @@ pub const Store = struct {
 
     /// Current version of a record, 0 when absent.
     pub fn version(s: *Store, table: []const u8, id: []const u8) Error!i64 {
-        var st = s.db.prepare("SELECT version FROM records WHERE tbl = ? AND id = ?") catch return error.StoreFailed;
+        var st = s.db.prepare(s.sqlOf(table, "SELECT version FROM records WHERE tbl = ? AND id = ?")) catch return error.StoreFailed;
         defer st.deinit();
         st.bindAll(.{ table, id }) catch return error.StoreFailed;
         return if (st.step() catch return error.StoreFailed) st.int(0) else 0;
     }
 
     fn load(s: *Store, arena: std.mem.Allocator, table: []const u8, id: []const u8) Error!?Loaded {
-        var st = s.db.prepare("SELECT version, body FROM records WHERE tbl = ? AND id = ?") catch return error.StoreFailed;
+        var st = s.db.prepare(s.sqlOf(table, "SELECT version, body FROM records WHERE tbl = ? AND id = ?")) catch return error.StoreFailed;
         defer st.deinit();
         st.bindAll(.{ table, id }) catch return error.StoreFailed;
         if (!(st.step() catch return error.StoreFailed)) return null;
@@ -133,7 +190,7 @@ pub const Store = struct {
     }
 
     fn find(s: *Store, arena: std.mem.Allocator, table: []const u8, field: []const u8, value_json: []const u8, limit: usize) Error![]const Listed {
-        var st = s.db.prepare("SELECT id, version, body FROM records WHERE tbl = ?1 AND json_extract(body, ?2) IS json_extract(?3, '$') ORDER BY id LIMIT ?4") catch return error.StoreFailed;
+        var st = s.db.prepare(s.sqlOf(table, "SELECT id, version, body FROM records WHERE tbl = ?1 AND json_extract(body, ?2) IS json_extract(?3, '$') ORDER BY id LIMIT ?4")) catch return error.StoreFailed;
         defer st.deinit();
         const path = try std.fmt.allocPrint(arena, "$.\"{s}\"", .{field});
         st.bindAll(.{ table, path, value_json, limit }) catch return error.StoreFailed;
@@ -147,7 +204,7 @@ pub const Store = struct {
     }
 
     fn list(s: *Store, arena: std.mem.Allocator, table: []const u8, after: ?[]const u8, limit: usize) Error![]const Listed {
-        var st = s.db.prepare("SELECT id, version, body FROM records WHERE tbl = ? AND id > ? ORDER BY id LIMIT ?") catch return error.StoreFailed;
+        var st = s.db.prepare(s.sqlOf(table, "SELECT id, version, body FROM records WHERE tbl = ? AND id > ? ORDER BY id LIMIT ?")) catch return error.StoreFailed;
         defer st.deinit();
         st.bindAll(.{ table, after orelse "", limit }) catch return error.StoreFailed;
         var out: std.ArrayList(Listed) = .empty;
@@ -161,8 +218,12 @@ pub const Store = struct {
 
     /// Put a record in place with a given version (trace replay only; the store-wide
     /// counter is raised past it so later writes still get fresh versions).
+    /// Seeds both the disk and the memory table: a replay may mark the table memory
+    /// only once its op reads it.
     pub fn seed(s: *Store, table: []const u8, id: []const u8, ver: i64, body: []const u8) Error!void {
         s.db.run("INSERT OR REPLACE INTO records (tbl, id, version, body) VALUES (?, ?, ?, ?)", .{ table, id, ver, body }) catch return error.StoreFailed;
+        s.db.run("INSERT OR REPLACE INTO mem.records (tbl, id, version, body) VALUES (?, ?, ?, ?)", .{ table, id, ver, body }) catch return error.StoreFailed;
+        s.mem_version = @max(s.mem_version, ver);
         s.db.run("UPDATE meta SET v = max(v, ?) WHERE k = 'version'", .{ver}) catch return error.StoreFailed;
     }
 
@@ -203,14 +264,38 @@ pub const Store = struct {
     /// Apply one write. Inserting an existing id or changing a missing one is
     /// `error.StoreFailed`; `Tx` checks both first so handlers see them as reads.
     pub fn apply(s: *Store, w: Write) Error!void {
-        const v = try s.nextVersion();
+        const mem = s.isMemory(w.table);
+        const v = if (mem) blk: {
+            s.mem_version += 1;
+            break :blk s.mem_version;
+        } else try s.nextVersion();
         const sql = switch (w.kind) {
-            .insert => "INSERT INTO records (tbl, id, version, body) VALUES (?1, ?2, ?3, ?4)",
-            .update => "UPDATE records SET version = ?3, body = ?4 WHERE tbl = ?1 AND id = ?2",
-            .delete => "DELETE FROM records WHERE tbl = ?1 AND id = ?2 AND ?3 >= 0 AND ?4 IS NOT NULL",
+            .insert => if (mem) comptime memSql("INSERT INTO records (tbl, id, version, body) VALUES (?1, ?2, ?3, ?4)") else "INSERT INTO records (tbl, id, version, body) VALUES (?1, ?2, ?3, ?4)",
+            .update => if (mem) comptime memSql("UPDATE records SET version = ?3, body = ?4 WHERE tbl = ?1 AND id = ?2") else "UPDATE records SET version = ?3, body = ?4 WHERE tbl = ?1 AND id = ?2",
+            .delete => if (mem) comptime memSql("DELETE FROM records WHERE tbl = ?1 AND id = ?2 AND ?3 >= 0 AND ?4 IS NOT NULL") else "DELETE FROM records WHERE tbl = ?1 AND id = ?2 AND ?3 >= 0 AND ?4 IS NOT NULL",
         };
         s.db.run(sql, .{ w.table, w.id, v, w.body orelse "" }) catch return error.StoreFailed;
         if (s.db.changes() != 1) return error.StoreFailed;
+    }
+
+    /// Insert or replace record `id` of `table` (a feed's write: no plan, no
+    /// idempotency row, no trace). Call between `begin` and `commit`.
+    pub fn put(s: *Store, table: []const u8, id: []const u8, body: []const u8) Error!void {
+        const kind: WriteKind = if (try s.version(table, id) == 0) .insert else .update;
+        return s.apply(.{ .kind = kind, .table = table, .id = id, .body = body });
+    }
+
+    /// Delete record `id` of `table` if it exists (a feed's write). Returns whether it did.
+    pub fn remove(s: *Store, table: []const u8, id: []const u8) Error!bool {
+        if (try s.version(table, id) == 0) return false;
+        try s.apply(.{ .kind = .delete, .table = table, .id = id });
+        return true;
+    }
+
+    /// `query` (which names the table `records`) against the memory table when
+    /// `table` is kept in memory.
+    fn sqlOf(s: *const Store, table: []const u8, comptime query: []const u8) []const u8 {
+        return if (s.isMemory(table)) comptime memSql(query) else query;
     }
 
     // ---- plans ----
@@ -748,8 +833,15 @@ const zeros = "00000000000000000000000000000000000000000000000000000000000000000
 /// The call `Tx.randomBytes` records.
 pub const random_service = "random.bytes";
 
-/// A message for the live channel (`Tx.notify`).
-pub const Notice = struct { to: ?[]const u8, message: []const u8 };
+/// A message for the live channel: to a subject's connections (`Tx.notify`), or by
+/// topic (`Tx.publish`, `by_topic`).
+pub const Notice = struct {
+    to: ?[]const u8 = null,
+    message: []const u8,
+    by_topic: bool = false,
+    topic: ?[]const u8 = null,
+    key: ?[]const u8 = null,
+};
 
 pub const Tx = struct {
     store: *Store,
@@ -778,6 +870,10 @@ pub const Tx = struct {
     issued: std.ArrayList([]const u8) = .empty,
     /// Messages for the live channel, sent once the call commits (live mode).
     notices: std.ArrayList(Notice) = .empty,
+    /// The live channel, and the connection a live-channel command runs for
+    /// (`subscribe`, `reply`); null outside a command.
+    hub: ?*live_mod.Hub = null,
+    live_conn: ?*live_mod.Hub.Conn = null,
 
     /// Report how far the running job got (contract 2.1 `progress`), visible at once to
     /// GETs and event streams of the job. Does nothing outside a job run (live calls,
@@ -912,6 +1008,46 @@ pub const Tx = struct {
         if (tx.mode == .live and tx.recorded_externals == null) try tx.notices.append(tx.arena, .{ .to = to, .message = message });
         const request = try std.fmt.allocPrint(tx.arena, "{{\"to\":{s},\"message\":{s}}}", .{ try std.json.Stringify.valueAlloc(tx.arena, to, .{}), message });
         try tx.calls.append(tx.arena, .{ .service = "live.notify", .request = request, .response = "null" });
+    }
+
+    /// Send `message` (a JSON value) to every live connection subscribed to `topic`, or
+    /// to all when `topic` is null, once the call commits; `key` is what throttling
+    /// merges on (`live.Options.throttle_ms`). Plans and replays send nothing. Shown as
+    /// the effect `call live.publish`.
+    pub fn publish(tx: *Tx, topic: ?[]const u8, key: ?[]const u8, message: []const u8) Error!void {
+        if (tx.mode == .live and tx.recorded_externals == null) try tx.notices.append(tx.arena, .{ .message = message, .by_topic = true, .topic = topic, .key = key });
+        const request = try std.fmt.allocPrint(tx.arena, "{{\"topic\":{s},\"message\":{s}}}", .{ try std.json.Stringify.valueAlloc(tx.arena, topic, .{}), message });
+        try tx.calls.append(tx.arena, .{ .service = "live.publish", .request = request, .response = "null" });
+    }
+
+    /// Subscribe the connection this live-channel command runs for to `topic`. Does
+    /// nothing outside a command (a replay, a test without a connection).
+    pub fn subscribe(tx: *Tx, topic: []const u8) Error!void {
+        const hub = tx.hub orelse return;
+        const c = tx.live_conn orelse return;
+        try hub.subscribe(c, topic);
+    }
+
+    /// Unsubscribe the command's connection from `topic`; whether it was subscribed.
+    pub fn unsubscribe(tx: *Tx, topic: []const u8) bool {
+        const hub = tx.hub orelse return false;
+        const c = tx.live_conn orelse return false;
+        return hub.unsubscribe(c, topic);
+    }
+
+    /// The command's connection's topics, in the order subscribed (empty outside one).
+    pub fn topics(tx: *Tx) Error![]const []const u8 {
+        const hub = tx.hub orelse return &.{};
+        const c = tx.live_conn orelse return &.{};
+        return hub.topicsOf(tx.arena, c);
+    }
+
+    /// Send `message` (JSON) to the command's connection alone, now: before anything
+    /// published after it. Does nothing outside a command.
+    pub fn reply(tx: *Tx, message: []const u8) void {
+        const hub = tx.hub orelse return;
+        const c = tx.live_conn orelse return;
+        hub.reply(c, message);
     }
 
     /// A new id for `table`, the same on every call with the same op, idempotency key
@@ -1144,4 +1280,30 @@ test "plans and idempotency records round-trip" {
     try store.remember("a.b", "k", .{ .input_hash = "h", .status = 200, .response = "{}" });
     try testing.expectEqual(@as(u16, 200), (try store.recall(arena, "a.b", "k")).?.status);
     try testing.expect(try store.recall(arena, "a.b", "other") == null);
+}
+
+test "memory tables: same reads, kept apart from disk, own versions" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try Store.open(":memory:");
+    defer store.close();
+    store.markMemory("quote");
+    try store.begin();
+    try store.put("quote", "aapl", "{\"px\":1}");
+    try store.put("quote", "aapl", "{\"px\":2}");
+    try store.put("quote", "spy", "{\"px\":3}");
+    try testing.expect(try store.remove("quote", "spy"));
+    try testing.expect(!try store.remove("quote", "spy"));
+    try store.commit();
+    try testing.expect(try store.diskVersion() == 0);
+    var st = try store.db.prepare("SELECT count(*) FROM records");
+    defer st.deinit();
+    _ = try st.step();
+    try testing.expectEqual(@as(i64, 0), st.int(0));
+    var tx: Tx = .{ .store = &store, .arena = arena, .mode = .live, .op = "q.get", .id_seed = "" };
+    try testing.expectEqualStrings("{\"px\":2}", (try tx.get("quote", "aapl")).?);
+    try testing.expectEqual(@as(usize, 1), (try tx.list("quote", 10)).len);
+    try testing.expectEqual(@as(usize, 1), (try tx.find("quote", "px", "2", 10)).len);
+    try testing.expectEqual(@as(usize, 1), try store.recordCount());
 }

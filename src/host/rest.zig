@@ -403,6 +403,11 @@ fn isReserved(name: []const u8) bool {
     return false;
 }
 
+/// A query string's name or value, decoded (`+` is a space).
+pub fn percentDecode(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
+    return decodeQuery(arena, s);
+}
+
 fn decodeQuery(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
     const out = try arena.dupe(u8, s);
     for (out) |*c| if (c.* == '+') {

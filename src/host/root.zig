@@ -34,6 +34,9 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const App, options: Serve
     var a = app.*;
     if (a.cors == null) a.cors = options.cors;
     if (a.live == null) a.live = options.live;
+    if (options.trace != .all) a.trace = options.trace;
+    if (options.not_found != .agent) a.not_found = options.not_found;
+    for (options.memory_tables) |t| a.store.markMemory(t);
     if (options.max_body != (ServeOptions{}).max_body) a.max_body = options.max_body;
     if (a.context_headers.len == 0) a.context_headers = options.context_headers;
     if (options.trusted_proxies.ptr != (ServeOptions{}).trusted_proxies.ptr) a.trusted_proxies = options.trusted_proxies;
@@ -46,11 +49,100 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const App, options: Serve
     defer if (own_hub) hub.deinit();
     var o = options;
     o.max_body = a.max_body;
-    return switch (options.transport) {
-        .httpz => Transport.serve(io, gpa, &a, o),
-        .std_io => IoTransport.serve(io, gpa, &a, o),
-    };
+
+    // App tasks (feeds), stopped after the transport: they get `shutdown_grace_ns`.
+    var tasks: feed.Tasks = .{};
+    const fd: Feed = .{ .io = io, .gpa = gpa, .store = a.store, .hub = a.hub };
+    try tasks.start(io, gpa, fd, options.shutdown, options.tasks);
+    defer tasks.stop(io, options.shutdown_grace_ns);
+    // The live channel's clock: throttled messages and pings.
+    var ticker: ?std.Io.Future(std.Io.Cancelable!void) = null;
+    if (a.hub) |h| ticker = try io.concurrent(live_mod.Hub.tick, .{ h, (a.live orelse live_mod.Options{}).ping_ns, job_poll_ns });
+    defer if (ticker) |*t| t.cancel(io) catch {};
+
+    switch (options.transport) {
+        .httpz => return Transport.serve(io, gpa, &a, o),
+        .std_io => {
+            const sd = options.shutdown orelse return IoTransport.serve(io, gpa, &a, o);
+            const Done = union(enum) { served: anyerror!void, stop: std.Io.Cancelable!void };
+            var buf: [2]Done = undefined;
+            var sel: std.Io.Select(Done) = .init(io, &buf);
+            try sel.concurrent(.served, IoTransport.serve, .{ io, gpa, &a, o });
+            try sel.concurrent(.stop, feed.Shutdown.wait, .{ sd, io });
+            const first = sel.await() catch |err| {
+                sel.cancelDiscard();
+                return err;
+            };
+            switch (first) {
+                .served => |r| {
+                    sel.cancelDiscard();
+                    return r;
+                },
+                .stop => {
+                    std.log.info("bifrost: shutting down", .{});
+                    if (a.hub) |h| h.closeAll(1001);
+                    // Let the close frames go out before the connections are canceled.
+                    io.sleep(.fromNanoseconds(2 * job_poll_ns), .awake) catch {};
+                    sel.cancelDiscard();
+                    return;
+                },
+            }
+        },
+    }
 }
+
+/// App tasks, feed writes and shutdown (`ServeOptions.tasks`, docs/feeds.md).
+pub const feed = @import("feed.zig");
+/// One app task (`ServeOptions.tasks`).
+pub const Task = feed.Task;
+/// What a running task gets: its `Feed`, `sleep`, `now`, an arena per turn.
+pub const TaskCtx = feed.TaskCtx;
+/// Writes from outside any call (`Feed.put`, `Feed.batch`, `Feed.publish`).
+pub const Feed = feed.Feed;
+/// A shutdown request (`ServeOptions.shutdown`).
+pub const Shutdown = feed.Shutdown;
+
+/// Which calls keep a trace (`ServeOptions.trace`, `Route.trace`).
+pub const TraceMode = enum {
+    /// Every call (the agent contract, section 9). The default.
+    all,
+    /// Calls of ops with effects (those that require an Idempotency-Key), and every
+    /// call that fails: a read-heavy app's GETs leave nothing in the database.
+    writes,
+    /// Only calls that fail.
+    errors,
+};
+
+/// How paths that nothing serves are answered (`ServeOptions.not_found`).
+pub const NotFound = enum {
+    /// The agent envelope (`{"ok":false,"error":{...}}`). The default.
+    agent,
+    /// `application/problem+json` with a string `error`, as REST routes answer
+    /// (`/op/...` keeps the agent 404). For apps whose clients are not agents.
+    rest,
+};
+
+/// Install SIGINT and SIGTERM handlers that request `s` (`bf.run` does). POSIX only;
+/// a no-op elsewhere.
+pub fn handleSignals(s: *Shutdown) void {
+    if (comptime !(builtin.os.tag == .linux or builtin.os.tag.isDarwin() or builtin.os.tag == .freebsd)) return;
+    signal_target = s;
+    const act: std.posix.Sigaction = .{
+        .handler = .{ .handler = onSignal },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(.INT, &act, null);
+    std.posix.sigaction(.TERM, &act, null);
+}
+
+var signal_target: ?*Shutdown = null;
+
+fn onSignal(_: std.posix.SIG) callconv(.c) void {
+    if (signal_target) |s| s.request();
+}
+
+const builtin = @import("builtin");
 
 /// The SQLite binding behind `Store`.
 pub const sqlite = @import("sqlite.zig");
@@ -131,6 +223,23 @@ pub const ServeOptions = struct {
     /// Request headers (lowercase) handed to ops that ask for the call context
     /// (`Route.context.request`), e.g. a proxy's `cf-ipcountry`.
     context_headers: []const []const u8 = &.{},
+    /// App tasks: long-running work outside any call (a feed from an outside source),
+    /// started with the server, restarted after a backoff when one fails, and stopped
+    /// on shutdown (`Task`, docs/feeds.md).
+    tasks: []const Task = &.{},
+    /// Set it to stop the server: it stops accepting, closes live connections with
+    /// 1001 and gives tasks `shutdown_grace_ns` to return. `bf.run` sets one from
+    /// SIGINT/SIGTERM. Null: the server runs until canceled.
+    shutdown: ?*Shutdown = null,
+    /// How long tasks get to return by themselves on shutdown before they are canceled.
+    shutdown_grace_ns: i64 = 5 * std.time.ns_per_s,
+    /// Tables kept in memory (`Store.markMemory`): never on disk, empty after a
+    /// restart. bifrost apps declare `durability = .memory` on the record type instead.
+    memory_tables: []const []const u8 = &.{},
+    /// Which calls keep a trace (`TraceMode`); `Route.trace` overrides it per op.
+    trace: TraceMode = .all,
+    /// How unbound paths are answered (`NotFound`).
+    not_found: NotFound = .agent,
 };
 
 /// The live channel (`ServeOptions.live`, `Tx.notify`).
@@ -368,6 +477,8 @@ pub const Response = struct {
     /// transport upgrades it to a WebSocket and joins `App.hub` as this subject ("" for
     /// an anonymous connection).
     live: ?[]const u8 = null,
+    /// With `live`: the upgrade's query string, the input of `live.Options.on_connect`.
+    live_query: []const u8 = "",
 };
 
 /// One response header.
@@ -451,6 +562,12 @@ pub const Route = struct {
     auth: Auth = .none,
     /// The request context the op gets as the input's `_request` member.
     context: Context = .{},
+    /// Which of its calls keep a trace; null: `App.trace`.
+    trace: ?TraceMode = null,
+    /// A live-channel command (`live.Options.commands`, `on_connect`): read-only, run
+    /// for a client frame with the connection at hand (`Tx.subscribe`, `Tx.reply`).
+    /// Not served at `/op`, over MCP or REST.
+    live: bool = false,
 };
 
 /// A cost budget (contract sections 3 and 4): each caller (`Request.caller`) may spend
@@ -500,6 +617,10 @@ pub const App = struct {
     trusted_proxies: []const []const u8 = &.{ "127.0.0.1", "::1" },
     /// See `ServeOptions.context_headers`.
     context_headers: []const []const u8 = &.{},
+    /// See `ServeOptions.trace`.
+    trace: TraceMode = .all,
+    /// See `ServeOptions.not_found`.
+    not_found: NotFound = .agent,
 
     /// The most a transport reads of a body: `max_body`, or more when a REST binding
     /// takes more (`rest.Binding.max_body`); each route then checks its own limit.
@@ -558,21 +679,122 @@ pub const App = struct {
     /// The live channel's handshake: 401 without a valid credential (when it needs
     /// one), 426 for a request that is not a WebSocket upgrade, else 101 for the
     /// transport to upgrade.
-    fn openLive(_: *const App, arena: std.mem.Allocator, req: Request, l: live_mod.Options, trace: []const u8) !Response {
+    fn openLive(app: *const App, arena: std.mem.Allocator, req: Request, l: live_mod.Options, trace: []const u8) !Response {
         if (l.auth and req.subject == null) return problemResponse(arena, trace, unauthorized(req));
+        if (l.max_connections > 0) if (app.hub) |h| if (h.online() >= l.max_connections) {
+            var p = Problem.framework(503, "live_full", "The live channel is full");
+            p.detail = try std.fmt.allocPrint(arena, "{d} connections are open; try again later", .{l.max_connections});
+            p.retryable = true;
+            return problemResponse(arena, trace, p);
+        };
         const upgrade = headerOf(req, "upgrade") orelse "";
         if (req.method != .GET or !std.ascii.eqlIgnoreCase(upgrade, "websocket")) {
             var p = Problem.framework(426, "upgrade_required", "The live channel is a WebSocket");
             p.detail = try std.fmt.allocPrint(arena, "open {s} as a WebSocket", .{l.path});
             return problemResponse(arena, trace, p);
         }
-        return .{ .status = 101, .body = "", .live = req.subject orelse "" };
+        return .{ .status = 101, .body = "", .live = req.subject orelse "", .live_query = req.query };
     }
 
     /// Hand a committed call's messages to the live channel.
     fn deliver(app: *const App, notices: []const store_mod.Notice) void {
         const hub = app.hub orelse return;
-        for (notices) |n| hub.publish(n.to, n.message);
+        for (notices) |n| {
+            if (n.by_topic) hub.publishTopic(n.topic, n.key, n.message) else hub.publish(n.to, n.message);
+        }
+    }
+
+    /// A live connection opened (the transport joined it to the hub): run
+    /// `live.Options.on_connect`, if any, with the query's parameters as input.
+    pub fn liveOpened(app: *const App, gpa: std.mem.Allocator, conn: *live_mod.Hub.Conn, subject: []const u8, query: []const u8) void {
+        const l = app.live orelse return;
+        const op = l.on_connect orelse return;
+        var state: std.heap.ArenaAllocator = .init(gpa);
+        defer state.deinit();
+        const arena = state.allocator();
+        var o: std.json.ObjectMap = .empty;
+        var it = std.mem.splitScalar(u8, query, '&');
+        while (it.next()) |pair| {
+            if (pair.len == 0) continue;
+            const eq = std.mem.indexOfScalar(u8, pair, '=');
+            const k = rest.percentDecode(arena, if (eq) |i| pair[0..i] else pair) catch continue;
+            if (std.mem.eql(u8, k, "token")) continue;
+            const v = rest.percentDecode(arena, if (eq) |i| pair[i + 1 ..] else "") catch continue;
+            o.put(arena, k, .{ .string = v }) catch return;
+        }
+        const body = std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = o }, .{}) catch return;
+        app.runCommand(arena, conn, subject, op, body);
+    }
+
+    /// A client's text frame on the live channel: `{"op": "<command>", ...}` runs the
+    /// command's op (`live.Options.commands`) with the rest of the frame as its input.
+    /// A frame over `max_message` closes the connection with 1009; one that is not a
+    /// known command, or a command that fails, is answered
+    /// `{"type":"error","error":"...","code":"..."}`.
+    pub fn liveCommand(app: *const App, gpa: std.mem.Allocator, conn: *live_mod.Hub.Conn, subject: []const u8, frame: []const u8) void {
+        const l = app.live orelse return;
+        const hub = app.hub orelse return;
+        if (frame.len > l.max_message) return hub.close(conn, 1009);
+        if (l.commands.len == 0) return;
+        var state: std.heap.ArenaAllocator = .init(gpa);
+        defer state.deinit();
+        const arena = state.allocator();
+        const bad = "{\"type\":\"error\",\"code\":\"invalid_command\",\"error\":\"send a JSON object {\\\"op\\\": \\\"<command>\\\", ...}\"}";
+        var v = std.json.parseFromSliceLeaky(std.json.Value, arena, frame, .{}) catch return hub.reply(conn, bad);
+        if (v != .object) return hub.reply(conn, bad);
+        const name = v.object.get("op") orelse return hub.reply(conn, bad);
+        if (name != .string) return hub.reply(conn, bad);
+        const op = for (l.commands) |c| {
+            if (std.mem.eql(u8, c.name, name.string)) break c.op;
+        } else {
+            const msg = std.json.Stringify.valueAlloc(arena, .{ .type = "error", .code = "invalid_command", .@"error" = std.fmt.allocPrint(arena, "unknown command \"{s}\"", .{name.string}) catch "unknown command" }, .{}) catch return;
+            return hub.reply(conn, msg);
+        };
+        _ = v.object.orderedRemove("op");
+        const body = std.json.Stringify.valueAlloc(arena, v, .{}) catch return;
+        app.runCommand(arena, conn, subject, op, body);
+    }
+
+    /// Run live-channel op `op` for connection `conn`: read-only (its writes are
+    /// rolled back), with the connection at hand, traced like any call.
+    fn runCommand(app: *const App, arena: std.mem.Allocator, conn: *live_mod.Hub.Conn, subject: []const u8, op: []const u8, body_in: []const u8) void {
+        const hub = app.hub orelse return;
+        const failed = struct {
+            fn reply(h: *live_mod.Hub, c: *live_mod.Hub.Conn, a: std.mem.Allocator, p: Problem) void {
+                const msg = std.json.Stringify.valueAlloc(a, .{ .type = "error", .code = p.code, .@"error" = p.detail orelse p.title }, .{}) catch return;
+                h.reply(c, msg);
+            }
+        };
+        const r = app.findAny(op) orelse return failed.reply(hub, conn, arena, Problem.framework(500, "internal", "live command op is not served"));
+        var trace_buf: [trace_len]u8 = undefined;
+        const trace = app.newTraceId(&trace_buf);
+        const req: Request = .{ .method = .other, .path = "", .subject = if (subject.len > 0) subject else null };
+        const body = switch (app.prepare(arena, r, req, body_in) catch return) {
+            .refused => |p| return failed.reply(hub, conn, arena, p),
+            .body => |b| b,
+        };
+        const started = std.Io.Clock.real.now(app.io).nanoseconds;
+        app.store.mutex.lockUncancelable(app.io);
+        defer app.store.mutex.unlock(app.io);
+        app.store.begin() catch return;
+        var tx: Tx = .{ .store = app.store, .arena = arena, .mode = .live, .op = r.name, .id_seed = trace, .io = app.io, .hub = hub, .live_conn = conn };
+        const now: i64 = @intCast(started);
+        tx.now_ns = now;
+        const call: Call = .{ .arena = arena, .mode = .live, .body = body, .idempotency_key = null, .now_ns = now, .tx = &tx };
+        const outcome = r.call(&call);
+        app.store.rollback();
+        const rec: Recording = .{ .id_seed = tx.id_seed, .now_ns = now, .reads = tx.observed.items, .executed = true };
+        const res: Response = switch (outcome) {
+            .err => |p| blk: {
+                failed.reply(hub, conn, arena, p);
+                break :blk problemResponse(arena, trace, p) catch return;
+            },
+            .ok => |ok| blk: {
+                app.deliver(tx.notices.items);
+                break :blk .{ .status = 200, .body = okEnvelope(arena, trace, ok.data, null) catch return };
+            },
+        };
+        app.record(arena, trace, r.name, "live", body, null, started, res, rec, null);
     }
 
     /// The client's address: the peer, or the last `X-Forwarded-For` hop when the peer
@@ -668,6 +890,10 @@ pub const App = struct {
         if (!std.mem.startsWith(u8, req.path, prefix)) {
             if (try app.restRoute(arena, req, trace)) |res| return res;
             var p = Problem.framework(404, "not_found", "No such endpoint");
+            if (app.not_found == .rest) {
+                p.detail = try std.fmt.allocPrint(arena, "no route {s} {s}", .{ @tagName(req.method), req.path });
+                return rest.respond(arena, .{ .op = "", .binding = .{ .method = .GET, .path = "/" }, .path = req.path }, try problemResponse(arena, trace, p));
+            }
             p.detail = "operations are at POST /op/{name}; see GET /llms.txt or /_agent/ops";
             return problemResponse(arena, trace, p);
         }
@@ -1356,6 +1582,7 @@ pub const App = struct {
     /// the call's own transaction ended; a failure here is logged, never surfaced,
     /// because the call's outcome already stands.
     fn record(app: *const App, arena: std.mem.Allocator, trace: []const u8, op: []const u8, mode: []const u8, body_in: []const u8, key: ?[]const u8, started: i96, res_in: Response, rec_in: Recording, http: ?HttpCall) void {
+        if (!app.keepsTrace(op, res_in.status)) return;
         // Issued tokens never reach a trace; big inputs (uploads) are kept as a hash.
         var res = res_in;
         var rec = rec_in;
@@ -1424,6 +1651,15 @@ pub const App = struct {
             const found = app.store.loadTrace(arena, id, want);
             app.store.mutex.unlock(app.io);
             if (try found) |t| return .{ .status = 200, .body = t };
+            if (want == .contract and app.tracesPartly()) {
+                var p = Problem.framework(404, "trace_not_kept", "No such trace kept");
+                p.detail = try std.fmt.allocPrint(arena, "this server keeps traces of {s} only (ServeOptions.trace); a call it does not keep still answers X-Trace-Id", .{switch (app.trace) {
+                    .all => "most calls",
+                    .writes => "writes and failures",
+                    .errors => "failures",
+                }});
+                return try problemResponse(arena, trace, p);
+            }
             var p = Problem.framework(404, "trace_not_found", "No such trace");
             p.detail = "traces are kept for operation calls (POST /op/..., MCP tools/call), the most recent 10000; /replay exists only for calls whose handler ran";
             return try problemResponse(arena, trace, p);
@@ -1461,9 +1697,34 @@ pub const App = struct {
     }
 
     /// The route named `name`, if served.
+    /// Live-channel ops (`Route.live`) are not found: they are not called this way.
     pub fn find(app: *const App, name: []const u8) ?Route {
+        for (app.routes) |r| if (!r.live and std.mem.eql(u8, r.name, name)) return r;
+        return null;
+    }
+
+    /// The route named `name`, live-channel ops included.
+    pub fn findAny(app: *const App, name: []const u8) ?Route {
         for (app.routes) |r| if (std.mem.eql(u8, r.name, name)) return r;
         return null;
+    }
+
+    /// Whether a call of `op` that answered `status` keeps its trace (`TraceMode`).
+    pub fn keepsTrace(app: *const App, op: []const u8, status: u16) bool {
+        const r = app.findAny(op);
+        const mode = if (r) |x| x.trace orelse app.trace else app.trace;
+        return switch (mode) {
+            .all => true,
+            .writes => status >= 400 or (if (r) |x| x.idempotency_key_required else true),
+            .errors => status >= 400,
+        };
+    }
+
+    /// Whether some call may go untraced (`ServeOptions.trace`, `Route.trace`).
+    fn tracesPartly(app: *const App) bool {
+        if (app.trace != .all) return true;
+        for (app.routes) |r| if (r.trace) |t| if (t != .all) return true;
+        return false;
     }
 
     /// Up to three operation names that are probably what the caller meant.
@@ -2393,6 +2654,7 @@ test {
     _ = Transport;
     _ = rest;
     _ = live_mod;
+    _ = feed;
     _ = IoTransport;
     _ = sqlite;
     _ = store_mod;
