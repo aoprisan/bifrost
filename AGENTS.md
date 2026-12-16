@@ -212,6 +212,8 @@ Design and the spike that motivated it: `docs/feeds.md`.
       partition marks quotes stale. The contract suite still 13/13. Checked 2026-12-16
       (`just quotes`, in `just conformance`; `sim/norn/quotes.zig` in `just test-norn`).
       Version 0.8.0.
+- [x] **v0.8.1.** A 404 `unknown_op` no longer suggests live-channel commands
+      (aoprisan/bifrost#25). Version 0.8.1 (checked 2026-12-16).
 
 ## Definition of done
 
