@@ -111,6 +111,8 @@ either failing.
       `Accept: text/event-stream`). The transport's worker runs them; retries with the
       key return the job, then its response. Commits and approvals start jobs too.
       `Harness.runJobs` / `Harness.job`; `<app> jobs [list [--all] | cancel ID]`.
+      `ctx.progress(done, total, message)` fills the running job's `progress`, served
+      from `Store.running` so polls and event streams no longer wait for the run.
       Checked 2026-12-16 by tests, end to end on a server, and `02-jobs.hurl`.
 - [x] **Cost budgets.** `.cost = N` ops report `cost: {units, remaining}`;
       `ServeOptions.cost_budget` limits each caller per window, answering 429

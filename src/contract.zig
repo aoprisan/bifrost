@@ -247,7 +247,8 @@ pub fn agentsMd(arena: std.mem.Allocator, comptime ops: anytype, info: host.Info
         \\  `approval_required`, and `<app> approvals [list | approve ID | reject ID]`
         \\  decides. Test them with `Harness.approve` / `Harness.decide`.
         \\- Ops declared `.job = true` run in the background: callers get 202 `job_started`
-        \\  with a `job` URL. Test them with `Harness.runJobs` and `Harness.job`;
+        \\  with a `job` URL. A long job reports `ctx.progress(done, total, message)`, which
+        \\  callers see in the job document. Test them with `Harness.runJobs` and `Harness.job`;
         \\  `<app> jobs [list [--all] | cancel ID]` shows and cancels them.
         \\- `.cost = N` makes each call spend N units of the caller's budget
         \\  (`ServeOptions.cost_budget`, per caller and window; the caller is the peer IP

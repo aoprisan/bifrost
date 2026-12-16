@@ -3,6 +3,15 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-16: Job progress (contract 2.1, optional `progress`): `ctx.progress(done,
+  total, message)` / `Tx.progress`. A job's run holds the store lock from start to end,
+  so progress cannot go through SQLite: GETs and event streams would wait for the run.
+  Running jobs are listed on `Store.running`, a fixed-size board with its own lock
+  (16 jobs; id, op and trace that fit its buffers; messages cut at 256 bytes), and
+  `App.job` / `App.streamJob` read a running job from it. Side effect: polling or
+  streaming a running job no longer stalls until it ends. Progress is not stored, so a
+  finished job's document has none, and a stream sends one `running` event per
+  report. `<app> jobs list` still reads the store and waits for a running job.
 - 2026-12-16: Who a caller is for cost budgets is the server's choice (contract 3.1), so
   it is a hook: `ServeOptions.caller_of` / `App.caller_of`, a `CallerFn` that sees the
   peer address and the request headers (`Request.headers`, filled by the transport)
