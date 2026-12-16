@@ -45,11 +45,27 @@ const schema =
     \\  caller TEXT PRIMARY KEY, window_start_ns INTEGER NOT NULL, used INTEGER NOT NULL) WITHOUT ROWID;
 ;
 
-const added_columns = [_][:0]const u8{
-    "ALTER TABLE plans ADD COLUMN input TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE traces ADD COLUMN replay TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE plans ADD COLUMN externals TEXT NOT NULL DEFAULT '[]'",
+/// Columns added after a table first shipped: a database made by an older version
+/// gets them on open. Each is added only when missing, so a fresh database logs nothing.
+const added_columns = [_]struct { table: []const u8, column: []const u8, sql: [:0]const u8 }{
+    .{ .table = "plans", .column = "input", .sql = "ALTER TABLE plans ADD COLUMN input TEXT NOT NULL DEFAULT ''" },
+    .{ .table = "traces", .column = "replay", .sql = "ALTER TABLE traces ADD COLUMN replay TEXT NOT NULL DEFAULT ''" },
+    .{ .table = "plans", .column = "externals", .sql = "ALTER TABLE plans ADD COLUMN externals TEXT NOT NULL DEFAULT '[]'" },
 };
+
+fn hasColumn(db: sqlite.Db, table: []const u8, column: []const u8) sqlite.Error!bool {
+    const st = try db.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2");
+    defer st.deinit();
+    try st.bindAll(.{ table, column });
+    return st.step();
+}
+
+test "hasColumn: added columns are present on a fresh database" {
+    var s = try Store.open(":memory:");
+    defer s.close();
+    for (added_columns) |c| try std.testing.expect(try hasColumn(s.db, c.table, c.column));
+    try std.testing.expect(!try hasColumn(s.db, "plans", "no_such_column"));
+}
 
 /// The application's database. Calls are serialised by `mutex`: one request runs its
 /// handler inside one SQLite transaction at a time.
@@ -65,8 +81,10 @@ pub const Store = struct {
         errdefer db.close();
         db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;") catch return error.StoreFailed;
         db.exec(schema) catch return error.StoreFailed;
-        // Columns added after v0.1.0; these fail harmlessly on databases that have them.
-        for (added_columns) |sql| db.exec(sql) catch {};
+        for (added_columns) |c| {
+            const has = hasColumn(db, c.table, c.column) catch return error.StoreFailed;
+            if (!has) db.exec(c.sql) catch return error.StoreFailed;
+        }
         return .{ .db = db };
     }
 
