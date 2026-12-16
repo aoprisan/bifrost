@@ -64,6 +64,8 @@ pub const ServeOptions = struct {
     /// Browser origins allowed to call `/mcp` besides localhost ones (MCP requires
     /// Origin validation against DNS rebinding), e.g. "https://app.example.com".
     allowed_origins: []const []const u8 = &.{},
+    /// Cost units each caller (peer IP address) may spend per window; null: unlimited.
+    cost_budget: ?CostBudget = null,
 };
 
 const store_mod = @import("store.zig");
@@ -96,6 +98,9 @@ pub const Request = struct {
     /// The `Accept` header asks for `text/event-stream` (a job's status as server-sent
     /// events, contract 2.1).
     event_stream: bool = false,
+    /// Who is calling, for cost budgets (`App.cost_budget`): the transport sets the peer's
+    /// IP address. Calls without one share the budget of caller "-".
+    caller: ?[]const u8 = null,
 
     pub const Method = enum { GET, POST, other };
 };
@@ -131,6 +136,8 @@ pub const Problem = struct {
     path: ?[]const u8 = null,
     retryable: bool = false,
     next: []const Next = &.{},
+    /// Seconds to wait before retrying (429 `budget_exceeded`).
+    retry_after: ?u32 = null,
 
     /// A contract-level (not operation-specific) problem.
     pub fn framework(status: u16, comptime code: []const u8, title: []const u8) Problem {
@@ -180,6 +187,18 @@ pub const Route = struct {
     /// The op runs in the background (contract 2.1): a live call or a commit answers 202
     /// `job_started` with a `job` URL once its input is valid, and `App.runJobs` runs it.
     job: bool = false,
+    /// Cost units one call spends from the caller's budget (the op's declared `cost`;
+    /// 0 is free). Published in the envelope as `cost: {units, remaining}`.
+    cost: u32 = 0,
+};
+
+/// A cost budget (contract sections 3 and 4): each caller (`Request.caller`) may spend
+/// `units` cost units per window of `window_ns`, counted from its first charged call.
+/// A call whose op costs more than what is left answers 429 `budget_exceeded` with
+/// `retry_after`, the seconds until the window ends.
+pub const CostBudget = struct {
+    units: u32,
+    window_ns: i64 = std.time.ns_per_hour,
 };
 
 /// How often the transport's worker looks for queued jobs, and how often a job's event
@@ -199,6 +218,9 @@ pub const App = struct {
     /// Run gated ops (`Route.gated_effects`) without asking a human. Conformance
     /// testing only (`AGENT_CONTRACT_AUTO_APPROVE=1`), never in production.
     auto_approve: bool = false,
+    /// Cost budget per caller; null means calls are not limited (the envelope still
+    /// reports the `units` of ops with a cost).
+    cost_budget: ?CostBudget = null,
 
     /// Answer one request. Never fails: an internal failure becomes a 500 envelope.
     pub fn handle(app: *const App, arena: std.mem.Allocator, req: Request) Response {
@@ -246,14 +268,14 @@ pub const App = struct {
             p.detail = try std.fmt.allocPrint(arena, "\"{s}\" has side effects; send a unique Idempotency-Key header and reuse it on retries", .{r.name});
             return app.refuse(arena, trace, name, is_commit, req.body, p);
         }
-        if (is_commit) return shape(arena, req, try app.commitPlan(arena, req.body, key, trace, r));
+        if (is_commit) return shape(arena, req, try app.commitPlan(arena, req.body, key, trace, r, req.caller));
 
         const mode = parseMode(req.query) orelse {
             var p = Problem.framework(400, "invalid_input", "mode must be live or plan");
             p.path = "?mode";
             return app.refuse(arena, trace, name, is_commit, req.body, p);
         };
-        return shape(arena, req, try app.run(arena, r, mode, req.body, key, trace));
+        return shape(arena, req, try app.runAs(arena, r, mode, req.body, key, trace, req.caller));
     }
 
     /// Answer an `/op` request refused before its operation ran (unknown op, wrong
@@ -273,11 +295,19 @@ pub const App = struct {
     /// non-null when the route requires one.
     /// The call is recorded as trace `trace` (see `GET /_agent/trace/{id}`).
     pub fn run(app: *const App, arena: std.mem.Allocator, r: Route, mode: Mode, body: []const u8, key: ?[]const u8, trace: []const u8) !Response {
+        return app.runAs(arena, r, mode, body, key, trace, null);
+    }
+
+    /// `run`, charging the call's cost to `caller` (see `CostBudget`).
+    pub fn runAs(app: *const App, arena: std.mem.Allocator, r: Route, mode: Mode, body: []const u8, key: ?[]const u8, trace: []const u8, caller: ?[]const u8) !Response {
         const started = std.Io.Clock.real.now(app.io).nanoseconds;
         app.store.mutex.lockUncancelable(app.io);
         defer app.store.mutex.unlock(app.io);
         var rec: Recording = .{};
-        const res = try app.dispatch(arena, r, mode, body, key, trace, &rec);
+        const res = if (try app.overBudget(arena, r, caller, trace)) |refused|
+            refused
+        else
+            try app.charge(arena, r, caller, try app.dispatch(arena, r, mode, body, key, trace, &rec));
         app.record(arena, trace, r.name, @tagName(mode), body, key, started, res, rec);
         return res;
     }
@@ -568,6 +598,47 @@ pub const App = struct {
         }
     }
 
+    /// The caller's budget window as of now: a new one when none exists or it ended.
+    fn usageNow(app: *const App, caller: []const u8, b: CostBudget, now: i64) !Store.Usage {
+        if (try app.store.usage(caller)) |u| if (now < u.window_start_ns + b.window_ns) return u;
+        return .{ .window_start_ns = now, .used = 0 };
+    }
+
+    /// 429 `budget_exceeded` when `caller` cannot afford one call of `r`; null otherwise.
+    fn overBudget(app: *const App, arena: std.mem.Allocator, r: Route, caller: ?[]const u8, trace: []const u8) !?Response {
+        const b = app.cost_budget orelse return null;
+        if (r.cost == 0) return null;
+        const now = app.nowNs();
+        const u = try app.usageNow(caller orelse "-", b, now);
+        const left: i64 = @as(i64, b.units) - u.used;
+        if (left >= r.cost) return null;
+        var p = Problem.framework(429, "budget_exceeded", "Cost budget exhausted");
+        const wait_ns = u.window_start_ns + b.window_ns - now;
+        p.retry_after = @intCast(@max(1, @divFloor(wait_ns + std.time.ns_per_s - 1, std.time.ns_per_s)));
+        p.retryable = true;
+        p.detail = try std.fmt.allocPrint(arena, "\"{s}\" costs {d} units and {d} of {d} are left in this window; retry after retry_after seconds", .{ r.name, r.cost, @max(0, left), b.units });
+        const res = try problemResponse(arena, trace, p);
+        return .{ .status = 429, .body = try withCost(arena, res.body, 0, @intCast(@max(0, left))) };
+    }
+
+    /// Spend `r.cost` from `caller`'s budget for answer `res` (a replay is free) and put
+    /// `cost: {units, remaining}` in its envelope. Ops without a cost are left alone.
+    fn charge(app: *const App, arena: std.mem.Allocator, r: Route, caller: ?[]const u8, res: Response) !Response {
+        if (r.cost == 0 or res.body.len == 0) return res;
+        const units: u32 = if (res.replayed) 0 else r.cost;
+        var remaining: ?u32 = null;
+        if (app.cost_budget) |b| {
+            const who = caller orelse "-";
+            var u = try app.usageNow(who, b, app.nowNs());
+            u.used += units;
+            try app.store.saveUsage(who, u);
+            remaining = @intCast(@max(0, @as(i64, b.units) - u.used));
+        }
+        var out = res;
+        out.body = try withCost(arena, res.body, units, remaining);
+        return out;
+    }
+
     fn nowNs(app: *const App) i64 {
         return @intCast(std.Io.Clock.real.now(app.io).nanoseconds);
     }
@@ -657,12 +728,15 @@ pub const App = struct {
     }
 
     /// `POST /op/{name}/commit`: apply exactly the planned writes, or 409/410.
-    fn commitPlan(app: *const App, arena: std.mem.Allocator, body: []const u8, key: ?[]const u8, trace: []const u8, r: Route) !Response {
+    fn commitPlan(app: *const App, arena: std.mem.Allocator, body: []const u8, key: ?[]const u8, trace: []const u8, r: Route, caller: ?[]const u8) !Response {
         const started = std.Io.Clock.real.now(app.io).nanoseconds;
         app.store.mutex.lockUncancelable(app.io);
         defer app.store.mutex.unlock(app.io);
         var rec: Recording = .{};
-        const res = try app.commitLocked(arena, body, key, trace, r, &rec, false);
+        const res = if (try app.overBudget(arena, r, caller, trace)) |refused|
+            refused
+        else
+            try app.charge(arena, r, caller, try app.commitLocked(arena, body, key, trace, r, &rec, false));
         app.record(arena, trace, r.name, "commit", body, key, started, res, rec);
         return res;
     }
@@ -976,6 +1050,17 @@ fn traceJson(arena: std.mem.Allocator, t: TraceInput) ![]const u8 {
 
 /// `envelope` with its `trace` member set to `trace`; for a stored response replayed
 /// under a new request (contract section 6).
+/// `envelope` with `cost: {units, remaining}` (contract section 3); `remaining` only
+/// under a budget.
+fn withCost(arena: std.mem.Allocator, envelope: []const u8, units: u32, remaining: ?u32) ![]const u8 {
+    var v = try std.json.parseFromSliceLeaky(std.json.Value, arena, envelope, .{});
+    var cost: std.json.ObjectMap = .empty;
+    try cost.put(arena, "units", .{ .integer = units });
+    if (remaining) |left| try cost.put(arena, "remaining", .{ .integer = left });
+    try v.object.put(arena, "cost", .{ .object = cost });
+    return std.json.Stringify.valueAlloc(arena, v, .{});
+}
+
 fn retrace(arena: std.mem.Allocator, envelope: []const u8, trace: []const u8) ![]const u8 {
     var v = try std.json.parseFromSliceLeaky(std.json.Value, arena, envelope, .{});
     try v.object.put(arena, "trace", .{ .string = trace });
@@ -1386,6 +1471,7 @@ pub fn problemResponse(arena: std.mem.Allocator, trace: []const u8, p: Problem) 
         .path = p.path,
         .retryable = p.retryable,
         .next = p.next,
+        .retry_after = p.retry_after,
     }, .{ .emit_null_optional_fields = false }, w);
     try w.writeAll("}");
     return .{ .status = p.status, .body = aw.written() };
@@ -1889,4 +1975,86 @@ test "jobs: a gated job op starts its job once approved" {
     try testing.expectEqual(@as(usize, 1), try f.app.runJobs(testing.allocator));
     const done, _ = try f.call(arena, req);
     try testing.expectEqual(@as(u16, 200), done.status);
+}
+
+const budget_routes = [_]Route{
+    .{ .name = "test.priced", .call = test_routes.echo, .cost = 2 },
+    .{ .name = "test.priced_write", .call = test_routes.echo, .cost = 2, .idempotency_key_required = true },
+    .{ .name = "test.free", .call = test_routes.echo },
+};
+
+fn budgetCall(app: *const App, arena: std.mem.Allocator, req: Request) !struct { Response, std.json.ObjectMap } {
+    const res = app.handle(arena, req);
+    return .{ res, (try std.json.parseFromSliceLeaky(std.json.Value, arena, res.body, .{})).object };
+}
+
+fn costOf(env: std.json.ObjectMap) ![2]?i64 {
+    const c = (env.get("cost") orelse return error.NoCost).object;
+    return .{ c.get("units").?.integer, if (c.get("remaining")) |r| r.integer else null };
+}
+
+test "budgets: cost in the envelope, 429 budget_exceeded, per caller, per window" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try Store.open(":memory:");
+    defer store.close();
+    var sim: Sim = .init(1);
+
+    // Without a budget the units are reported, nothing is counted.
+    const free_app: App = .{ .io = sim.io(), .routes = &budget_routes, .store = &store };
+    _, const unlimited = try budgetCall(&free_app, arena, .{ .method = .POST, .path = "/op/test.priced", .body = "{}" });
+    try testing.expectEqual([2]?i64{ 2, null }, try costOf(unlimited));
+
+    const app: App = .{ .io = sim.io(), .routes = &budget_routes, .store = &store, .cost_budget = .{ .units = 5, .window_ns = std.time.ns_per_hour } };
+    const a: Request = .{ .method = .POST, .path = "/op/test.priced", .body = "{}", .caller = "10.0.0.1" };
+    _, const first = try budgetCall(&app, arena, a);
+    try testing.expectEqual([2]?i64{ 2, 3 }, try costOf(first));
+    _, const second = try budgetCall(&app, arena, a);
+    try testing.expectEqual([2]?i64{ 2, 1 }, try costOf(second));
+
+    sim.advance(10 * std.time.ns_per_min);
+    const refused, const over = try budgetCall(&app, arena, a);
+    try testing.expectEqual(@as(u16, 429), refused.status);
+    const err = over.get("error").?.object;
+    try testing.expectEqualStrings("budget_exceeded", err.get("code").?.string);
+    try testing.expect(err.get("retryable").?.bool);
+    try testing.expectEqual(@as(i64, 50 * 60), err.get("retry_after").?.integer);
+    try testing.expectEqual([2]?i64{ 0, 1 }, try costOf(over));
+    const trace = (try std.json.parseFromSliceLeaky(std.json.Value, arena, app.handle(arena, .{ .method = .GET, .path = try std.fmt.allocPrint(arena, "/_agent/trace/{s}", .{over.get("trace").?.string}) }).body, .{})).object;
+    try testing.expectEqualStrings("budget_exceeded", trace.get("decision").?.object.get("code").?.string);
+
+    // Ops without a cost are never refused nor priced; other callers have their own budget.
+    const free_res, const free = try budgetCall(&app, arena, .{ .method = .POST, .path = "/op/test.free", .body = "{}", .caller = "10.0.0.1" });
+    try testing.expectEqual(@as(u16, 200), free_res.status);
+    try testing.expect(free.get("cost") == null);
+    _, const other = try budgetCall(&app, arena, .{ .method = .POST, .path = "/op/test.priced", .body = "{}", .caller = "10.0.0.2" });
+    try testing.expectEqual([2]?i64{ 2, 3 }, try costOf(other));
+
+    // A new window starts once the old one ends.
+    sim.advance(51 * std.time.ns_per_min);
+    _, const renewed = try budgetCall(&app, arena, a);
+    try testing.expectEqual([2]?i64{ 2, 3 }, try costOf(renewed));
+
+    // Replays are free; plans and commits are charged.
+    const w: Request = .{ .method = .POST, .path = "/op/test.priced_write", .body = "{}", .idempotency_key = "k", .caller = "10.0.0.3" };
+    _, const live = try budgetCall(&app, arena, w);
+    try testing.expectEqual([2]?i64{ 2, 3 }, try costOf(live));
+    const again, const replayed = try budgetCall(&app, arena, w);
+    try testing.expect(again.replayed);
+    try testing.expectEqual([2]?i64{ 0, 3 }, try costOf(replayed));
+    var p = w;
+    p.query = "mode=plan";
+    p.idempotency_key = "k2";
+    _, const plan = try budgetCall(&app, arena, p);
+    try testing.expectEqual([2]?i64{ 2, 1 }, try costOf(plan));
+    const commit, const committed = try budgetCall(&app, arena, .{
+        .method = .POST,
+        .path = "/op/test.priced_write/commit",
+        .body = try std.fmt.allocPrint(arena, "{{\"commit_token\":\"{s}\"}}", .{plan.get("plan").?.object.get("commit_token").?.string}),
+        .idempotency_key = "k2",
+        .caller = "10.0.0.3",
+    });
+    try testing.expectEqual(@as(u16, 429), commit.status);
+    try testing.expectEqualStrings("budget_exceeded", committed.get("error").?.object.get("code").?.string);
 }

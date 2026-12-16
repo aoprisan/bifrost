@@ -41,6 +41,8 @@ const schema =
     \\CREATE INDEX IF NOT EXISTS jobs_by_key ON jobs (op, idem_key);
     \\CREATE INDEX IF NOT EXISTS jobs_by_token ON jobs (commit_token);
     \\CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs (status, created_ns);
+    \\CREATE TABLE IF NOT EXISTS budgets (
+    \\  caller TEXT PRIMARY KEY, window_start_ns INTEGER NOT NULL, used INTEGER NOT NULL) WITHOUT ROWID;
 ;
 
 const added_columns = [_][:0]const u8{
@@ -237,6 +239,23 @@ pub const Store = struct {
     pub fn remember(s: *Store, op: []const u8, key: []const u8, r: Remembered) Error!void {
         s.db.run("INSERT OR REPLACE INTO idempotency (op, idem_key, input_hash, status, response) VALUES (?, ?, ?, ?, ?)", .{
             op, key, r.input_hash, r.status, r.response,
+        }) catch return error.StoreFailed;
+    }
+
+    /// Cost units a caller spent in its current budget window.
+    pub const Usage = struct { window_start_ns: i64, used: i64 };
+
+    pub fn usage(s: *Store, caller: []const u8) Error!?Usage {
+        var st = s.db.prepare("SELECT window_start_ns, used FROM budgets WHERE caller = ?") catch return error.StoreFailed;
+        defer st.deinit();
+        st.bindAll(.{caller}) catch return error.StoreFailed;
+        if (!(st.step() catch return error.StoreFailed)) return null;
+        return .{ .window_start_ns = st.int(0), .used = st.int(1) };
+    }
+
+    pub fn saveUsage(s: *Store, caller: []const u8, u: Usage) Error!void {
+        s.db.run("INSERT OR REPLACE INTO budgets (caller, window_start_ns, used) VALUES (?, ?, ?)", .{
+            caller, u.window_start_ns, u.used,
         }) catch return error.StoreFailed;
     }
 };

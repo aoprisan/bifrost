@@ -46,7 +46,7 @@ pub fn handle(app: *const root.App, arena: std.mem.Allocator, req: root.Request,
     if (std.mem.eql(u8, method, "tools/list")) {
         return rpcResult(arena, id, try std.fmt.allocPrint(arena, "{{\"tools\":{s}}}", .{app.docs.mcp_tools}));
     }
-    if (std.mem.eql(u8, method, "tools/call")) return callTool(app, arena, id, params orelse return rpcError(arena, 200, id, -32602, "tools/call needs params"), trace);
+    if (std.mem.eql(u8, method, "tools/call")) return callTool(app, arena, id, params orelse return rpcError(arena, 200, id, -32602, "tools/call needs params"), trace, req.caller);
     return rpcError(arena, 200, id, -32601, "Method not found");
 }
 
@@ -109,7 +109,7 @@ fn initialize(app: *const root.App, arena: std.mem.Allocator, id: Value, params:
     return res;
 }
 
-fn callTool(app: *const root.App, arena: std.mem.Allocator, id: Value, params: std.json.ObjectMap, trace: []const u8) !root.Response {
+fn callTool(app: *const root.App, arena: std.mem.Allocator, id: Value, params: std.json.ObjectMap, trace: []const u8, caller: ?[]const u8) !root.Response {
     const name = switch (params.get("name") orelse .null) {
         .string => |n| n,
         else => return rpcError(arena, 200, id, -32602, "tools/call needs a string name"),
@@ -139,7 +139,7 @@ fn callTool(app: *const root.App, arena: std.mem.Allocator, id: Value, params: s
         }
     }
     const body = try std.json.Stringify.valueAlloc(arena, Value{ .object = args }, .{});
-    return toolResult(arena, id, try app.run(arena, r, .live, body, key, trace));
+    return toolResult(arena, id, try app.runAs(arena, r, .live, body, key, trace, caller));
 }
 
 /// Wrap an `/op` envelope as an MCP tool result: `data` as structured and text content
