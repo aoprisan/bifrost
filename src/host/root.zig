@@ -1168,6 +1168,8 @@ fn contractTraceJson(arena: std.mem.Allocator, t: TraceInput) ![]const u8 {
         "replayed"
     else if (code != null and std.mem.eql(u8, code.?, "approval_required"))
         "approval_required"
+    else if (code != null and std.mem.eql(u8, code.?, "job_started"))
+        "job_started"
     else if (ok) "ok" else "error";
     try w.objectField("outcome");
     try w.write(outcome);
@@ -1886,7 +1888,7 @@ test "jobs: 202 job_started, same URL on retry, response once run" {
     try testing.expectEqualStrings("ok", run_trace.get("decision").?.object.get("outcome").?.string);
     try testing.expectEqual(@as(usize, 1), run_trace.get("effects").?.array.items.len);
     const start_trace = try f.get(arena, try std.fmt.allocPrint(arena, "/_agent/trace/{s}", .{env.get("trace").?.string}));
-    try testing.expectEqualStrings("job_started", start_trace.get("decision").?.object.get("code").?.string);
+    try testing.expectEqualStrings("job_started", start_trace.get("decision").?.object.get("outcome").?.string);
 
     const final, const final_env = try f.call(arena, req);
     try testing.expectEqual(@as(u16, 200), final.status);

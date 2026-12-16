@@ -491,6 +491,59 @@
           ]
         }
       ]
+    },
+    {
+      "name": "invoice.totals",
+      "doc": "Count a customer's invoices and sum their totals. Runs as a job: poll the job URL for the result.",
+      "effects": [
+        "read"
+      ],
+      "idempotency": "none",
+      "job": true,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "customer_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "customer_id"
+        ],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "customer_id": {
+            "type": "string"
+          },
+          "invoices": {
+            "type": "integer"
+          },
+          "total_cents": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "customer_id",
+          "invoices",
+          "total_cents"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        {
+          "code": "customer_not_found",
+          "title": "Customer not found",
+          "next": [
+            {
+              "op": "customer.search",
+              "why": "find the id by name or VAT code"
+            }
+          ]
+        }
+      ]
     }
   ]
 }
