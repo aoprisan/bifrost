@@ -331,6 +331,8 @@ pub fn run(init: std.process.Init, comptime ops: anytype, options: host.ServeOpt
 /// drive an app through `host.App.handle` without a socket.
 pub fn routes(comptime ops: anytype) [ops.len]host.Route {
     comptime {
+        // Pairwise name checks and string compares grow with ops.len squared.
+        @setEvalBranchQuota(10_000 + ops.len * ops.len * 2_000);
         var table: [ops.len]host.Route = undefined;
         for (ops, 0..) |entry, i| {
             const O = contract.opOf(entry);
