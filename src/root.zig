@@ -280,8 +280,8 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, comptime ops: anytype, options:
 /// The app's entry point: `pub fn main(init: std.process.Init) !void { return bf.run(init, ops.all, .{...}); }`.
 /// Subcommands (first argument):
 /// - none or `serve`: serve HTTP (see `serve`).
-/// - `contract`: print `{"ops":[descriptor...]}` (the `/_agent/ops` document) and exit;
-///   input for `bifrost contract diff`.
+/// - `contract`: print `{"ops":[descriptor...]}` (the `/_agent/ops` descriptors, each
+///   with the op's `breaking` text) and exit; input for `bifrost contract diff`.
 /// - `agents-md [--write FILE]`: print the generated AGENTS.md section, or splice it into
 ///   FILE between the `bifrost:begin`/`bifrost:end` markers (appending if absent).
 pub fn run(init: std.process.Init, comptime ops: anytype, options: host.ServeOptions) !void {
@@ -290,7 +290,7 @@ pub fn run(init: std.process.Init, comptime ops: anytype, options: host.ServeOpt
     const out = std.Io.File.stdout();
     if (std.mem.eql(u8, cmd, "serve")) return serve(init.io, init.gpa, ops, options);
     if (std.mem.eql(u8, cmd, "contract")) {
-        return out.writeStreamingAll(init.io, comptime "{\"ops\":[" ++ contract.joinedDescriptors(ops) ++ "]}\n");
+        return out.writeStreamingAll(init.io, comptime contract.contractDoc(ops) ++ "\n");
     }
     if (std.mem.eql(u8, cmd, "agents-md")) {
         const arena = init.arena.allocator();
@@ -826,9 +826,9 @@ test "contract: per-op documents are valid JSON with the declared facts" {
     try expectEqualStrings("none", d.get("idempotency").?.string);
     const err0 = d.get("errors").?.array.items[0].object;
     try expectEqualStrings("name_too_long", err0.get("code").?.string);
-    try expectEqualStrings("/name", err0.get("path").?.string);
+    try std.testing.expect(err0.get("path") == null);
+    try std.testing.expect(d.get("input_schema").?.object.get("additionalProperties").?.bool == false);
     try expectEqualStrings("greet.shorten", err0.get("next").?.array.items[0].object.get("op").?.string);
-    try std.testing.expect(d.get("http").?.object.get("commit") == null);
 
     const keyed = (try expectJson(arena, comptime contract.mcpTool(counter_app.Bump))).object;
     const req = keyed.get("inputSchema").?.object.get("required").?.array.items;
@@ -863,7 +863,7 @@ test "contract.build: OpenAPI, agent card, llms.txt and MCP tools" {
     try expectEqual(@as(usize, 2), card.get("skills").?.array.items.len);
     try expectEqualStrings("http://x", card.get("url").?.string);
     try expectEqual(@as(usize, 2), (try expectJson(arena, docs.mcp_tools)).array.items.len);
-    try expectEqual(@as(usize, 2), (try expectJson(arena, docs.ops_index)).object.get("ops").?.array.items.len);
+    try expectEqual(@as(usize, 2), (try expectJson(arena, docs.ops_index)).array.items.len);
     try std.testing.expect(std.mem.indexOf(u8, docs.llms, "- [counter.bump](/_agent/ops/counter.bump): Add one to a counter.\n") != null);
 }
 

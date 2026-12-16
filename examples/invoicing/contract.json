@@ -7,7 +7,7 @@
         "write"
       ],
       "idempotency": "key_required",
-      "input": {
+      "input_schema": {
         "type": "object",
         "properties": {
           "name": {
@@ -37,7 +37,7 @@
         ],
         "additionalProperties": false
       },
-      "output": {
+      "output_schema": {
         "type": "object",
         "properties": {
           "customer_id": {
@@ -49,19 +49,7 @@
         ],
         "additionalProperties": false
       },
-      "errors": [],
-      "http": {
-        "call": "POST /op/customer.create",
-        "plan": "POST /op/customer.create?mode=plan",
-        "commit": "POST /op/customer.create/commit",
-        "headers": {
-          "Idempotency-Key": "required"
-        }
-      },
-      "mcp": {
-        "tool": "customer.create",
-        "key_argument": "idempotency_key"
-      }
+      "errors": []
     },
     {
       "name": "customer.search",
@@ -70,7 +58,7 @@
         "read"
       ],
       "idempotency": "none",
-      "input": {
+      "input_schema": {
         "type": "object",
         "properties": {
           "query": {
@@ -82,7 +70,7 @@
         ],
         "additionalProperties": false
       },
-      "output": {
+      "output_schema": {
         "type": "object",
         "properties": {
           "customers": {
@@ -137,14 +125,7 @@
         ],
         "additionalProperties": false
       },
-      "errors": [],
-      "http": {
-        "call": "POST /op/customer.search",
-        "plan": "POST /op/customer.search?mode=plan"
-      },
-      "mcp": {
-        "tool": "customer.search"
-      }
+      "errors": []
     },
     {
       "name": "invoice.create",
@@ -153,7 +134,7 @@
         "write"
       ],
       "idempotency": "key_required",
-      "input": {
+      "input_schema": {
         "type": "object",
         "properties": {
           "customer_id": {
@@ -193,7 +174,7 @@
         ],
         "additionalProperties": false
       },
-      "output": {
+      "output_schema": {
         "type": "object",
         "properties": {
           "invoice_id": {
@@ -212,10 +193,7 @@
       "errors": [
         {
           "code": "customer_not_found",
-          "type": "urn:op:invoice.create:customer_not_found",
           "title": "Customer not found",
-          "status": 422,
-          "path": "/customer_id",
           "next": [
             {
               "op": "customer.search",
@@ -225,10 +203,7 @@
         },
         {
           "code": "currency_mismatch",
-          "type": "urn:op:invoice.create:currency_mismatch",
           "title": "Currency mismatch",
-          "status": 422,
-          "path": "/currency",
           "next": [
             {
               "op": "customer.search",
@@ -236,19 +211,7 @@
             }
           ]
         }
-      ],
-      "http": {
-        "call": "POST /op/invoice.create",
-        "plan": "POST /op/invoice.create?mode=plan",
-        "commit": "POST /op/invoice.create/commit",
-        "headers": {
-          "Idempotency-Key": "required"
-        }
-      },
-      "mcp": {
-        "tool": "invoice.create",
-        "key_argument": "idempotency_key"
-      }
+      ]
     }
   ]
 }

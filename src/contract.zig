@@ -65,37 +65,43 @@ fn errorsJson(comptime O: type) []const u8 {
     comptime {
         var out: []const u8 = "[";
         for (errorNames(O), 0..) |n, i| {
-            const code = host.errorCode(n);
             var next: []const u8 = "[";
             for (O.hints(n), 0..) |h, j| next = next ++ (if (j > 0) "," else "") ++
                 "{\"op\":" ++ str(h.op) ++ ",\"why\":" ++ str(h.why) ++ "}";
             next = next ++ "]";
-            out = out ++ (if (i > 0) "," else "") ++ "{\"code\":\"" ++ code ++ "\",\"type\":\"urn:op:" ++ O.name ++ ":" ++ code ++
-                "\",\"title\":" ++ str(host.errorTitle(n)) ++ ",\"status\":422" ++
-                (if (O.errorPath(n)) |p| ",\"path\":" ++ str(p) else "") ++ ",\"next\":" ++ next ++ "}";
+            out = out ++ (if (i > 0) "," else "") ++ "{\"code\":\"" ++ host.errorCode(n) ++
+                "\",\"title\":" ++ str(host.errorTitle(n)) ++ ",\"next\":" ++ next ++ "}";
         }
         return out ++ "]";
     }
 }
 
-/// The op descriptor served at `/_agent/ops/{name}`.
-pub fn descriptor(comptime O: type) []const u8 {
+/// The descriptor's members without the closing brace (`descriptor` and `contractEntry`
+/// close it differently).
+fn descriptorOpen(comptime O: type) []const u8 {
     comptime {
-        const keyed = O.idempotency_mode == .key_required;
         return "{\"name\":" ++ str(O.name) ++
             ",\"doc\":" ++ str(O.doc) ++
             ",\"effects\":" ++ effectsJson(O) ++
             ",\"idempotency\":\"" ++ @tagName(O.idempotency_mode) ++ "\"" ++
             (if (O.cost) |c| std.fmt.comptimePrint(",\"cost\":{d}", .{c}) else "") ++
-            (if (O.breaking) |b| ",\"breaking\":" ++ str(b) else "") ++
-            ",\"input\":" ++ O.input_schema ++
-            ",\"output\":" ++ O.output_schema ++
-            ",\"errors\":" ++ errorsJson(O) ++
-            ",\"http\":{\"call\":\"POST /op/" ++ O.name ++ "\",\"plan\":\"POST /op/" ++ O.name ++ "?mode=plan\"" ++
-            (if (keyed) ",\"commit\":\"POST /op/" ++ O.name ++ "/commit\",\"headers\":{\"Idempotency-Key\":\"required\"}" else "") ++ "}" ++
-            ",\"mcp\":{\"tool\":" ++ str(O.name) ++ (if (keyed) ",\"key_argument\":\"" ++ mcp_key_argument ++ "\"" else "") ++ "}" ++
-            "}";
+            ",\"input_schema\":" ++ O.input_schema ++
+            ",\"output_schema\":" ++ O.output_schema ++
+            ",\"errors\":" ++ errorsJson(O);
     }
+}
+
+/// The op descriptor served at `/_agent/ops/{name}` (contract schema
+/// `op-descriptor.schema.json`, a closed object): name, doc, effects, idempotency,
+/// cost, input_schema, output_schema, errors `{code,title,next}`.
+pub fn descriptor(comptime O: type) []const u8 {
+    return comptime descriptorOpen(O) ++ "}";
+}
+
+/// One entry of the `<app> contract` snapshot: the descriptor plus the op's
+/// `breaking` text, which `bifrost contract diff` reads to accept a breaking change.
+pub fn contractEntry(comptime O: type) []const u8 {
+    return comptime descriptorOpen(O) ++ (if (O.breaking) |b| ",\"breaking\":" ++ str(b) else "") ++ "}";
 }
 
 /// The MCP tool for `O` (`tools/list`). Ops that need an Idempotency-Key take it as the
@@ -177,9 +183,9 @@ fn joined(comptime ops: anytype, comptime f: fn (type) []const u8, comptime sep:
     }
 }
 
-/// Descriptors joined with commas (the inside of `/_agent/ops`'s array).
-pub fn joinedDescriptors(comptime ops: anytype) []const u8 {
-    return comptime joined(ops, descriptor, ",");
+/// The `<app> contract` document: `{"ops":[contractEntry...]}`.
+pub fn contractDoc(comptime ops: anytype) []const u8 {
+    return comptime "{\"ops\":[" ++ joined(ops, contractEntry, ",") ++ "]}";
 }
 
 fn agentsMdRow(comptime O: type) []const u8 {
@@ -290,7 +296,7 @@ const components =
 /// All discovery documents for `ops`. Per-op parts are comptime; `info` is spliced in
 /// once. Allocated with `gpa` for the life of the server.
 pub fn build(gpa: std.mem.Allocator, comptime ops: anytype, info: host.Info, descs: []const host.Descriptor) !host.Docs {
-    const ops_index = comptime "{\"ops\":[" ++ joined(ops, descriptor, ",") ++ "]}";
+    const ops_index = comptime "[" ++ joined(ops, descriptor, ",") ++ "]";
     const mcp_tools = comptime "[" ++ joined(ops, mcpTool, ",") ++ "]";
     const paths = comptime joined(ops, openapiPaths, ",");
     const skills = comptime joined(ops, skill, ",");
