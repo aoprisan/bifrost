@@ -32,6 +32,8 @@ pub fn handle(ctx: *bf.Ctx, in: Op.Input) Op.Result {
             invoices += 1;
             total += i.total_cents;
         }
+        // Callers polling the job see how many invoices were counted so far.
+        ctx.progress(invoices, null, "invoices counted");
         cursor = p.next_cursor orelse break;
     }
     return .{ .customer_id = in.customer_id, .invoices = invoices, .total_cents = total };

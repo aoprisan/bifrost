@@ -292,6 +292,15 @@ pub const Ctx = struct {
         try ctx.tx.delete(comptime tableOf(T), id);
     }
 
+    /// Report how far a job op got: `done` of `total` (null when unknown) units of
+    /// work, with a short `message` for the caller. Callers polling the job's URL, or
+    /// following its event stream, see it at once as the job document's `progress`
+    /// (contract 2.1). Outside a job run (plan mode, a test call, a replay) it does
+    /// nothing, so handlers call it unconditionally. Needs no effect.
+    pub fn progress(ctx: *Ctx, done: u64, total: ?u64, message: []const u8) void {
+        ctx.tx.progress(.{ .done = done, .total = total, .message = message });
+    }
+
     /// Call outside service `E` (declared with `bf.external`). Needs `.external`. In
     /// `.plan` mode nothing is called and `E.planned(request)` comes back; on trace
     /// replay, the recorded response. The call and its response are recorded in the
