@@ -3,7 +3,8 @@
 //!   bifrost check [--json] [--root DIR]   build, zig fmt --check, op-file lints
 //!   bifrost test  [--json] [--root DIR] [--sim [--seed S] [--seeds N]]
 //!                                         zig build test, failures as JSON lines
-//!   bifrost new op <name> [--app DIR]     scaffold an op, its tests and a fixture
+//!   bifrost new op <name> [--app DIR] [--http "METHOD /path"]
+//!                                         scaffold an op, its tests and a fixture
 //!   bifrost contract diff <old> <new> [--allow-removal]
 //!                                         classify contract changes; 1 if unacknowledged breaking
 //!
@@ -25,8 +26,11 @@ pub const usage =
     \\                                 zig build test; failures and a summary. Tests run
     \\                                 on a simulated Io; --sim reruns them on N seeds
     \\                                 from S (default 8 from 1)
-    \\  new op <name> [--app DIR]      scaffold ops/<name>.zig, its tests and fixture;
-    \\                                 DIR holds ops.zig (found below . by default)
+    \\  new op <name> [--app DIR] [--http "METHOD /path"]
+    \\                                 scaffold ops/<name>.zig, its tests and fixture;
+    \\                                 DIR holds ops.zig (found below . by default);
+    \\                                 --http also binds a REST route, e.g.
+    \\                                 "GET /things/{thing_id}"
     \\  contract diff <old> <new> [--allow-removal]
     \\                                 compare two `<app> contract` outputs; JSON lines;
     \\                                 exit 1 on a breaking change not marked `.breaking`
@@ -87,10 +91,17 @@ pub fn main(init: std.process.Init) !void {
         }
         if (std.mem.eql(u8, cmd, "new") and rest_plain.len >= 2 and std.mem.eql(u8, rest_plain[0], "op")) {
             var app: ?[]const u8 = null;
-            if (rest_plain.len == 4 and std.mem.eql(u8, rest_plain[2], "--app")) {
-                app = rest_plain[3];
-            } else if (rest_plain.len != 2) break :blk usageExit(io);
-            break :blk try newOp(io, arena, rest_plain[1], app);
+            var http: ?[]const u8 = null;
+            var i: usize = 2;
+            while (i < rest_plain.len) : (i += 2) {
+                if (i + 1 >= rest_plain.len) break :blk usageExit(io);
+                if (std.mem.eql(u8, rest_plain[i], "--app")) {
+                    app = rest_plain[i + 1];
+                } else if (std.mem.eql(u8, rest_plain[i], "--http")) {
+                    http = rest_plain[i + 1];
+                } else break :blk usageExit(io);
+            }
+            break :blk try newOp(io, arena, rest_plain[1], app, http);
         }
         if (std.mem.eql(u8, cmd, "contract") and rest_plain.len >= 3 and std.mem.eql(u8, rest_plain[0], "diff")) {
             var opts: contract_diff.Options = .{};
@@ -195,8 +206,12 @@ pub fn check(io: Io, arena: std.mem.Allocator, c: Common) !u8 {
 }
 
 /// `bifrost new op`: write the op file and fixture, register the import.
-pub fn newOp(io: Io, arena: std.mem.Allocator, name: []const u8, app_arg: ?[]const u8) !u8 {
+pub fn newOp(io: Io, arena: std.mem.Allocator, name: []const u8, app_arg: ?[]const u8, http_arg: ?[]const u8) !u8 {
     const err = Io.File.stderr();
+    const http: ?newop.Http = if (http_arg) |spec| (try newop.parseHttp(arena, spec)) orelse {
+        try err.writeStreamingAll(io, try std.fmt.allocPrint(arena, "bifrost: --http \"{s}\" is not \"METHOD /path\" (GET, POST, PUT, PATCH or DELETE; {{param}} segments in lowercase)\n", .{spec}));
+        return 1;
+    } else null;
     if (!newop.validName(name)) {
         try err.writeStreamingAll(io, try std.fmt.allocPrint(arena, "bifrost: \"{s}\" is not a dotted lowercase op name such as invoice.void (rule op-name)\n", .{name}));
         return 1;
@@ -230,8 +245,8 @@ pub fn newOp(io: Io, arena: std.mem.Allocator, name: []const u8, app_arg: ?[]con
 
     try cwd.createDirPath(io, try std.fs.path.join(arena, &.{ app, "ops" }));
     try cwd.createDirPath(io, try std.fs.path.join(arena, &.{ app, "fixtures" }));
-    try cwd.writeFile(io, .{ .sub_path = op_path, .data = try newop.opSource(arena, name, file_stem) });
-    try cwd.writeFile(io, .{ .sub_path = fixture_path, .data = try newop.fixtureSource(arena, name) });
+    try cwd.writeFile(io, .{ .sub_path = op_path, .data = try newop.opSource(arena, name, file_stem, http) });
+    try cwd.writeFile(io, .{ .sub_path = fixture_path, .data = try newop.fixtureSource(arena, name, http) });
     try cwd.writeFile(io, .{ .sub_path = registry, .data = updated });
 
     try Io.File.stdout().writeStreamingAll(io, try std.fmt.allocPrint(arena,

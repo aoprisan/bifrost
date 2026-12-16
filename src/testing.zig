@@ -53,6 +53,43 @@ pub const Reply = struct {
     }
 };
 
+pub const RequestOptions = struct {
+    /// The request body (JSON), if any.
+    body: []const u8 = "",
+    /// The Idempotency-Key header.
+    key: ?[]const u8 = null,
+};
+
+/// One answer of `Harness.request` (a REST route answers in plain HTTP, not the
+/// envelope).
+pub const RestReply = struct {
+    status: u16,
+    body: []const u8,
+    content_type: []const u8,
+    headers: []const host.Header,
+    replayed: bool,
+    arena: std.mem.Allocator,
+
+    /// The value of response header `name` (case-insensitive), or null.
+    pub fn header(r: RestReply, name: []const u8) ?[]const u8 {
+        for (r.headers) |h| if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
+        return null;
+    }
+
+    /// The body parsed as JSON (null for an empty body).
+    pub fn json(r: RestReply) !?std.json.Value {
+        if (r.body.len == 0) return null;
+        return try std.json.parseFromSliceLeaky(std.json.Value, r.arena, r.body, .{});
+    }
+
+    /// The problem's `code` for an `application/problem+json` answer, else null.
+    pub fn errorCode(r: RestReply) !?[]const u8 {
+        if (!std.mem.eql(u8, r.content_type, "application/problem+json")) return null;
+        const v = (try r.json()) orelse return null;
+        return if (v.object.get("code")) |c| c.string else null;
+    }
+};
+
 /// A test app serving `ops` (same tuple as `bifrost.serve`) on a private in-memory
 /// store. All replies live until `deinit`.
 pub fn Harness(comptime ops: anytype) type {
@@ -147,6 +184,23 @@ pub fn Harness(comptime ops: anytype) type {
             const path = try std.fmt.allocPrint(h.arena(), "/op/{s}", .{name});
             const query = if (opts.mode == .plan) "mode=plan" else "";
             return h.send(path, query, body, opts.key);
+        }
+
+        /// Send a plain HTTP request to the app's REST routes (`.http` bindings) or any
+        /// other path: `h.request(.GET, "/invoices/inv_1?fields=status", .{})`. The path
+        /// may carry a query after `?`. Returns the status, headers and body as sent.
+        pub fn request(h: *Self, method: host.Request.Method, target: []const u8, opts: RequestOptions) !RestReply {
+            const q = std.mem.indexOfScalar(u8, target, '?');
+            const app = h.hostApp();
+            const res = app.handle(h.arena(), .{
+                .method = method,
+                .path = if (q) |i| target[0..i] else target,
+                .query = if (q) |i| target[i + 1 ..] else "",
+                .body = opts.body,
+                .idempotency_key = opts.key,
+                .caller = h.caller,
+            });
+            return .{ .status = res.status, .body = res.body, .content_type = res.content_type, .headers = res.headers, .replayed = res.replayed, .arena = h.arena() };
         }
 
         /// Commit a plan reply made with `key`.
@@ -272,14 +326,14 @@ pub fn Harness(comptime ops: anytype) type {
 
         /// `GET path` (discovery documents and traces).
         pub fn get(h: *Self, path: []const u8) !Reply {
-            return h.request(.GET, path, "", "", null);
+            return h.envelopeRequest(.GET, path, "", "", null);
         }
 
         fn send(h: *Self, path: []const u8, query: []const u8, body: []const u8, key: ?[]const u8) !Reply {
-            return h.request(.POST, path, query, body, key);
+            return h.envelopeRequest(.POST, path, query, body, key);
         }
 
-        fn request(h: *Self, method: @FieldType(host.Request, "method"), path: []const u8, query: []const u8, body: []const u8, key: ?[]const u8) !Reply {
+        fn envelopeRequest(h: *Self, method: @FieldType(host.Request, "method"), path: []const u8, query: []const u8, body: []const u8, key: ?[]const u8) !Reply {
             const app = h.hostApp();
             const res = app.handle(h.arena(), .{ .method = method, .path = path, .query = query, .body = body, .idempotency_key = key, .caller = h.caller });
             const v = try std.json.parseFromSliceLeaky(std.json.Value, h.arena(), res.body, .{});
