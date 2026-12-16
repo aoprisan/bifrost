@@ -425,6 +425,21 @@ pub const Ctx = struct {
         return ctx.tx.issueCredential(subject);
     }
 
+    /// A random code of `len` characters from `alphabet` (at most 64 characters, each
+    /// drawn from a secure random byte): `ctx.randomCode(8, "ABCDEFGHJKLMNPQRSTUVWXYZ23456789")`.
+    /// For values a caller must not guess; replay draws the same. Needs `.write`.
+    pub fn randomCode(ctx: *Ctx, comptime len: usize, comptime alphabet: []const u8) FrameworkError![]const u8 {
+        comptime if (len == 0 or len > 64 or alphabet.len < 2 or alphabet.len > 256) @compileError("bifrost: randomCode takes 1 to 64 characters from 2 to 256 symbols");
+        try ctx.need(.write);
+        const hex = try ctx.tx.randomBytes(len);
+        const out = try ctx.arena.alloc(u8, len);
+        for (out, 0..) |*c, i| {
+            const b = std.fmt.parseInt(u8, hex[2 * i .. 2 * i + 2], 16) catch 0;
+            c.* = alphabet[b % alphabet.len];
+        }
+        return out;
+    }
+
     /// Revoke every credential issued for `subject`. Needs `.write`.
     pub fn revokeCredentials(ctx: *Ctx, subject: []const u8) FrameworkError!void {
         try ctx.need(.write);
@@ -622,11 +637,19 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, comptime ops: anytype, options:
 ///   per line, from the database (a running job's `progress` is only served over HTTP,
 ///   by the process running it). `jobs cancel ID` cancels a queued job. Jobs themselves
 ///   run in `serve`.
-/// - `call NAME [JSON] [--key KEY] [--as SUBJECT]`: run one op on the database and
-///   print its envelope (loading data from a shell; see `callCommand`).
+/// - `call NAME [JSON | @FILE] [--key KEY] [--as SUBJECT]`: run one op (or admin op,
+///   `runWith`) on the database and print its envelope (see `callCommand`).
 /// - `agents-md [--write FILE]`: print the generated AGENTS.md section, or splice it into
 ///   FILE between the `bifrost:begin`/`bifrost:end` markers (appending if absent).
 pub fn run(init: std.process.Init, comptime ops: anytype, options: host.ServeOptions) !void {
+    return runWith(init, ops, .{}, options);
+}
+
+/// `run`, with `admin_ops`: ops (same `.{ OpType, handlerFn }` shape) that only
+/// `<app> call` runs, on the server's database, from a shell. They are not served
+/// over HTTP or MCP and appear in no discovery document: for work an operator does
+/// (loading demo data, repairs), which no caller should be able to reach.
+pub fn runWith(init: std.process.Init, comptime ops: anytype, comptime admin_ops: anytype, options: host.ServeOptions) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const cmd: []const u8 = if (args.len > 1) args[1] else "serve";
     const out = std.Io.File.stdout();
@@ -646,7 +669,7 @@ pub fn run(init: std.process.Init, comptime ops: anytype, options: host.ServeOpt
     if (std.mem.eql(u8, cmd, "contract")) {
         return out.writeStreamingAll(init.io, comptime contract.contractDoc(ops) ++ "\n");
     }
-    if (std.mem.eql(u8, cmd, "call")) return callCommand(init, ops, options, args[2..]);
+    if (std.mem.eql(u8, cmd, "call")) return callCommand(init, ops ++ admin_ops, options, args[2..]);
     if (std.mem.eql(u8, cmd, "approvals")) return approvalsCommand(init, ops, options, args[2..]);
     if (std.mem.eql(u8, cmd, "jobs")) return jobsCommand(init, ops, options, args[2..]);
     if (std.mem.eql(u8, cmd, "agents-md")) {
@@ -667,14 +690,14 @@ pub fn run(init: std.process.Init, comptime ops: anytype, options: host.ServeOpt
     std.process.exit(2);
 }
 
-/// `<app> call NAME [JSON] [--key KEY] [--as SUBJECT]`: run op NAME once on the app's
+/// `<app> call NAME [JSON | @FILE] [--key KEY] [--as SUBJECT]`: run op NAME once on the app's
 /// database, outside the server, and print its envelope (exit 1 when it fails). For
 /// loading data and one-off jobs from a shell: what it does is traced as any call.
 /// `--as` runs it as that caller, for ops with `.auth`. Run it while the server is
 /// stopped, or accept that the server's live channel will not hear its notices.
 fn callCommand(init: std.process.Init, comptime ops: anytype, options: host.ServeOptions, args: []const [:0]const u8) !void {
     const arena = init.arena.allocator();
-    const usage = "usage: <app> call NAME [JSON] [--key KEY] [--as SUBJECT]\n";
+    const usage = "usage: <app> call NAME [JSON | @FILE] [--key KEY] [--as SUBJECT]\n";
     if (args.len == 0) {
         try std.Io.File.stderr().writeStreamingAll(init.io, usage);
         std.process.exit(2);
@@ -689,7 +712,10 @@ fn callCommand(init: std.process.Init, comptime ops: anytype, options: host.Serv
             if (a[2] == 'k') key = args[i + 1] else subject = args[i + 1];
             i += 1;
         } else if (i == 1) {
-            body = a;
+            body = if (a.len > 1 and a[0] == '@')
+                try std.Io.Dir.cwd().readFileAlloc(init.io, a[1..], arena, .limited(64 << 20))
+            else
+                a;
         } else {
             try std.Io.File.stderr().writeStreamingAll(init.io, usage);
             std.process.exit(2);

@@ -728,6 +728,10 @@ pub const ExternalCall = struct {
 
 /// The outside-call name under which `Tx.issueCredential` is recorded.
 pub const credential_service = "credential.issue";
+const zeros = "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+
+/// The call `Tx.randomBytes` records.
+pub const random_service = "random.bytes";
 
 /// A message for the live channel (`Tx.notify`).
 pub const Notice = struct { to: ?[]const u8, message: []const u8 };
@@ -846,6 +850,36 @@ pub const Tx = struct {
         };
         try tx.calls.append(tx.arena, .{ .service = credential_service, .request = request, .response = try std.json.Stringify.valueAlloc(tx.arena, token, .{}) });
         return token;
+    }
+
+    /// `n` (at most 64) secure random bytes, as `2n` lowercase hex digits: for values a
+    /// caller must not guess (a friend code, an invitation), where derived ids would be
+    /// predictable. Recorded as the call `random.bytes`, so replay gets the same bytes;
+    /// a plan gets zeros.
+    pub fn randomBytes(tx: *Tx, n: usize) (Error || error{ExternalFailed})![]const u8 {
+        if (n == 0 or n > 64) return error.ExternalFailed;
+        const request = try std.fmt.allocPrint(tx.arena, "{{\"n\":{d}}}", .{n});
+        const at = tx.calls.items.len;
+        const hex: []const u8 = switch (tx.mode) {
+            .plan => try tx.arena.dupe(u8, zeros[0 .. n + n]),
+            .live => if (tx.recorded_externals) |recorded| blk: {
+                if (at >= recorded.len or !std.mem.eql(u8, recorded[at].service, random_service)) return error.ExternalFailed;
+                break :blk std.json.parseFromSliceLeaky([]const u8, tx.arena, recorded[at].response, .{ .allocate = .alloc_always }) catch return error.ExternalFailed;
+            } else blk: {
+                const io = tx.io orelse return error.ExternalFailed;
+                var raw: [64]u8 = undefined;
+                io.randomSecure(raw[0..n]) catch io.random(raw[0..n]);
+                const out = try tx.arena.alloc(u8, 2 * n);
+                const digits = "0123456789abcdef";
+                for (raw[0..n], 0..) |b, i| {
+                    out[2 * i] = digits[b >> 4];
+                    out[2 * i + 1] = digits[b & 15];
+                }
+                break :blk out;
+            },
+        };
+        try tx.calls.append(tx.arena, .{ .service = random_service, .request = request, .response = try std.json.Stringify.valueAlloc(tx.arena, hex, .{}) });
+        return hex;
     }
 
     /// Revoke every token of `subject` (applied in live mode). Shown as the effect
