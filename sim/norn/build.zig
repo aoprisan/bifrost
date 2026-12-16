@@ -9,14 +9,17 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const bifrost = b.dependency("bifrost", .{ .target = target, .optimize = optimize });
     const norn = b.dependency("norn", .{ .target = target, .optimize = optimize });
-    const tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("orders.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "bifrost", .module = bifrost.module("bifrost") },
-            .{ .name = "norn", .module = norn.module("norn") },
-        },
-    }) });
-    b.step("test", "Run bifrost under norn").dependOn(&b.addRunArtifact(tests).step);
+    const step = b.step("test", "Run bifrost under norn");
+    for ([_][]const u8{ "orders.zig", "quotes.zig" }) |file| {
+        const tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path(file),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "bifrost", .module = bifrost.module("bifrost") },
+                .{ .name = "norn", .module = norn.module("norn") },
+            },
+        }) });
+        step.dependOn(&b.addRunArtifact(tests).step);
+    }
 }

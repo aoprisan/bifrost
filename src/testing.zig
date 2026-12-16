@@ -134,6 +134,14 @@ pub fn Harness(comptime ops: anytype) type {
         stubs: std.ArrayList(Stub) = .empty,
         /// Every outside call that reached a stub, in order (plan mode calls none).
         external_calls: std.ArrayList(ExternalCall) = .empty,
+        /// The live channel as `serve` would run it (`ServeOptions.live`), for
+        /// `connect`; set before the first `connect`.
+        live: ?host.live.Options = null,
+        /// `ServeOptions.trace` and `not_found`, as `serve` applies them.
+        trace_mode: host.TraceMode = .all,
+        not_found: host.NotFound = .agent,
+        hub: ?*host.live.Hub = null,
+        clients: std.ArrayList(*host.live.Outbox) = .empty,
 
         const Stub = struct { name: []const u8, call: *const fn (std.mem.Allocator, []const u8) anyerror![]const u8 };
         pub const ExternalCall = struct { service: []const u8, request: []const u8, key: []const u8 };
@@ -172,8 +180,74 @@ pub fn Harness(comptime ops: anytype) type {
                 .cost_budget = h.cost_budget,
                 .externals = .{ .ctx = h, .call = callStub },
                 .context_headers = h.context_headers,
+                .live = h.live,
+                .hub = h.hub,
+                .trace = h.trace_mode,
+                .not_found = h.not_found,
             };
         }
+
+        /// Writes as an app task makes them (`Task.feed`), on this Harness's store and
+        /// clock; `publish` reaches clients from `connect`.
+        pub fn feed(h: *Self) root.Feed {
+            return .{ .host = .{ .io = h.io(), .gpa = h.arena_state.child_allocator, .store = &h.store, .hub = h.hub } };
+        }
+
+        /// A connection on the live channel (`live` must be set): `on_connect` runs
+        /// with `query` (`"symbols=AAPL"`), `send` runs commands, `messages` takes what
+        /// it was sent.
+        pub fn connect(h: *Self, query: []const u8) !LiveClient {
+            const l = h.live orelse return error.NoLiveChannel;
+            const gpa = h.arena_state.child_allocator;
+            if (h.hub == null) {
+                const hub = try h.arena().create(host.live.Hub);
+                hub.* = .init(h.io(), gpa, l);
+                h.hub = hub;
+            }
+            const box = try h.arena().create(host.live.Outbox);
+            box.* = .{ .io = h.io(), .gpa = gpa };
+            try h.clients.append(h.arena(), box);
+            const conn = try h.hub.?.join("", box.sink());
+            const app = h.hostApp();
+            app.liveOpened(gpa, conn, "", query);
+            return .{ .h = h, .box = box, .conn = conn };
+        }
+
+        /// A test's live-channel connection (`connect`).
+        pub const LiveClient = struct {
+            h: *Self,
+            box: *host.live.Outbox,
+            conn: *host.live.Hub.Conn,
+
+            /// Send a text frame (a command, `{"op": ...}`).
+            pub fn send(c: LiveClient, frame: []const u8) void {
+                const app = c.h.hostApp();
+                app.liveCommand(c.h.arena_state.child_allocator, c.conn, "", frame);
+            }
+
+            /// The messages sent to this connection since the last call, parsed.
+            pub fn messages(c: LiveClient) ![]const std.json.Value {
+                const got = c.box.take();
+                const gpa = c.h.arena_state.child_allocator;
+                defer {
+                    for (got) |m| gpa.free(m);
+                    gpa.free(got);
+                }
+                const out = try c.h.arena().alloc(std.json.Value, got.len);
+                for (got, out) |m, *v| v.* = try std.json.parseFromSliceLeaky(std.json.Value, c.h.arena(), try c.h.arena().dupe(u8, m), .{});
+                return out;
+            }
+
+            /// The close code the server sent (1009 for a frame over `max_message`), or 0.
+            pub fn closeCode(c: LiveClient) u16 {
+                return c.box.close_code.load(.acquire);
+            }
+
+            /// Send throttled messages whose window passed (the server's clock does).
+            pub fn flush(c: LiveClient) void {
+                c.h.hub.?.flush();
+            }
+        };
 
         pub fn init(gpa: std.mem.Allocator) !Self {
             return .{ .arena_state = .init(gpa), .store = try host.Store.open(":memory:"), .sim = .init(sim_seed) };
@@ -190,6 +264,8 @@ pub fn Harness(comptime ops: anytype) type {
         }
 
         pub fn deinit(h: *Self) void {
+            if (h.hub) |hub| hub.deinit();
+            for (h.clients.items) |b| b.deinit();
             h.store.close();
             h.arena_state.deinit();
         }

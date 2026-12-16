@@ -30,6 +30,8 @@ pub fn fixFor(rule: []const u8) []const u8 {
         .{ "mcp-reserved-field", "rename the input field; MCP passes the Idempotency-Key as `idempotency_key`" },
         .{ "handler-io", "do I/O only through `ctx` (read, list, insert, update, delete); remove the import" },
         .{ "one-op-per-file", "move each extra op into its own file under ops/ (`bifrost new op <name>`)" },
+        .{ "feed-in-ops", "read what a task wrote through `ctx` (records); keep task code in feeds/ and import it only from main.zig" },
+        .{ "live-op-read-only", "declare only `.effects = &.{.read}` on a live-channel command, and no `.http`; publish from a task or a write op" },
         .{ "untrusted-in-input", "take a plain value in Input and wrap it with `bf.untrusted(...)` where it is stored or returned" },
         .{ "http-path-syntax", "write the path as `/things/{field}`: starts with /, no empty segment, each `{param}` a whole segment used once" },
         .{ "http-reserved-path", "move the route out of /op, /_agent, /mcp, /.well-known, /openapi.json and /llms.txt" },
@@ -154,6 +156,29 @@ pub fn lintOpFile(arena: std.mem.Allocator, path: []const u8, source: []const u8
                 });
             }
         }
+        // An op file that imports task code (feeds/, or anything using bf.Task) would
+        // reach I/O through it (rule feed-in-ops).
+        if (std.mem.indexOf(u8, code, "@import(\"")) |col| {
+            const rest = code[col + "@import(\"".len ..];
+            const end = std.mem.indexOfScalar(u8, rest, '"') orelse rest.len;
+            const target = rest[0..end];
+            if (std.mem.indexOf(u8, target, "feeds/") != null or std.mem.startsWith(u8, target, "feeds.") or std.mem.indexOf(u8, target, "/feeds.") != null) try out.append(arena, .{
+                .file = path,
+                .line = n,
+                .col = @intCast(col + 1),
+                .rule = "feed-in-ops",
+                .message = try std.fmt.allocPrint(arena, "op file imports task code \"{s}\"; ops must not reach a task's I/O (rule feed-in-ops)", .{target}),
+                .fix = fixFor("feed-in-ops"),
+            });
+        }
+        if (findToken(code, "bf.Task")) |col| try out.append(arena, .{
+            .file = path,
+            .line = n,
+            .col = @intCast(col + 1),
+            .rule = "feed-in-ops",
+            .message = "op file uses `bf.Task`; task code lives outside ops/ (rule feed-in-ops)",
+            .fix = fixFor("feed-in-ops"),
+        });
         if (std.mem.indexOf(u8, code, ".op(.{")) |col| {
             ops_seen += 1;
             if (ops_seen > 1) try out.append(arena, .{
@@ -413,4 +438,19 @@ test "parseTestOutput: all-pass tree with cached binaries" {
     try testing.expectEqual(@as(u32, 46), s.total);
     try testing.expectEqual(@as(u32, 1), s.cached);
     try testing.expect(s.ok);
+}
+
+test "lintOpFile: feed-in-ops" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const src =
+        \\const feed = @import("../feeds/ibkr.zig");
+        \\const m = @import("../model.zig");
+        \\fn run(t: *bf.Task) void { _ = t; }
+    ;
+    const ds = try lintOpFile(arena_state.allocator(), "ops/a.zig", src);
+    try testing.expectEqual(@as(usize, 2), ds.len);
+    try testing.expectEqualStrings("feed-in-ops", ds[0].rule);
+    try testing.expectEqual(@as(u32, 1), ds[0].line);
+    try testing.expectEqual(@as(u32, 3), ds[1].line);
 }

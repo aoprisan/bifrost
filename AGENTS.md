@@ -23,6 +23,8 @@ src/testing.zig     bf.testing.Harness: call/commit/replay ops and traces on hos
 src/cli/            the `bifrost` CLI: check, test, new op, contract diff (std only)
 examples/invoicing  reference app from agent-contract/reference-app/invoicing.md
 examples/garden     the Garden game's Rust server, ported (docs/garden-port.md)
+examples/quotes     a septar-shaped quote relay: app tasks, memory records, live topics
+src/host/feed.zig   app tasks (supervised, restarted, stopped on shutdown) and feed writes
 sim/norn            separate package: a bifrost server and clients in a norn world
 ```
 
@@ -60,6 +62,7 @@ sim/norn            separate package: a bifrost server and clients in a norn wor
 | `just example` | Runs the invoicing reference app on :8080. |
 | `just conformance` | Runs the agent-contract Hurl suite against the example (`just conformance std_io` on the std.Io transport), then `tests/rest.hurl`. |
 | `just garden` | `examples/garden` on :8787 and `tests/garden_live.py` (`just garden std_io`). |
+| `just quotes` | `examples/quotes` with its fake source: `tests/quotes.hurl`, `tests/quotes_live.py`, SIGTERM (`just quotes std_io`). |
 | `just rest` | `tests/rest.hurl` (the example's REST routes) on a fresh server (`just rest std_io`). |
 | `just test-norn` | `sim/norn`: a bifrost server and its clients under norn, through partitions and swarm faults. |
 
@@ -185,24 +188,30 @@ either failing.
 Feeds: apps that relay a live outside source, such as septar (IBKR quotes on the LAN).
 Design and the spike that motivated it: `docs/feeds.md`.
 
-- [ ] **Feeds (v0.8.0).** `ServeOptions.tasks` (`host.Task`, `bf.Task`): app tasks
+- [x] **Feeds (v0.8.0).** `ServeOptions.tasks` (`host.Task`, `bf.Task`): app tasks
       started by both transports, restarted with backoff, canceled on shutdown, outside
       `ops/` (rule feed-in-ops). `host.Feed` writes (`put`, `delete`, `batch`) under the
       store lock with no idempotency row or trace; `durability = .memory` records;
       `Harness.feed()`. SIGINT/SIGTERM shutdown in `bf.run` (tasks get
       `shutdown_grace_ns`). `bf.config.load` (ZON/JSON + `PREFIX_SECTION__KEY`).
-- [ ] **Live topics (v0.8.0).** `live.Options.commands`, `on_connect`, `throttle_ms`
+      `Task.connect` / `Task.within` (timeouts the threaded `Io` lacks). Checked
+      2026-12-16 by host and framework tests and `just quotes` on both transports.
+- [x] **Live topics (v0.8.0).** `live.Options.commands`, `on_connect`, `throttle_ms`
       (newest per key wins), `max_connections` (503 `live_full`), `max_message`;
       `.live = true` ops (rule live-op-read-only) with `ctx.subscribe`/`unsubscribe`/
       `topics`/`reply`; `ctx.publish` / `feed.publish` by topic; close 1001 on shutdown.
-      The current broadcast behaviour stays the default.
-- [ ] **Quiet reads (v0.8.0).** `ServeOptions.trace` (`.all` default, `.writes`,
+      The current broadcast behaviour stays the default. Checked 2026-12-16 by host
+      tests, `examples/quotes` tests and `tests/quotes_live.py` on both transports.
+- [x] **Quiet reads (v0.8.0).** `ServeOptions.trace` (`.all` default, `.writes`,
       `.errors`) and per-op `.trace`, 404 `trace_not_kept`; `ServeOptions.not_found =
       .rest` (string `error` on unbound paths). Deviations in `docs/DECISIONS.md`.
-- [ ] **examples/quotes.** A septar-shaped app on a fake source and a fake sink:
+      Checked 2026-12-16 by tests and `tests/quotes.hurl`.
+- [x] **examples/quotes.** A septar-shaped app on a fake source and a fake sink:
       septar's REST paths and `/api/v1/ws` protocol, Harness tests, `tests/quotes.hurl`,
       `tests/quotes_live.py` on both transports, a norn scenario where a source
-      partition marks quotes stale. The contract suite still 13/13.
+      partition marks quotes stale. The contract suite still 13/13. Checked 2026-12-16
+      (`just quotes`, in `just conformance`; `sim/norn/quotes.zig` in `just test-norn`).
+      Version 0.8.0.
 
 ## Definition of done
 

@@ -79,6 +79,13 @@ pub const FrameworkError = error{ OutOfMemory, StoreFailed, ExternalFailed, Effe
 /// - `context` (optional): `.{ .request = true }` gives `ctx.request()` the peer and
 ///   client address and `ServeOptions.context_headers`; `.presence = true` adds
 ///   `online` (live-channel connections) and `active_day`.
+/// - `live` (optional, default false): a live-channel command, run for a client frame
+///   `{"op": "<command>", ...}` (`live.Options.commands`) or on connect
+///   (`live.Options.on_connect`), never at `/op`, over MCP or REST, and in no discovery
+///   document. Read-only (rule live-op-read-only); it sees the connection:
+///   `ctx.subscribe`, `ctx.unsubscribe`, `ctx.topics`, `ctx.reply`.
+/// - `trace` (optional): which of its calls keep a trace (`host.TraceMode`), instead of
+///   `ServeOptions.trace`.
 pub fn op(comptime spec: anytype) type {
     const S = @TypeOf(spec);
     const effects: []const Effect = spec.effects;
@@ -102,6 +109,13 @@ pub fn op(comptime spec: anytype) type {
                 @compileError("bifrost: op \"" ++ spec.name ++ "\" declares effect ." ++ @tagName(e) ++
                     " but idempotency = .none (rule idempotency-required)");
             }
+        }
+        if (@hasField(S, "live") and spec.live) {
+            for (effects) |e| if (e != .read)
+                @compileError("bifrost: op \"" ++ spec.name ++ "\" is a live-channel command (.live = true) but declares effect ." ++
+                    @tagName(e) ++ "; commands only read (rule live-op-read-only)");
+            if (@hasField(S, "http"))
+                @compileError("bifrost: op \"" ++ spec.name ++ "\" is a live-channel command (.live = true) and also binds a REST route; a command is reached only on the live channel (rule live-op-read-only)");
         }
         if (@hasField(S, "next")) checkPerError(spec.name, spec.Errors, @TypeOf(spec.next), "next", "next-unknown-error");
         if (@hasField(S, "paths")) {
@@ -137,6 +151,10 @@ pub fn op(comptime spec: anytype) type {
         pub const http: ?host.rest.Binding = binding;
         /// Who may call it (`spec.auth`).
         pub const auth: host.Auth = if (@hasField(S, "auth")) spec.auth else .none;
+        /// A live-channel command (`spec.live`).
+        pub const live: bool = if (@hasField(S, "live")) spec.live else false;
+        /// Which calls keep a trace (`spec.trace`); null: the server's setting.
+        pub const trace: ?host.TraceMode = if (@hasField(S, "trace")) spec.trace else null;
         /// What the op learns about the request (`spec.context`).
         pub const context: host.Context = if (@hasField(S, "context")) .{
             .request = if (@hasField(@TypeOf(spec.context), "request")) spec.context.request else false,
@@ -454,6 +472,38 @@ pub const Ctx = struct {
         return ctx.tx.notify(to, try std.json.Stringify.valueAlloc(ctx.arena, message, .{}));
     }
 
+    /// Send `message` (any JSON-encodable value) on the live channel once the call
+    /// commits, to every connection subscribed to `topic` (all when null); `key` is
+    /// what throttling merges on (`live.Options.throttle_ms`), e.g. a ticker. Nothing
+    /// is sent in plan mode or on replay. Needs `.write`.
+    pub fn publish(ctx: *Ctx, topic: ?[]const u8, key: ?[]const u8, message: anytype) FrameworkError!void {
+        try ctx.need(.write);
+        return ctx.tx.publish(topic, key, try std.json.Stringify.valueAlloc(ctx.arena, message, .{}));
+    }
+
+    /// Live-channel commands (`.live = true`): subscribe this connection to `topic`,
+    /// so `publish(topic, ...)` and `Feed.publish(topic, ...)` reach it.
+    pub fn subscribe(ctx: *Ctx, topic: []const u8) FrameworkError!void {
+        return ctx.tx.subscribe(topic);
+    }
+
+    /// Live-channel commands: unsubscribe this connection from `topic`; whether it was
+    /// subscribed.
+    pub fn unsubscribe(ctx: *Ctx, topic: []const u8) bool {
+        return ctx.tx.unsubscribe(topic);
+    }
+
+    /// Live-channel commands: this connection's topics, in the order subscribed.
+    pub fn topics(ctx: *Ctx) FrameworkError![]const []const u8 {
+        return ctx.tx.topics();
+    }
+
+    /// Live-channel commands: send `message` (any JSON-encodable value) to this
+    /// connection alone, now, before anything published later (a snapshot).
+    pub fn reply(ctx: *Ctx, message: anytype) FrameworkError!void {
+        ctx.tx.reply(try std.json.Stringify.valueAlloc(ctx.arena, message, .{}));
+    }
+
     /// When `subject` was last seen, Unix nanoseconds: its last request with a
     /// credential, or the credential's issue; null when never. Read like a record
     /// (host table `_seen`), so it replays.
@@ -468,7 +518,7 @@ pub const Ctx = struct {
     /// `plan_stale` if the result changes.
     pub fn find(ctx: *Ctx, comptime T: type, comptime field: []const u8, value: anytype, limit: usize) FrameworkError![]T {
         comptime if (!@hasField(T, field)) @compileError("bifrost: find on " ++ @typeName(T) ++ " by \"" ++ field ++ "\", which is not a field of it");
-        const bodies = try ctx.tx.find(comptime tableOf(T), field, try std.json.Stringify.valueAlloc(ctx.arena, value, .{}), limit);
+        const bodies = try ctx.tx.find(tableIn(ctx.tx.store, T), field, try std.json.Stringify.valueAlloc(ctx.arena, value, .{}), limit);
         const out = try ctx.arena.alloc(T, bodies.len);
         for (bodies, out) |b, *o| o.* = try decodeRecord(T, ctx.arena, b);
         return out;
@@ -480,19 +530,19 @@ pub const Ctx = struct {
         try ctx.need(.write);
         var v = value;
         if (@hasField(T, "id")) v.id = id;
-        try ctx.tx.insert(comptime tableOf(T), id, try encodeRecord(ctx.arena, v));
+        try ctx.tx.insert(tableIn(ctx.tx.store, T), id, try encodeRecord(ctx.arena, v));
     }
 
     /// Read one record by id; null when absent. The version read is recorded so a
     /// commit of this plan fails with `plan_stale` if the record changes meanwhile.
     pub fn read(ctx: *Ctx, comptime T: type, id: []const u8) FrameworkError!?T {
-        const body = (try ctx.tx.get(comptime tableOf(T), id)) orelse return null;
+        const body = (try ctx.tx.get(tableIn(ctx.tx.store, T), id)) orelse return null;
         return try decodeRecord(T, ctx.arena, body);
     }
 
     /// Up to `limit` records of `T`, ordered by id. Not re-checked at commit.
     pub fn list(ctx: *Ctx, comptime T: type, limit: usize) FrameworkError![]T {
-        const bodies = try ctx.tx.list(comptime tableOf(T), limit);
+        const bodies = try ctx.tx.list(tableIn(ctx.tx.store, T), limit);
         const out = try ctx.arena.alloc(T, bodies.len);
         for (bodies, out) |b, *o| o.* = try decodeRecord(T, ctx.arena, b);
         return out;
@@ -502,7 +552,7 @@ pub const Ctx = struct {
     /// one page of a cursor walk. Pass the last id of the previous page, or null to
     /// start; when a full page comes back, its last id is the next cursor.
     pub fn listAfter(ctx: *Ctx, comptime T: type, after: ?[]const u8, limit: usize) FrameworkError![]T {
-        const bodies = try ctx.tx.listAfter(comptime tableOf(T), after, limit);
+        const bodies = try ctx.tx.listAfter(tableIn(ctx.tx.store, T), after, limit);
         const out = try ctx.arena.alloc(T, bodies.len);
         for (bodies, out) |b, *o| o.* = try decodeRecord(T, ctx.arena, b);
         return out;
@@ -514,7 +564,7 @@ pub const Ctx = struct {
         const id = try ctx.tx.newId(comptime prefixOf(T));
         var v = value;
         if (@hasField(T, "id")) v.id = id;
-        ctx.tx.insert(comptime tableOf(T), id, try encodeRecord(ctx.arena, v)) catch |err| return switch (err) {
+        ctx.tx.insert(tableIn(ctx.tx.store, T), id, try encodeRecord(ctx.arena, v)) catch |err| return switch (err) {
             error.Conflict => error.StoreFailed,
             else => |e| e,
         };
@@ -526,13 +576,13 @@ pub const Ctx = struct {
         try ctx.need(.write);
         var v = value;
         if (@hasField(T, "id")) v.id = id;
-        try ctx.tx.update(comptime tableOf(T), id, try encodeRecord(ctx.arena, v));
+        try ctx.tx.update(tableIn(ctx.tx.store, T), id, try encodeRecord(ctx.arena, v));
     }
 
     /// Delete record `id`. Needs `.write`.
     pub fn delete(ctx: *Ctx, comptime T: type, id: []const u8) (FrameworkError || error{NotFound})!void {
         try ctx.need(.write);
-        try ctx.tx.delete(comptime tableOf(T), id);
+        try ctx.tx.delete(tableIn(ctx.tx.store, T), id);
     }
 
     /// Report how far a job op got: `done` of `total` (null when unknown) units of
@@ -576,6 +626,27 @@ pub const Ctx = struct {
         return error.EffectNotDeclared;
     }
 };
+
+/// `T`'s table, kept in memory when `T` declares `pub const durability = .memory`.
+fn tableIn(store: *host.Store, comptime T: type) []const u8 {
+    const t = comptime tableOf(T);
+    if (comptime isMemory(T)) store.markMemory(t);
+    return t;
+}
+
+/// Whether record type `T` declares `pub const durability = .memory`: stored in an
+/// in-memory table (same reads, never on disk, empty after a restart), for values a
+/// feed rewrites all the time (quotes).
+pub fn isMemory(comptime T: type) bool {
+    comptime {
+        if (!@hasDecl(T, "durability")) return false;
+        const d: Durability = T.durability;
+        return d == .memory;
+    }
+}
+
+/// Where a record type's records live (`pub const durability = .memory;`).
+pub const Durability = enum { disk, memory };
 
 fn tableOf(comptime T: type) []const u8 {
     comptime {
@@ -624,7 +695,7 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, comptime ops: anytype, options:
     var info = options.info;
     var url_buf: [128]u8 = undefined;
     if (info.public_url == null) info.public_url = std.fmt.bufPrint(&url_buf, "http://{s}:{d}", .{ options.address, options.port }) catch null;
-    const docs = try contract.build(gpa, ops, info, &descs);
+    const docs = try contract.build(gpa, ops, info, descs);
     defer contract.free(gpa, docs);
     const app: host.App = .{ .io = io, .routes = &table, .store = &store, .docs = docs, .allowed_origins = options.allowed_origins, .auto_approve = options.auto_approve, .auto_approve_except = options.auto_approve_except, .cost_budget = options.cost_budget, .caller_of = options.caller_of, .externals = options.externals };
     if (options.auto_approve) std.log.warn("AUTO-APPROVE is on: money/irreversible operations run without a human (conformance testing only)", .{});
@@ -664,6 +735,13 @@ pub fn runWith(init: std.process.Init, comptime ops: anytype, comptime admin_ops
     const out = std.Io.File.stdout();
     if (std.mem.eql(u8, cmd, "serve")) {
         var o = options;
+        // SIGINT/SIGTERM: stop accepting, close live connections (1001), stop tasks.
+        const sd = try init.arena.allocator().create(host.Shutdown);
+        sd.* = .{};
+        if (o.shutdown == null) {
+            host.handleSignals(sd);
+            o.shutdown = sd;
+        }
         if (args.len == 4 and std.mem.eql(u8, args[2], "--transport")) {
             o.transport = std.meta.stringToEnum(host.TransportKind, args[3]) orelse {
                 std.log.err("bifrost: unknown transport \"{s}\" (httpz or std_io)", .{args[3]});
@@ -812,6 +890,344 @@ fn jobsCommand(init: std.process.Init, comptime ops: anytype, options: host.Serv
     std.process.exit(2);
 }
 
+/// A running app task (`task`): long-running work outside any call, such as a
+/// connection to an outside source whose values it writes with `feed` and publishes on
+/// the live channel. Task code may do I/O (it is not an op; keep it outside `ops/`,
+/// rule feed-in-ops), but only through `io()`, so it runs on `host.Sim` and norn.
+pub const Task = struct {
+    ctx: *host.TaskCtx,
+    feed: Feed,
+
+    /// The task's `Io`: sockets, files and sleeps go through it.
+    pub fn io(t: *const Task) std.Io {
+        return t.ctx.io;
+    }
+
+    pub fn gpa(t: *const Task) std.mem.Allocator {
+        return t.ctx.gpa;
+    }
+
+    /// Memory for this turn of the task's loop; `turn` frees it.
+    pub fn arena(t: *Task) std.mem.Allocator {
+        return t.ctx.arena();
+    }
+
+    /// Free what `arena` handed out: call once per loop turn.
+    pub fn turn(t: *Task) void {
+        t.ctx.turn();
+    }
+
+    /// Wait `d`; `error.Canceled` when the server shuts down meanwhile, which the task
+    /// returns (its `defer`s run: unsubscribe, disconnect).
+    pub fn sleep(t: *const Task, d: std.Io.Duration) std.Io.Cancelable!void {
+        return t.ctx.sleep(d);
+    }
+
+    /// Whether the server is shutting down (check it in a loop that does not sleep).
+    pub fn stopping(t: *const Task) bool {
+        return t.ctx.stopping();
+    }
+
+    /// The wall clock, Unix nanoseconds, from `Io`.
+    pub fn now(t: *const Task) i64 {
+        return t.ctx.now();
+    }
+
+    /// Connect to `host:port` (an IP address or a name to resolve), giving up after
+    /// `timeout` with `error.Timeout`: Zig 0.17's threaded `Io` has no connect timeout
+    /// of its own, and a peer behind a partition or a dead link otherwise takes the
+    /// OS's SYN retries (a minute or more). `error.Canceled` when the server shuts
+    /// down meanwhile.
+    pub fn connect(t: *const Task, address: []const u8, port: u16, timeout: std.Io.Duration) !std.Io.net.Stream {
+        const tio = t.ctx.io;
+        const U = union(enum) { stream: anyerror!std.Io.net.Stream, timeout: std.Io.Cancelable!void };
+        const Connect = struct {
+            fn go(io_: std.Io, h: []const u8, p: u16) anyerror!std.Io.net.Stream {
+                const opts: std.Io.net.IpAddress.ConnectOptions = .{ .mode = .stream };
+                if (std.Io.net.IpAddress.parse(h, p)) |ip| return ip.connect(io_, opts) else |_| {}
+                const name = try std.Io.net.HostName.init(h);
+                return name.connect(io_, p, opts);
+            }
+            /// Cancel what is left, closing a stream that connected meanwhile.
+            fn drain(sel: *std.Io.Select(U), io_: std.Io) void {
+                while (sel.cancel()) |u| switch (u) {
+                    .stream => |r| if (r) |st| st.close(io_) else |_| {},
+                    .timeout => {},
+                };
+            }
+        };
+        var buf: [2]U = undefined;
+        var sel: std.Io.Select(U) = .init(tio, &buf);
+        try sel.concurrent(.stream, Connect.go, .{ tio, address, port });
+        sel.concurrent(.timeout, Task.sleep, .{ t, timeout }) catch |err| {
+            Connect.drain(&sel, tio);
+            return err;
+        };
+        const first = sel.await() catch |err| {
+            Connect.drain(&sel, tio);
+            return err;
+        };
+        Connect.drain(&sel, tio);
+        return switch (first) {
+            .stream => |r| r,
+            .timeout => |slept| {
+                try slept;
+                return error.Timeout;
+            },
+        };
+    }
+
+    /// Run `function(args...)` (which returns an error union) but give up after
+    /// `timeout` with `error.Timeout`, canceling it: e.g. a read from a source that
+    /// has gone quiet, `try t.within(.fromSeconds(2), std.Io.Reader.takeDelimiterInclusive, .{r, '\n'})`.
+    /// The result must own no resource (a canceled call's result is dropped).
+    /// `error.Canceled` when the server shuts down meanwhile.
+    pub fn within(t: *const Task, timeout: std.Io.Duration, comptime function: anytype, args: std.meta.ArgsTuple(@TypeOf(function))) !Payload(@TypeOf(function)) {
+        const P = Payload(@TypeOf(function));
+        const U = union(enum) { value: anyerror!P, timeout: std.Io.Cancelable!void };
+        const Call = struct {
+            fn go(a: std.meta.ArgsTuple(@TypeOf(function))) anyerror!P {
+                return @call(.auto, function, a);
+            }
+        };
+        var buf: [2]U = undefined;
+        var sel: std.Io.Select(U) = .init(t.ctx.io, &buf);
+        try sel.concurrent(.value, Call.go, .{args});
+        sel.concurrent(.timeout, Task.sleep, .{ t, timeout }) catch |err| {
+            sel.cancelDiscard();
+            return err;
+        };
+        const first = sel.await() catch |err| {
+            sel.cancelDiscard();
+            return err;
+        };
+        sel.cancelDiscard();
+        return switch (first) {
+            .value => |r| r,
+            .timeout => |slept| {
+                try slept;
+                return error.Timeout;
+            },
+        };
+    }
+
+    fn Payload(comptime F: type) type {
+        const R = @typeInfo(F).@"fn".return_type.?;
+        return switch (@typeInfo(R)) {
+            .error_union => |eu| eu.payload,
+            else => R,
+        };
+    }
+
+    /// The task's `data` (`TaskOptions.data`) as a `*const T`.
+    pub fn data(t: *const Task, comptime T: type) *const T {
+        return t.ctx.data(T);
+    }
+};
+
+/// Options of `task`.
+pub const TaskOptions = struct {
+    restart: host.feed.Restart = .{},
+    /// What the task reads through `Task.data` (its config); must outlive the server.
+    data: ?*const anyopaque = null,
+};
+
+/// Declare an app task for `ServeOptions.tasks`:
+/// `.tasks = &.{bf.task("ibkr", feeds.ibkr.run, .{ .data = &cfg })}`. `run` loops until
+/// the server stops; an error restarts it after a backoff (`TaskOptions.restart`).
+pub fn task(comptime name: []const u8, comptime run_fn: fn (*Task) anyerror!void, options: TaskOptions) host.Task {
+    const Wrap = struct {
+        fn go(ctx: *host.TaskCtx) anyerror!void {
+            var t: Task = .{ .ctx = ctx, .feed = .{ .host = ctx.feed } };
+            return run_fn(&t);
+        }
+    };
+    return .{ .name = name, .run = Wrap.go, .restart = options.restart, .data = options.data };
+}
+
+/// Typed feed writes (`Task.feed`, `Harness.feed`): records written outside any call,
+/// with no idempotency row and no trace, each batch in one transaction under the store
+/// lock. Records still get new versions (a plan that read one goes `plan_stale`), and
+/// read ops see them through `ctx.read` / `ctx.list` like any record.
+pub const Feed = struct {
+    host: host.Feed,
+
+    /// Insert or replace record `id` of `T` (a batch of its own).
+    pub fn put(f: Feed, comptime T: type, id: []const u8, value: T) !void {
+        var b = try f.batch();
+        defer b.deinit();
+        try b.put(T, id, value);
+        try b.commit();
+    }
+
+    /// Delete record `id` of `T` if there is one (a batch of its own).
+    pub fn delete(f: Feed, comptime T: type, id: []const u8) !void {
+        var b = try f.batch();
+        defer b.deinit();
+        try b.delete(T, id);
+        try b.commit();
+    }
+
+    /// Record `id` of `T`, or null, decoded into `arena`.
+    pub fn read(f: Feed, comptime T: type, arena: std.mem.Allocator, id: []const u8) !?T {
+        f.host.store.mutex.lockUncancelable(f.host.io);
+        const table = tableIn(f.host.store, T);
+        f.host.store.mutex.unlock(f.host.io);
+        const body = (try f.host.get(arena, table, id)) orelse return null;
+        return try decodeRecord(T, arena, body);
+    }
+
+    /// Up to `limit` records of `T`, ordered by id, decoded into `arena`.
+    pub fn list(f: Feed, comptime T: type, arena: std.mem.Allocator, limit: usize) ![]T {
+        f.host.store.mutex.lockUncancelable(f.host.io);
+        const table = tableIn(f.host.store, T);
+        f.host.store.mutex.unlock(f.host.io);
+        const bodies = try f.host.list(arena, table, limit);
+        const out = try arena.alloc(T, bodies.len);
+        for (bodies, out) |b, *o| o.* = try decodeRecord(T, arena, b);
+        return out;
+    }
+
+    /// Several writes in one transaction: `var b = try feed.batch(); defer b.deinit();
+    /// try b.put(...); try b.publish(...); try b.commit();`. Holds the store lock until
+    /// `deinit`: no I/O in between.
+    pub fn batch(f: Feed) !Batch {
+        return .{ .host = try f.host.batch(), .arena_state = .init(f.host.gpa) };
+    }
+
+    /// Send `message` (any JSON-encodable value) now to every live connection
+    /// subscribed to `topic` (all when null); `key` is what throttling merges on.
+    pub fn publish(f: Feed, topic: ?[]const u8, key: ?[]const u8, message: anytype) !void {
+        const text = try std.json.Stringify.valueAlloc(f.host.gpa, message, .{});
+        defer f.host.gpa.free(text);
+        f.host.publish(topic, key, text);
+    }
+};
+
+/// A feed batch (`Feed.batch`).
+pub const Batch = struct {
+    host: host.feed.Batch,
+    arena_state: std.heap.ArenaAllocator,
+
+    pub fn put(b: *Batch, comptime T: type, id: []const u8, value: T) !void {
+        const store = b.host.feed.store;
+        try b.host.put(tableIn(store, T), id, try encodeRecord(b.arena_state.allocator(), value));
+    }
+
+    pub fn delete(b: *Batch, comptime T: type, id: []const u8) !void {
+        try b.host.delete(tableIn(b.host.feed.store, T), id);
+    }
+
+    /// `Feed.publish`, sent once the batch commits.
+    pub fn publish(b: *Batch, topic: ?[]const u8, key: ?[]const u8, message: anytype) !void {
+        try b.host.publish(topic, key, try std.json.Stringify.valueAlloc(b.arena_state.allocator(), message, .{}));
+    }
+
+    pub fn commit(b: *Batch) !void {
+        try b.host.commit();
+    }
+
+    /// Roll back unless committed and release the store lock.
+    pub fn deinit(b: *Batch) void {
+        b.host.deinit();
+        b.arena_state.deinit();
+    }
+};
+
+/// Loading an app's configuration file (`config.load`).
+pub const config = struct {
+    pub const Error = error{ ConfigInvalid, OutOfMemory } || std.Io.Dir.ReadFileAllocError;
+
+    /// Read `path` (ZON when it ends in `.zon`, else JSON) into `T`, then apply
+    /// environment overrides: `PREFIX_SECTION__KEY=value` sets member `key` of member
+    /// `section` (any depth, `__` between names, uppercase). Strings are taken as they
+    /// are, numbers and booleans parsed, slices of strings split on commas. A missing
+    /// file gives `T`'s defaults when every member has one. Errors are logged with the
+    /// file or variable they come from. Allocates in `arena` (keep it for the
+    /// process's life).
+    pub fn load(comptime T: type, io: std.Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, path: []const u8, comptime prefix: []const u8) Error!T {
+        var value: T = blk: {
+            const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(16 << 20)) catch |err| switch (err) {
+                error.FileNotFound => break :blk std.json.parseFromSliceLeaky(T, arena, "{}", .{}) catch {
+                    std.log.err("config: {s} not found, and {s} has members without defaults", .{ path, @typeName(T) });
+                    return error.ConfigInvalid;
+                },
+                else => |e| return e,
+            };
+            if (std.mem.endsWith(u8, path, ".zon")) {
+                const src = try arena.dupeSentinel(u8, text, 0);
+                var diag: std.zon.parse.Diagnostics = undefined;
+                break :blk std.zon.parse.fromSlice(T, .{ .gpa = arena, .arena = arena, .source = src, .diagnostics = &diag }) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.ParseZon => {
+                        diag.log(path);
+                        return error.ConfigInvalid;
+                    },
+                };
+            }
+            break :blk std.json.parseFromSliceLeaky(T, arena, text, .{ .allocate = .alloc_always }) catch |err| {
+                std.log.err("config: {s}: {s}", .{ path, @errorName(err) });
+                return error.ConfigInvalid;
+            };
+        };
+        try override(T, &value, arena, env, prefix, true);
+        return value;
+    }
+
+    fn override(comptime T: type, v: *T, arena: std.mem.Allocator, env: *const std.process.Environ.Map, comptime name: []const u8, comptime top: bool) Error!void {
+        switch (@typeInfo(T)) {
+            .@"struct" => |st| inline for (st.field_names) |fname| {
+                const up = comptime upper(fname);
+                // PREFIX_SECTION, then PREFIX_SECTION__KEY: the prefix is joined by one
+                // underscore, member names by two.
+                try override(@FieldType(T, fname), &@field(v.*, fname), arena, env, name ++ (if (top) "_" else "__") ++ up, false);
+            },
+            else => {
+                const text = env.get(name) orelse return;
+                v.* = parseScalar(T, arena, text) catch {
+                    std.log.err("config: {s}={s} is not a {s}", .{ name, text, @typeName(T) });
+                    return error.ConfigInvalid;
+                };
+            },
+        }
+    }
+
+    fn upper(comptime s: []const u8) []const u8 {
+        comptime {
+            var out: [s.len]u8 = undefined;
+            for (s, 0..) |c, i| out[i] = std.ascii.toUpper(c);
+            const final = out;
+            return &final;
+        }
+    }
+
+    fn parseScalar(comptime T: type, arena: std.mem.Allocator, text: []const u8) !T {
+        if (T == []const u8) return try arena.dupe(u8, text);
+        switch (@typeInfo(T)) {
+            .int => return std.fmt.parseInt(T, std.mem.trim(u8, text, " "), 10),
+            .float => return std.fmt.parseFloat(T, std.mem.trim(u8, text, " ")),
+            .bool => {
+                if (std.mem.eql(u8, text, "true") or std.mem.eql(u8, text, "1")) return true;
+                if (std.mem.eql(u8, text, "false") or std.mem.eql(u8, text, "0")) return false;
+                return error.InvalidCharacter;
+            },
+            .optional => |o| return @as(T, try parseScalar(o.child, arena, text)),
+            .@"enum" => return std.meta.stringToEnum(T, text) orelse error.InvalidCharacter,
+            .pointer => |ptr| if (ptr.size == .slice and ptr.child != u8) {
+                var parts: std.ArrayList(ptr.child) = .empty;
+                var it = std.mem.splitScalar(u8, text, ',');
+                while (it.next()) |p| {
+                    const t = std.mem.trim(u8, p, " ");
+                    if (t.len == 0) continue;
+                    try parts.append(arena, try parseScalar(ptr.child, arena, t));
+                }
+                return parts.items;
+            } else @compileError("config: unsupported member type " ++ @typeName(T)),
+            else => @compileError("config: unsupported member type " ++ @typeName(T)),
+        }
+    }
+};
+
 /// The comptime routing table for `ops` (same tuple as `serve`). Exposed so tests can
 /// drive an app through `host.App.handle` without a socket.
 pub fn routes(comptime ops: anytype) [ops.len]host.Route {
@@ -839,6 +1255,8 @@ pub fn routes(comptime ops: anytype) [ops.len]host.Route {
                 .http = O.http,
                 .auth = O.auth,
                 .context = O.context,
+                .trace = O.trace,
+                .live = O.live,
             };
         }
         if (host.rest.duplicate(&table)) |pair|
@@ -1440,7 +1858,7 @@ test "contract.build: OpenAPI, agent card, llms.txt and MCP tools" {
     const arena = arena_state.allocator();
     const ops = .{ .{ counter_app.Create, counter_app.create }, .{ counter_app.Bump, counter_app.bump } };
     const descs = comptime contract.descriptors(ops);
-    const docs = try contract.build(std.testing.allocator, ops, .{ .name = "Count \"er\"", .description = "Counts.", .public_url = "http://x" }, &descs);
+    const docs = try contract.build(std.testing.allocator, ops, .{ .name = "Count \"er\"", .description = "Counts.", .public_url = "http://x" }, descs);
     defer contract.free(std.testing.allocator, docs);
 
     const oa = (try expectJson(arena, docs.openapi)).object;
@@ -1461,14 +1879,14 @@ test "contract.build: OpenAPI, agent card, llms.txt and MCP tools" {
 const DocsHarness = struct {
     h: counter_app.Harness,
     docs: host.Docs,
-    descs: [counter_app.table.len]host.Descriptor,
+    descs: []const host.Descriptor,
 
     const ops = .{ .{ counter_app.Create, counter_app.create }, .{ counter_app.Bump, counter_app.bump }, .{ counter_app.Get, counter_app.get }, .{ counter_app.Sneaky, counter_app.sneaky } };
 
     fn init(self: *DocsHarness) !void {
         self.h = try counter_app.Harness.init();
         self.descs = comptime contract.descriptors(ops);
-        self.docs = try contract.build(std.testing.allocator, ops, .{ .name = "counters" }, &self.descs);
+        self.docs = try contract.build(std.testing.allocator, ops, .{ .name = "counters" }, self.descs);
     }
 
     fn deinit(self: *DocsHarness) void {
@@ -2064,4 +2482,27 @@ test "accounts: insertAs, fail, credentials, caller, request, Json, Maybe, find"
     try std.testing.expect(std.mem.indexOf(u8, (try h.request(.GET, "/me", .{ .token = token })).body, "\"home\":null") != null);
     // A client may not claim to be someone.
     try std.testing.expectEqual(@as(u16, 400), (try h.callRaw("account.save", "{\"doc\":1,\"_caller\":\"bo\"}", .{ .key = "s4", .token = token })).status);
+}
+
+test "config.load: JSON file, then PREFIX_SECTION__KEY overrides" {
+    const Cfg = struct {
+        server: struct { port: u16 = 8080, host: []const u8 = "0.0.0.0" } = .{},
+        ibkr: struct { tickers: []const []const u8 = &.{}, paper: bool = true } = .{},
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "c.json", .data = "{\"server\":{\"port\":9000},\"ibkr\":{\"tickers\":[\"AAPL\"]}}" });
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("SEPTAR_IBKR__TICKERS", "SPY, QQQ");
+    try env.put("SEPTAR_IBKR__PAPER", "false");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "c.json", arena);
+    const c = try config.load(Cfg, std.testing.io, arena, &env, path, "SEPTAR");
+    try std.testing.expectEqual(@as(u16, 9000), c.server.port);
+    try std.testing.expectEqualStrings("0.0.0.0", c.server.host);
+    try std.testing.expectEqual(@as(usize, 2), c.ibkr.tickers.len);
+    try std.testing.expectEqualStrings("QQQ", c.ibkr.tickers[1]);
+    try std.testing.expect(!c.ibkr.paper);
 }

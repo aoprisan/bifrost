@@ -248,8 +248,14 @@ pub fn llmsLine(comptime O: type) []const u8 {
 
 fn joined(comptime ops: anytype, comptime f: fn (type) []const u8, comptime sep: []const u8) []const u8 {
     comptime {
+        // Live-channel ops (`.live = true`) are not called over HTTP or MCP: no documents.
         var out: []const u8 = "";
-        for (ops, 0..) |entry, i| out = out ++ (if (i > 0) sep else "") ++ f(opOf(entry));
+        var n: usize = 0;
+        for (ops) |entry| {
+            if (opOf(entry).live) continue;
+            out = out ++ (if (n > 0) sep else "") ++ f(opOf(entry));
+            n += 1;
+        }
         return out;
     }
 }
@@ -367,10 +373,13 @@ test spliceAgentsMd {
     try std.testing.expectEqualStrings("# App\n\n" ++ section ++ "\nHand-written.\n", try spliceAgentsMd(a.allocator(), old, section));
 }
 /// Per-op descriptors, in declaration order.
-pub fn descriptors(comptime ops: anytype) [ops.len]host.Descriptor {
+pub fn descriptors(comptime ops: anytype) []const host.Descriptor {
     comptime {
-        var out: [ops.len]host.Descriptor = undefined;
-        for (ops, 0..) |entry, i| out[i] = .{ .name = opOf(entry).name, .json = descriptor(opOf(entry)) };
+        var out: []const host.Descriptor = &.{};
+        for (ops) |entry| {
+            if (opOf(entry).live) continue;
+            out = out ++ &[_]host.Descriptor{.{ .name = opOf(entry).name, .json = descriptor(opOf(entry)) }};
+        }
         const final = out;
         return final;
     }

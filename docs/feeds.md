@@ -1,8 +1,34 @@
 # Feeds: apps that relay a live outside source
 
-Status: design, not implemented. Milestones "Feeds", "Live topics", "Quiet reads" and
-"examples/quotes" in `AGENTS.md`. galdr builds on the same host pieces
-(galdr `docs/feeds.md`).
+Status: implemented in 0.8.0 (milestones "Feeds", "Live topics", "Quiet reads" and
+"examples/quotes" in `AGENTS.md`); `examples/quotes` is the worked example. Where the
+code differs from the design below, section 0 says so, and `docs/DECISIONS.md` has the
+reasons. galdr builds on the same host pieces (galdr `docs/feeds.md`).
+
+## 0. As built
+
+- Tasks are declared with `bf.task("source", feeds.source.run, .{ .restart = .{...},
+  .data = &cfg })`; `Task.data(Config)` reads `data` back. Besides `io`, `arena`,
+  `turn`, `sleep`, `stopping` and `now`, a task has `connect(host, port, timeout)` and
+  `within(timeout, function, args)`, because Zig 0.17's threaded `Io` has no connect or
+  read timeout: a source behind a partition would otherwise hang the task.
+- A batch is a value, not a callback: `var b = try t.feed.batch(); defer b.deinit();
+  try b.put(...); try b.publish(...); try b.commit();`. It holds the store lock until
+  `deinit`, so no read (`feed.read`, `feed.list`) inside its scope.
+- `live.Options.commands` is a list: `&.{ .{ .name = "subscribe", .op =
+  "stream.subscribe" } }`. Error replies are `{"type":"error","code":...,"error":...}`.
+  A frame over `max_message` closes with 1009. Missed pongs do not drop a client yet.
+- Per-op `.trace` overrides `ServeOptions.trace`; `.writes` keeps calls to ops that
+  require an Idempotency-Key, and every failure.
+- Signals are installed with `sigaction`, not through `Io`; norn scenarios stop a
+  server by `Shutdown.request`.
+- `bf.config.load(T, io, arena, env, path, "PREFIX")` takes the environment map
+  (`init.environ_map`); a missing file gives `T`'s defaults.
+- In `examples/quotes` the fake source is a separate TCP process (`quotes source`)
+  rather than a task, so the source task is the one a real deployment would run, and a
+  dropped source is detected by `stale_ms` without ticks. The norn scenario is
+  `sim/norn/quotes.zig`: a cut-down relay, a partition of the source marks the quote
+  stale, a heal makes it fresh again with later ticks.
 
 ## 1. Why
 
