@@ -60,6 +60,9 @@ pub const ServeOptions = struct {
     db_path: []const u8 = "app.sqlite",
     /// Set by the conformance suite; never in production.
     auto_approve: bool = false,
+    /// Operations that still wait for a human when `auto_approve` is on, e.g. the
+    /// reference app's `invoice.delete`, so a suite can test a pending approval.
+    auto_approve_except: []const []const u8 = &.{},
     info: Info = .{},
     /// Browser origins allowed to call `/mcp` besides localhost ones (MCP requires
     /// Origin validation against DNS rebinding), e.g. "https://app.example.com".
@@ -242,6 +245,8 @@ pub const App = struct {
     /// Run gated ops (`Route.gated_effects`) without asking a human. Conformance
     /// testing only (`AGENT_CONTRACT_AUTO_APPROVE=1`), never in production.
     auto_approve: bool = false,
+    /// Gated ops that wait for a human even when `auto_approve` is set.
+    auto_approve_except: []const []const u8 = &.{},
     /// Cost budget per caller; null means calls are not limited (the envelope still
     /// reports the `units` of ops with a cost).
     cost_budget: ?CostBudget = null,
@@ -384,7 +389,10 @@ pub const App = struct {
     }
 
     fn gates(app: *const App, r: Route) bool {
-        return r.gated_effects.len > 0 and !app.auto_approve;
+        if (r.gated_effects.len == 0) return false;
+        if (!app.auto_approve) return true;
+        for (app.auto_approve_except) |name| if (std.mem.eql(u8, name, r.name)) return true;
+        return false;
     }
 
     /// A live call of a gated op: a retry gets the call's stored response once it ran,
@@ -2031,6 +2039,28 @@ test "jobs: a gated job op starts its job once approved" {
     try testing.expectEqual(@as(usize, 1), try f.app.runJobs(testing.allocator));
     const done, _ = try f.call(arena, req);
     try testing.expectEqual(@as(u16, 200), done.status);
+}
+
+test "auto_approve runs gated ops at once, except those in auto_approve_except" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var f: JobFixture = .{ .store = undefined };
+    try f.init();
+    defer f.store.close();
+
+    f.app.auto_approve = true;
+    const req: Request = .{ .method = .POST, .path = "/op/test.gated", .body = "{}", .idempotency_key = "a" };
+    const res, const env = try f.call(arena, req);
+    try testing.expectEqual(@as(u16, 202), res.status);
+    try testing.expectEqualStrings("job_started", env.get("error").?.object.get("code").?.string);
+
+    f.app.auto_approve_except = &.{"test.gated"};
+    var held = req;
+    held.idempotency_key = "b";
+    const res2, const env2 = try f.call(arena, held);
+    try testing.expectEqual(@as(u16, 202), res2.status);
+    try testing.expectEqualStrings("approval_required", env2.get("error").?.object.get("code").?.string);
 }
 
 const budget_routes = [_]Route{
