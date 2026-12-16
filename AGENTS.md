@@ -105,7 +105,7 @@ either failing.
       (checked 2026-12-15). Tagged v0.1.0 on 2026-12-15 at the owner's request before the
       Hurl suite could run.
 - [x] **Conformance.** `just conformance` passes all 9 files of the agent-contract suite
-      (github.com/aoprisan/agents-web-framework, pinned by commit in the justfile; CI
+      (github.com/aoprisan/agents-web-framework v0.1.0, pinned by commit in the justfile; CI
       job `conformance`), checked 2026-12-16. The 202 approval gate (contract 2.2), which
       the suite does not exercise, is covered by the example's tests and
       `<app> approvals`. Tagged v0.1.1 on 2026-12-16 (its `build.zig.zon` still says
