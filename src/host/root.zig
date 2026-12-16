@@ -12,6 +12,28 @@ const std = @import("std");
 /// `Request`, calls `App.handle` and writes the returned `Response` unchanged.
 pub const Transport = @import("http.zig");
 
+/// HTTP/1.1 on `std.Io.net` and `std.http.Server`: every socket operation, task and
+/// sleep goes through the `Io` it is given, so the server runs inside a simulated `Io`
+/// (norn). Same `serve` as `Transport`. Chosen with `ServeOptions.transport = .std_io`.
+pub const IoTransport = @import("io_http.zig");
+
+/// Which transport `serve` runs.
+pub const TransportKind = enum {
+    /// http.zig (`Transport`): its own threads and epoll loop. The default.
+    httpz,
+    /// `IoTransport`: plain `std.Io`, so it can run under a simulated `Io` such as norn.
+    std_io,
+};
+
+/// Serve `app` on the transport `options.transport` names, until canceled or the
+/// server fails.
+pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const App, options: ServeOptions) !void {
+    return switch (options.transport) {
+        .httpz => Transport.serve(io, gpa, app, options),
+        .std_io => IoTransport.serve(io, gpa, app, options),
+    };
+}
+
 /// The SQLite binding behind `Store`.
 pub const sqlite = @import("sqlite.zig");
 
@@ -58,6 +80,9 @@ pub const ServeOptions = struct {
     address: []const u8 = "127.0.0.1",
     port: u16 = 8080,
     db_path: []const u8 = "app.sqlite",
+    /// The HTTP transport: `.httpz` (default) or `.std_io`, which runs under a
+    /// simulated `Io` such as norn (see `IoTransport`).
+    transport: TransportKind = .httpz,
     /// Set by the conformance suite; never in production.
     auto_approve: bool = false,
     /// Operations that still wait for a human when `auto_approve` is on, e.g. the
@@ -1942,6 +1967,7 @@ test "App.handle: wrong method, bad mode, other paths" {
 
 test {
     _ = Transport;
+    _ = IoTransport;
     _ = sqlite;
     _ = store_mod;
     _ = mcp;

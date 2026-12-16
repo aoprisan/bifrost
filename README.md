@@ -15,8 +15,10 @@ retries, actionable errors and a trace of every call.
   print one diagnostic per line. `bifrost new op` scaffolds an operation with its tests,
   and `<app> agents-md` writes your app's `AGENTS.md`.
 - **Deterministic.** Handlers never touch I/O: they read and write through `ctx`. Every
-  call records a trace that replays on exactly what it read. Tests run on `host.Sim`, a
-  simulated `std.Io` with seeded entropy and a manual clock.
+  call records a trace that replays on exactly what it read. Op tests run on `host.Sim`,
+  a simulated `std.Io` with seeded entropy and a manual clock. On the `std_io` transport
+  the whole server runs under [norn](https://github.com/aoprisan/norn), a simulated
+  world with partitions and faults.
 
 ```zig
 pub const Op = bf.op(.{
@@ -49,6 +51,7 @@ pub fn handle(ctx: *bf.Ctx, in: Op.Input) Op.Result { ... }
 | Traces | Every call (HTTP and MCP) records a trace at `/_agent/trace/{id}`. `bf.testing.Harness.replayTrace` reruns it. |
 | Untrusted text | `bf.Untrusted([]const u8)` serialises as `{"untrusted": …}`, with `x-untrusted` in the schema, so callers treat it as data. |
 | MCP | Streamable HTTP: `initialize`, `ping`, `tools/list`, `tools/call`. The Origin header is checked. |
+| Transports | http.zig by default. `ServeOptions.transport = .std_io` (or `<app> serve --transport std_io`) serves on `std.Io.net` and `std.http.Server` alone, so the server runs under a simulated `Io`. Both pass the conformance suite. |
 
 bifrost implements [agent-contract](https://github.com/aoprisan/agents-web-framework) v0.3.0
 (spec copy in `docs/agent-contract.md`). `just conformance` runs the contract's Hurl
@@ -225,6 +228,8 @@ the rules and the milestones.
 ## Status
 
 v0.5.0. All milestones in `AGENTS.md` are done. Public API names are kept stable, and
-any change is recorded in `docs/DECISIONS.md`. Tests run on `host.Sim`, which
-stands in for the simulated `Io` that [norn](https://github.com/aoprisan/norn) will
-provide. Sim covers `App.handle` but not the socket transport.
+any change is recorded in `docs/DECISIONS.md`. Op tests run on `host.Sim`. `sim/norn`
+runs a bifrost server on the `std_io` transport and its clients in a
+[norn](https://github.com/aoprisan/norn) world, through partitions and swarm faults
+(`just test-norn`). SQLite does its own I/O, which norn cannot see, so that test keeps
+the database in memory and does not crash the server.

@@ -15,10 +15,12 @@ src/host/root.zig   bifrost_host: App.handle (routing, envelope, plan/commit, id
 src/host/store.zig  SQLite records, Tx (reads, writes, derived ids), plans, idempotency rows
 src/host/sqlite.zig hand-declared SQLite binding (amalgamation compiled by build.zig)
 src/host/http.zig   host.Transport on http.zig; the only file that imports httpz
+src/host/io_http.zig host.IoTransport on std.Io.net + std.http.Server (runs under norn)
 src/host/sim.zig    host.Sim: simulated std.Io (no files/network, seeded entropy, manual clock)
 src/testing.zig     bf.testing.Harness: call/commit/replay ops and traces on host.Sim
 src/cli/            the `bifrost` CLI: check, test, new op, contract diff (std only)
 examples/invoicing  reference app from agent-contract/reference-app/invoicing.md
+sim/norn            separate package: a bifrost server and clients in a norn world
 ```
 
 `bifrost_host` must not import `bifrost`; galdr depends on it alone.
@@ -53,7 +55,8 @@ examples/invoicing  reference app from agent-contract/reference-app/invoicing.md
 | `just drift` | Regenerates `examples/invoicing/AGENTS.md`; fails if it changed. |
 | `just contract-diff` | `bifrost contract diff` against `examples/invoicing/contract.json`. |
 | `just example` | Runs the invoicing reference app on :8080. |
-| `just conformance` | Runs the agent-contract Hurl suite against the example. |
+| `just conformance` | Runs the agent-contract Hurl suite against the example (`just conformance std_io` on the std.Io transport). |
+| `just test-norn` | `sim/norn`: a bifrost server and its clients under norn, through partitions and swarm faults. |
 
 Run `just check && just test` after every change. Never declare a milestone done with
 either failing.
@@ -148,6 +151,13 @@ either failing.
       2026-12-16 by host and framework tests.
 - [x] **v0.5.0.** `ctx.money` / `Tx.money`, and the v0.4.1 work (v0.4.1 was not
       tagged). Version 0.5.0 (checked 2026-12-16).
+- [x] **norn.** `host.IoTransport` (`ServeOptions.transport = .std_io`,
+      `<app> serve --transport std_io`): HTTP/1.1 on `std.Io.net` and `std.http.Server`,
+      a task per kept-alive connection, server-sent events, the job worker in the same
+      group. The conformance suite passes 13/13 on it. `sim/norn` (norn v0.1.0, pinned by
+      commit) runs an unchanged `main` calling `bf.run` on it with three clients through
+      partitions and swarm faults: exactly-once orders, stable ids across retries, one
+      trace hash per seed. Checked 2026-12-16.
 
 ## Definition of done
 

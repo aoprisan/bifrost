@@ -1,0 +1,22 @@
+//! bifrost under norn: a separate package, so bifrost's users never fetch norn.
+//! `zig build test` here (or `just test-norn` at the root) runs a bifrost server and its
+//! clients inside a simulated world. `NORN_SEED=0x... zig build test` replays one seed.
+
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const bifrost = b.dependency("bifrost", .{ .target = target, .optimize = optimize });
+    const norn = b.dependency("norn", .{ .target = target, .optimize = optimize });
+    const tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("orders.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "bifrost", .module = bifrost.module("bifrost") },
+            .{ .name = "norn", .module = norn.module("norn") },
+        },
+    }) });
+    b.step("test", "Run bifrost under norn").dependOn(&b.addRunArtifact(tests).step);
+}
