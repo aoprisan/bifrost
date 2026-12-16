@@ -59,16 +59,22 @@ runs in the background. A live call, or a commit, that passes input validation a
 the operation's output. Input and idempotency errors are still answered synchronously.
 A retry with the same `Idempotency-Key` and input MUST answer 202 with the same `job`
 URL until the job ends, and the job's `response` (with its own status) afterwards, as
-section 6 replays. Plan mode never starts a job. An operation with `money` or
-`irreversible` effects gets its approval (section 2.2) before its job starts.
+section 6 replays. A retry after the job was `cancelled` starts a new job. Plan mode
+never starts a job: it answers synchronously, as for any operation. An operation with
+`money` or `irreversible` effects gets its approval (section 2.2) before its job starts.
+Domain errors (section 4, 422) MAY be answered synchronously or as the `failed` job's
+`response`; callers MUST handle both.
 
 A job document has a `status` of `queued`, `running`, `succeeded`, `failed` or
 `cancelled`. `succeeded` and `failed` jobs MUST carry `response`, the envelope a
 synchronous call would have returned (`ok` true and false respectively); `queued` and
 `running` jobs MUST NOT. With `Accept: text/event-stream` the server sends one event per
 change, named after the status, whose `data` is the full job document, and closes the
-stream after a terminal status. *(Not covered by the suite: the reference app has no
-long-running operation.)*
+stream after a terminal status. `progress` is optional. This version defines no HTTP
+request to cancel a job; a server MAY cancel `queued` jobs by other means.
+*(Tested with `invoice.totals`: 202 `job_started`, the job document until `succeeded`,
+its `response`, the replay with the same key, the event stream of an
+ended job, and plan mode. Not tested: `queued`/`running` events, `failed` and `cancelled` jobs.)*
 
 ### 2.2 Approvals
 
@@ -109,6 +115,16 @@ errors (section 4) use `type` `urn:agent-contract:{code}`; domain errors use
 { "ok": true, "data": { }, "trace": "tr_…", "truncated": false, "cost": { "units": 1, "remaining": 999 } }
 ```
 
+### 3.1 Cost
+
+An operation whose descriptor has a `cost` reports `cost: { "units", "remaining"? }` in its
+envelopes: `units` is what this call spent (0 for a replay or a refused call) and
+`remaining` what the caller has left, present only when the server enforces a budget.
+Who a caller is (an address, a credential) and how a budget renews are the server's
+choice; a call the caller cannot afford answers 429 `budget_exceeded`, `retryable` true,
+with `retry_after` the seconds until the budget renews. Operations without a `cost`
+have no `cost` member. *(Not covered: the reference app declares no costs.)*
+
 In plan mode the success envelope also carries:
 
 ```json
@@ -132,14 +148,14 @@ extensions):
 | --- | --- | --- |
 | 200 | – | Success (including plan mode). |
 | 202 | `approval_required` | `money`/`irreversible` effect awaiting a human; body has `approval` URL. *(Not covered: the suite auto-approves.)* |
-| 202 | `job_started` | The call runs as a job (section 2.1); body has `job` URL. *(Not covered: the reference app has no long-running operation.)* |
+| 202 | `job_started` | The call runs as a job (section 2.1); body has `job` URL. |
 | 400 | `invalid_input` | Schema violation; `path` = JSON Pointer of the first bad field (of the missing field, when a required one is absent). |
 | 404 | `unknown_op` | No such operation; `next` lists close names. |
 | 409 | `plan_stale` | Data read by the plan changed before commit. |
 | 410 | `plan_expired` | Commit token expired or already used. |
 | 422 | domain code | A declared domain error. |
 | 428 | `idempotency_key_required` | Non-read op called without `Idempotency-Key`. |
-| 429 | `budget_exceeded` | Cost budget exhausted; `retry_after` set. *(Not covered: a caller cannot exhaust a budget on demand.)* |
+| 429 | `budget_exceeded` | Cost budget exhausted (section 3.1); `retry_after` set. *(Not covered: a caller cannot exhaust a budget on demand.)* |
 | 500 | `internal` | Bug. `retryable` true only for transient faults. *(Not covered: no way to cause one.)* |
 
 ## 5. Plan and commit
@@ -147,7 +163,9 @@ extensions):
 1. Caller sends `?mode=plan` with an `Idempotency-Key`.
 2. Server runs the full logic, applies no effect, returns `data` (as it would be) and `plan`.
 3. `POST /op/{name}/commit` with the token and the same `Idempotency-Key` applies exactly
-   the planned effects and returns the same `data`.
+   the planned effects and returns the same `data`. A plan with `external` effects made
+   no outside call, so its commit makes them: `data` that depends on an outside
+   response (a charge id) MAY then differ from the plan's.
 4. If any value the plan read has changed, commit returns 409 `plan_stale` and applies nothing.
 
 Ids created by a plan MUST be derived from the idempotency key so that plan and commit
@@ -184,7 +202,8 @@ Every response has a `trace` id. `/_agent/trace/{id}` returns a trace document
   `{ "target", "key", "version" }`, in order; `version` is `null` when nothing was found.
   Commit compares these versions to decide `plan_stale` (section 5).
 - `decision` is `{ "outcome", "status", "code"? }` with `outcome` one of `ok`, `error`,
-  `approval_required`, `replayed`; `code` is required when `outcome` is `error`.
+  `approval_required`, `job_started`, `replayed`; `code` is required when `outcome` is
+  `error`. A job's run (section 2.1) has its own trace, named by the job's `trace`.
 - `effects` lists the effects actually applied (same shape as plan effects), so it is
   empty for plan mode, errors and replays.
 

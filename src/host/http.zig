@@ -71,9 +71,27 @@ fn toHost(req: *httpz.Request) host.Request {
         .body = req.body() orelse "",
         .idempotency_key = req.header("idempotency-key"),
         .origin = req.header("origin"),
+        .caller = callerOf(req.arena, req.address),
         .event_stream = if (req.header("accept")) |a| std.mem.indexOf(u8, a, "text/event-stream") != null else false,
         .budget = if (req.header("x-agent-budget")) |b| std.fmt.parseInt(usize, std.mem.trim(u8, b, " "), 10) catch null else null,
     };
+}
+
+/// The peer's IP address without its port: who a cost budget charges.
+fn callerOf(arena: std.mem.Allocator, address: std.Io.net.IpAddress) ?[]const u8 {
+    var a = address;
+    switch (a) {
+        inline .ip4, .ip6 => |*x| x.port = 0,
+    }
+    const text = std.fmt.allocPrint(arena, "{f}", .{a}) catch return null;
+    return if (std.mem.endsWith(u8, text, ":0")) text[0 .. text.len - 2] else text;
+}
+
+test "callerOf drops the port" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = try std.Io.net.IpAddress.parse("10.1.2.3", 4321);
+    try std.testing.expectEqualStrings("10.1.2.3", callerOf(arena.allocator(), a) orelse return error.TestUnexpectedResult);
 }
 
 test "adapter maps an http.zig request through App.handle" {

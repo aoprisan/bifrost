@@ -3,6 +3,54 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-16: `ctx.external` (outside services). The contract only names the `external`
+  effect, so the design is bifrost's own:
+  - **Declaring:** `bf.external(.{ name, doc, Request, Response, planned })` declares a
+    service. Handlers call `ctx.external(E, req)`, which needs `.external`.
+  - **Implementing:** the code that does the I/O is a plain function wired in `main`
+    with `ServeOptions.externals = bf.externals(.{ .{ E, impl } })`. Handlers still never
+    touch I/O. galdr can supply its own `host.Externals`.
+  - **Live mode:** the host calls the service inside the call's transaction (holding the
+    store lock), passing `key`, a hash of the op, its Idempotency-Key and the call's
+    position. A retry after a failure sends the same key, so services with idempotency
+    keys (payment APIs) charge once. A failure is 500 `internal`, retryable, and the
+    call's writes roll back; whatever the service already did stays done.
+  - **Plan mode:** nothing is called; `planned(req)` stands in. The plan lists an
+    `external` effect, `call <service>`.
+  - **Commit:** applying a plan's stored writes would skip the call, so a plan that made
+    outside calls is committed by running the call live again with the planned input,
+    key and ids, after the staleness check. Its `data` can therefore differ from the
+    plan's (the real response, not `planned`), a deviation from "returns the same data"
+    in contract section 5.
+  - **Traces:** the replay record keeps `externals: [{service, request, response}]`;
+    replay hands them back and never calls out. The contract's trace document shows
+    the calls as `external` effects only.
+  - **Tests:** `Harness.stub(E, fn)` answers calls (the simulated Io has no network);
+    `Harness.external_calls` lists them. Without a stub a call fails.
+  - **Not in the example:** the reference app has no outside service.
+- 2026-12-16: Cost budgets (contract sections 3 and 4). An op's `.cost` is what one
+  call spends. `ServeOptions.cost_budget = .{ .units, .window_ns }` (default window
+  1 h) limits each caller. The spec says neither who a caller is nor how a budget
+  renews, so:
+  - **Who:** the caller is the peer's IP address (`Request.caller`, set by the
+    transport), shared by HTTP and MCP. The contract has no caller identity, and an
+    address needs no auth. Behind a proxy all calls share one budget until there is an
+    identity to use; galdr or another transport can set `caller` differently.
+  - **Window:** fixed, starting at the caller's first charged call. A call that costs
+    more than what is left answers 429 `budget_exceeded`, `retryable`, with
+    `retry_after` = seconds until the window ends; the refusal itself is free.
+  - **What is charged:** every answered call of a priced op (live, plan, commit, a job's
+    start, and errors including `invalid_input`), so probing is not free. Replays cost
+    0. A job's run is not charged again.
+  - **Envelope:** priced ops carry `cost: {units, remaining}`; `remaining` only under
+    a budget. Ops without a cost have no `cost` member and are never refused.
+  - **Storage:** usage lives in a `budgets` table in the app's database, so it survives
+    restarts.
+  - **Not tested by the suite:** the reference app declares no costs. Covered by host
+    and framework tests, and checked end to end on a server with `invoice.get` priced
+    and a 5-unit budget (envelopes validated against the contract's schemas).
+  - **Naming:** `App.cost_budget`, not `budget`, because `Request.budget` is already
+    the `X-Agent-Budget` token budget.
 - 2026-12-16: Jobs (contract 2.1). `bf.op(.{ .job = true, ... })` sets `Route.job` and
   `"job": true` in the descriptor. A live call or commit only decodes the input
   (`Call.validate_only`) before answering 202 `job_started`; business errors arrive in
@@ -22,15 +70,21 @@ here, newest first, one short entry each: date, decision, why.
     valid when queued) but still answers 409 `plan_stale` if the data changed.
   - A gated job op asks for approval first; approving starts the job, and the approval's
     `response` is then the 202 `job_started` envelope.
-  - trace.schema.json has no job outcome, so a start is traced as outcome `error` with
-    code `job_started`, status 202. The run gets its own trace, named by the job's
-    `trace`. Worth a contract follow-up.
+  - trace.schema.json had no job outcome, so a start was traced as outcome `error` with
+    code `job_started`, status 202. Contract v0.2.0 adds outcome `job_started`, used
+    since. The run gets its own trace, named by the job's `trace`.
   - SSE polls the job every 50 ms and sends one event per status change; the transport
     writes them as chunks.
-  - The invoicing example declares no job op: the suite pins it at exactly 6 ops. Jobs
-    are covered by the host and framework tests, and were checked end to end on a server
+  - The invoicing example declared no job op while the suite pinned it at exactly 6 ops
+    (it now has `invoice.totals`, see contract v0.2.0 below). Jobs were covered by the host and framework tests, and were checked end to end on a server
     with `invoice.list` made a job (job and envelope documents validated with the
     contract's schemas).
+- 2026-12-16: Conformance pin moved to agents-web-framework v0.2.0 (296d6f0, PR #3): the
+  reference app gains the job op `invoice.totals` (a customer's invoice count and total,
+  `.job = true`), the suite gains `02-jobs.hurl` and counts 7 ops, trace outcome
+  `job_started` is standard, and spec 3.1 describes `cost` and 429 `budget_exceeded` as
+  bifrost implements them. A missing customer fails the job with `customer_not_found`
+  as its response; the spec allows either that or an immediate 404. bifrost 0.2.0.
 - 2026-12-16: `approvals` and `contract diff` bounds were missing from `main`: their
   commits (06a1719, bfd80e2) were made after PR #4's head and dropped when the branch
   was reset. Cherry-picked back; the approval docs had landed in #6 without the code.

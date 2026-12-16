@@ -63,6 +63,52 @@ pub fn Harness(comptime ops: anytype) type {
         arena_state: std.heap.ArenaAllocator,
         store: host.Store,
         sim: host.Sim,
+        /// Set to test cost budgets as `serve` would apply them; calls are charged to
+        /// `caller`.
+        cost_budget: ?host.CostBudget = null,
+        caller: ?[]const u8 = null,
+        stubs: std.ArrayList(Stub) = .empty,
+        /// Every outside call that reached a stub, in order (plan mode calls none).
+        external_calls: std.ArrayList(ExternalCall) = .empty,
+
+        const Stub = struct { name: []const u8, call: *const fn (std.mem.Allocator, []const u8) anyerror![]const u8 };
+        pub const ExternalCall = struct { service: []const u8, request: []const u8, key: []const u8 };
+
+        /// Answer calls to outside service `E` with `f` instead of the real service (a
+        /// Harness has no network). Without a stub, a call fails with `ExternalFailed`.
+        pub fn stub(h: *Self, comptime E: type, comptime f: fn (E.Request) anyerror!E.Response) !void {
+            const Wrap = struct {
+                fn call(arena_: std.mem.Allocator, body: []const u8) anyerror![]const u8 {
+                    const typed = try std.json.parseFromSliceLeaky(E.Request, arena_, body, .{ .allocate = .alloc_always });
+                    return std.json.Stringify.valueAlloc(arena_, try f(typed), .{});
+                }
+            };
+            try h.stubs.append(h.arena(), .{ .name = E.name, .call = Wrap.call });
+        }
+
+        fn callStub(ctx: ?*const anyopaque, req: host.ExternalRequest) anyerror![]const u8 {
+            const h: *Self = @ptrCast(@alignCast(@constCast(ctx.?)));
+            for (h.stubs.items) |st| if (std.mem.eql(u8, st.name, req.service)) {
+                try h.external_calls.append(h.arena(), .{
+                    .service = try h.arena().dupe(u8, req.service),
+                    .request = try h.arena().dupe(u8, req.request),
+                    .key = try h.arena().dupe(u8, req.key),
+                });
+                return st.call(req.arena, req.request);
+            };
+            return error.NoStub;
+        }
+
+        /// The app as `serve` would run it, on this Harness's store, clock and stubs.
+        fn hostApp(h: *Self) host.App {
+            return .{
+                .io = h.io(),
+                .routes = &table,
+                .store = &h.store,
+                .cost_budget = h.cost_budget,
+                .externals = .{ .ctx = h, .call = callStub },
+            };
+        }
 
         pub fn init(gpa: std.mem.Allocator) !Self {
             return .{ .arena_state = .init(gpa), .store = try host.Store.open(":memory:"), .sim = .init(sim_seed) };
@@ -194,7 +240,7 @@ pub fn Harness(comptime ops: anytype) type {
         pub fn decide(h: *Self, waiting: Reply, yes: bool, reason: ?[]const u8) !Reply {
             const url = (waiting.envelope.get("approval") orelse return error.NoApproval).string;
             const id = url[std.mem.lastIndexOfScalar(u8, url, '/').? + 1 ..];
-            const app: host.App = .{ .io = h.io(), .routes = &table, .store = &h.store };
+            const app = h.hostApp();
             const doc = try app.decide(h.arena(), id, yes, reason);
             const v = try std.json.parseFromSliceLeaky(std.json.Value, h.arena(), doc, .{});
             return .{ .status = 200, .body = doc, .envelope = v.object, .replayed = false };
@@ -210,7 +256,7 @@ pub fn Harness(comptime ops: anytype) type {
         /// ran. Jobs never run on their own in a Harness, so a test sees `queued` until
         /// it calls this.
         pub fn runJobs(h: *Self) !usize {
-            const app: host.App = .{ .io = h.io(), .routes = &table, .store = &h.store };
+            const app = h.hostApp();
             return app.runJobs(h.arena_state.child_allocator);
         }
 
@@ -234,8 +280,8 @@ pub fn Harness(comptime ops: anytype) type {
         }
 
         fn request(h: *Self, method: @FieldType(host.Request, "method"), path: []const u8, query: []const u8, body: []const u8, key: ?[]const u8) !Reply {
-            const app: host.App = .{ .io = h.io(), .routes = &table, .store = &h.store };
-            const res = app.handle(h.arena(), .{ .method = method, .path = path, .query = query, .body = body, .idempotency_key = key });
+            const app = h.hostApp();
+            const res = app.handle(h.arena(), .{ .method = method, .path = path, .query = query, .body = body, .idempotency_key = key, .caller = h.caller });
             const v = try std.json.parseFromSliceLeaky(std.json.Value, h.arena(), res.body, .{});
             return .{ .status = res.status, .body = res.body, .envelope = v.object, .replayed = res.replayed };
         }

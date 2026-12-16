@@ -7,6 +7,7 @@ pub const all = .{
     @import("ops/invoice_get.zig"),
     @import("ops/invoice_list.zig"),
     @import("ops/invoice_issue.zig"),
+    @import("ops/invoice_totals.zig"),
     // bifrost: new ops go above this line
 };
 

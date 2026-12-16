@@ -19,6 +19,7 @@ Reference invoicing app for the agent contract: customers and draft invoices, am
 | `invoice.get` | read | none | `invoice_not_found` → `invoice.list` |
 | `invoice.list` | read | none | none |
 | `invoice.issue` | write, irreversible | key_required | `invoice_not_found` → `invoice.list`; `already_issued` → `invoice.get` |
+| `invoice.totals` | read (job) | none | `customer_not_found` → `customer.search` |
 
 ## Rules for changing this app
 
@@ -26,7 +27,10 @@ Reference invoicing app for the agent contract: customers and draft invoices, am
   `pub fn handle(ctx: *bf.Ctx, in: Op.Input) Op.Result`, registered in `ops.zig`.
   `bifrost new op <name>` creates the file, a plan-mode test and a replay fixture.
 - Handlers reach data only through `ctx` (`read`, `list`, `insert`, `update`,
-  `delete`) and allocate from `ctx.arena`. Importing `std.net`, `std.fs`, `std.http`,
+  `delete`) and allocate from `ctx.arena`. Outside services go through
+  `ctx.external(E, request)` with `E = bf.external(...)` (op effect `.external`); their
+  implementations live outside `ops/` and are wired in `main` with
+  `.externals = bf.externals(...)`. Tests stub them with `Harness.stub`. Importing `std.net`, `std.fs`, `std.http`,
   `std.process`, `std.posix` or `std.Io.Dir`/`File`/`net` in an op file is rule
   `handler-io`; a second `bf.op` in one file is rule `one-op-per-file`.
 - Any effect other than `.read` needs `.idempotency = .key_required`
@@ -37,6 +41,9 @@ Reference invoicing app for the agent contract: customers and draft invoices, am
 - Ops declared `.job = true` run in the background: callers get 202 `job_started`
   with a `job` URL. Test them with `Harness.runJobs` and `Harness.job`;
   `<app> jobs [list [--all] | cancel ID]` shows and cancels them.
+- `.cost = N` makes each call spend N units of the caller's budget
+  (`ServeOptions.cost_budget`, per peer IP address and window); callers get 429
+  `budget_exceeded` with `retry_after` once it is spent. Test with `Harness.cost_budget`.
 - Output and record fields holding text from users or third parties are
   `bf.Untrusted([]const u8)`, sent as `{"untrusted": ...}`; set them with
   `bf.untrusted(text)` and read `.value`. Not allowed in `Input`

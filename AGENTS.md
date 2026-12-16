@@ -29,8 +29,9 @@ examples/invoicing  reference app from agent-contract/reference-app/invoicing.md
    bypass `Io`. Never use `std.time.timestamp()` or a global PRNG: time and randomness
    come from `Io` so simulation stays deterministic.
 2. **Handlers never touch I/O.** They receive `*Ctx` and use `ctx.read`, `ctx.list`,
-   `ctx.insert`, `ctx.update`, `ctx.delete` (and `ctx.external` later). A handler file that imports `std.net`, `std.fs` or `std.http` is a
-   bug. `bifrost check` must flag it.
+   `ctx.insert`, `ctx.update`, `ctx.delete` and `ctx.external` (outside services,
+   implemented outside `ops/`). A handler file that imports `std.net`, `std.fs` or
+   `std.http` is a bug. `bifrost check` must flag it.
 3. **Comptime does the contract.** Schemas, descriptors and routing tables are computed at
    comptime from the op declaration. No runtime reflection, no hand-written JSON.
 4. **Contract violations are compile errors** with a message that names the rule, e.g.
@@ -115,7 +116,20 @@ either failing.
       `Accept: text/event-stream`). The transport's worker runs them; retries with the
       key return the job, then its response. Commits and approvals start jobs too.
       `Harness.runJobs` / `Harness.job`; `<app> jobs [list [--all] | cancel ID]`.
-      Checked 2026-12-16 by tests, and end to end on a server. The suite has no job op.
+      Checked 2026-12-16 by tests, and end to end on a server. Contract v0.2.0 adds the
+      job op `invoice.totals` to the reference app and `02-jobs.hurl` to the suite.
+- [x] **Cost budgets.** `.cost = N` ops report `cost: {units, remaining}`;
+      `ServeOptions.cost_budget` limits each caller (peer IP) per window, answering 429
+      `budget_exceeded` with `retry_after`. `Harness.cost_budget` / `.caller` for tests.
+      Checked 2026-12-16 by tests and end to end on a server. The suite has no priced op.
+- [x] **Outside services.** `bf.external` declares a service, `ctx.external` calls it
+      (`.external` effect): live through `ServeOptions.externals = bf.externals(...)` with
+      a retry-stable key, `planned` in plan mode, recorded responses on replay. A plan
+      with outside calls commits by running the call live. `Harness.stub` for tests.
+      Checked 2026-12-16 by host and framework tests.
+- [x] **Contract v0.2.0.** The pin moves to agent-contract v0.2.0: `just conformance`
+      passes all 10 files (94 requests), `02-jobs.hurl` included; traces use outcome
+      `job_started`. Version 0.2.0 (checked 2026-12-16).
 
 ## Definition of done
 
