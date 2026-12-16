@@ -67,8 +67,11 @@ pub const ServeOptions = struct {
     /// Browser origins allowed to call `/mcp` besides localhost ones (MCP requires
     /// Origin validation against DNS rebinding), e.g. "https://app.example.com".
     allowed_origins: []const []const u8 = &.{},
-    /// Cost units each caller (peer IP address) may spend per window; null: unlimited.
+    /// Cost units each caller may spend per window; null: unlimited.
     cost_budget: ?CostBudget = null,
+    /// Who a caller is for `cost_budget`; null: the peer's IP address. Set it behind a
+    /// reverse proxy or when callers authenticate (see `callers`).
+    caller_of: ?CallerFn = null,
     /// How operations reach outside services (`Tx.external`); null: they cannot.
     externals: ?Externals = null,
 };
@@ -126,10 +129,106 @@ pub const Request = struct {
     /// events, contract 2.1).
     event_stream: bool = false,
     /// Who is calling, for cost budgets (`App.cost_budget`): the transport sets the peer's
-    /// IP address. Calls without one share the budget of caller "-".
+    /// IP address, and `App.caller_of`, when set, replaces it. Calls without one share
+    /// the budget of caller "-".
     caller: ?[]const u8 = null,
+    /// The request's headers, for `App.caller_of`; null when the transport offers none.
+    headers: ?Headers = null,
 
     pub const Method = enum { GET, POST, other };
+};
+
+/// Header lookup a transport hands to `App.caller_of`: `get(ctx, name)` returns the
+/// value of header `name` (lowercase, e.g. "authorization"), or null.
+pub const Headers = struct {
+    ctx: *const anyopaque,
+    get: *const fn (ctx: *const anyopaque, name: []const u8) ?[]const u8,
+};
+
+/// What `App.caller_of` sees of one request.
+pub const CallerSource = struct {
+    /// For text the answer allocates; it lives as long as the request.
+    arena: std.mem.Allocator,
+    /// The peer's IP address without its port, as the transport saw it.
+    peer: ?[]const u8,
+    headers: ?Headers = null,
+
+    /// The value of header `name` (lowercase), trimmed; null when absent or empty.
+    pub fn header(s: CallerSource, name: []const u8) ?[]const u8 {
+        const h = s.headers orelse return null;
+        const v = std.mem.trim(u8, h.get(h.ctx, name) orelse return null, " \t");
+        return if (v.len == 0) null else v;
+    }
+};
+
+/// Decides who a request is for cost budgets (contract 3.1 leaves that to the server).
+/// The answer names the budget the call spends from; null puts the call in the shared
+/// budget "-". Ready-made ones are in `callers`.
+pub const CallerFn = *const fn (CallerSource) ?[]const u8;
+
+/// Ready-made `CallerFn`s for `ServeOptions.caller_of`. Each answer carries a prefix
+/// (`ip:`, `id:`, `cred:`) so one kind of identity cannot spend another's budget.
+pub const callers = struct {
+    /// The peer's IP address: the default when `caller_of` is null (then without the
+    /// `ip:` prefix). Wrong behind a reverse proxy, where every call has the proxy's
+    /// address; see `forwardedFor`.
+    pub fn peer(s: CallerSource) ?[]const u8 {
+        return prefixed(s.arena, "ip:", s.peer orelse return null);
+    }
+
+    /// The value of header `name` (lowercase, e.g. "x-agent-id"), or the peer address
+    /// when absent. Any client can send any value, so use it only behind a gateway that
+    /// authenticates callers and sets the header itself.
+    pub fn header(comptime name: []const u8) CallerFn {
+        return struct {
+            fn f(s: CallerSource) ?[]const u8 {
+                const v = s.header(name) orelse return peer(s);
+                return prefixed(s.arena, "id:", v);
+            }
+        }.f;
+    }
+
+    /// A hash of the `Authorization` header (16 hex digits of its SHA-256), or the peer
+    /// address when absent: each credential gets its own budget, and the credential
+    /// itself is never stored.
+    pub fn credential(s: CallerSource) ?[]const u8 {
+        const v = s.header("authorization") orelse return peer(s);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(v, &digest, .{});
+        const hex = std.fmt.bytesToHex(digest[0..8], .lower);
+        return prefixed(s.arena, "cred:", &hex);
+    }
+
+    /// Behind reverse proxies at the addresses in `trusted`: the client address from
+    /// `X-Forwarded-For`, read right to left past trusted entries. A request that did
+    /// not come from a trusted proxy is charged to its peer address, so clients cannot
+    /// pick a budget by sending the header themselves.
+    pub fn forwardedFor(comptime trusted: []const []const u8) CallerFn {
+        return struct {
+            fn isTrusted(addr: []const u8) bool {
+                for (trusted) |t| if (std.mem.eql(u8, t, addr)) return true;
+                return false;
+            }
+            fn f(s: CallerSource) ?[]const u8 {
+                const p = s.peer orelse return null;
+                if (!isTrusted(p)) return peer(s);
+                const xff = s.header("x-forwarded-for") orelse return peer(s);
+                var it = std.mem.splitBackwardsScalar(u8, xff, ',');
+                var last: ?[]const u8 = null;
+                while (it.next()) |raw| {
+                    const addr = std.mem.trim(u8, raw, " \t");
+                    if (addr.len == 0) continue;
+                    last = addr;
+                    if (!isTrusted(addr)) break;
+                }
+                return prefixed(s.arena, "ip:", last orelse p);
+            }
+        }.f;
+    }
+
+    fn prefixed(arena: std.mem.Allocator, prefix: []const u8, v: []const u8) ?[]const u8 {
+        return std.mem.concat(arena, u8, &.{ prefix, v }) catch null;
+    }
 };
 
 /// A transport-neutral HTTP response; `body` is JSON allocated from the request arena.
@@ -250,6 +349,8 @@ pub const App = struct {
     /// Cost budget per caller; null means calls are not limited (the envelope still
     /// reports the `units` of ops with a cost).
     cost_budget: ?CostBudget = null,
+    /// Who a caller is for `cost_budget` (`Request.caller` when null).
+    caller_of: ?CallerFn = null,
     /// Outside services reachable through `Tx.external`.
     externals: ?Externals = null,
 
@@ -257,7 +358,9 @@ pub const App = struct {
     pub fn handle(app: *const App, arena: std.mem.Allocator, req: Request) Response {
         var trace_buf: [trace_len]u8 = undefined;
         const trace = app.newTraceId(&trace_buf);
-        return app.route(arena, req, trace) catch |err| {
+        var who = req;
+        if (app.caller_of) |f| who.caller = f(.{ .arena = arena, .peer = req.caller, .headers = req.headers });
+        return app.route(arena, who, trace) catch |err| {
             var p = Problem.framework(500, "internal", "Internal error");
             p.detail = @errorName(err);
             p.retryable = true;
@@ -2077,6 +2180,94 @@ fn budgetCall(app: *const App, arena: std.mem.Allocator, req: Request) !struct {
 fn costOf(env: std.json.ObjectMap) ![2]?i64 {
     const c = (env.get("cost") orelse return error.NoCost).object;
     return .{ c.get("units").?.integer, if (c.get("remaining")) |r| r.integer else null };
+}
+
+/// Headers for tests: a list of lowercase name/value pairs.
+const TestHeaders = struct {
+    pairs: []const [2][]const u8,
+    fn get(ctx: *const anyopaque, name: []const u8) ?[]const u8 {
+        const h: *const TestHeaders = @ptrCast(@alignCast(ctx));
+        for (h.pairs) |p| if (std.mem.eql(u8, p[0], name)) return p[1];
+        return null;
+    }
+    fn headers(h: *const TestHeaders) Headers {
+        return .{ .ctx = h, .get = get };
+    }
+};
+
+test "callers: peer, header, credential and forwardedFor" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const none: TestHeaders = .{ .pairs = &.{} };
+    const bare: CallerSource = .{ .arena = arena, .peer = "10.0.0.1", .headers = none.headers() };
+
+    try testing.expectEqualStrings("ip:10.0.0.1", callers.peer(bare).?);
+    try testing.expect(callers.peer(.{ .arena = arena, .peer = null }) == null);
+
+    const by_id = callers.header("x-agent-id");
+    const with_id: TestHeaders = .{ .pairs = &.{.{ "x-agent-id", " agent-7 " }} };
+    try testing.expectEqualStrings("id:agent-7", by_id(.{ .arena = arena, .peer = "10.0.0.1", .headers = with_id.headers() }).?);
+    try testing.expectEqualStrings("ip:10.0.0.1", by_id(bare).?);
+
+    const tok_a: TestHeaders = .{ .pairs = &.{.{ "authorization", "Bearer a" }} };
+    const tok_b: TestHeaders = .{ .pairs = &.{.{ "authorization", "Bearer b" }} };
+    const ca = callers.credential(.{ .arena = arena, .peer = "10.0.0.1", .headers = tok_a.headers() }).?;
+    const cb = callers.credential(.{ .arena = arena, .peer = "10.0.0.1", .headers = tok_b.headers() }).?;
+    try testing.expect(std.mem.startsWith(u8, ca, "cred:") and ca.len == "cred:".len + 16);
+    try testing.expect(!std.mem.eql(u8, ca, cb));
+    try testing.expect(std.mem.indexOf(u8, ca, "Bearer") == null);
+    try testing.expectEqualStrings(ca, callers.credential(.{ .arena = arena, .peer = "10.9.9.9", .headers = tok_a.headers() }).?);
+    try testing.expectEqualStrings("ip:10.0.0.1", callers.credential(bare).?);
+
+    const xff = callers.forwardedFor(&.{ "10.0.0.1", "10.0.0.2" });
+    const chain: TestHeaders = .{ .pairs = &.{.{ "x-forwarded-for", "6.6.6.6, 203.0.113.9, 10.0.0.2" }} };
+    // From a trusted proxy: the rightmost untrusted address, not the spoofable leftmost.
+    try testing.expectEqualStrings("ip:203.0.113.9", xff(.{ .arena = arena, .peer = "10.0.0.1", .headers = chain.headers() }).?);
+    // From anyone else the header is ignored.
+    try testing.expectEqualStrings("ip:198.51.100.4", xff(.{ .arena = arena, .peer = "198.51.100.4", .headers = chain.headers() }).?);
+    // A trusted proxy without the header, or with only trusted entries.
+    try testing.expectEqualStrings("ip:10.0.0.1", xff(bare).?);
+    const only: TestHeaders = .{ .pairs = &.{.{ "x-forwarded-for", "10.0.0.2" }} };
+    try testing.expectEqualStrings("ip:10.0.0.2", xff(.{ .arena = arena, .peer = "10.0.0.1", .headers = only.headers() }).?);
+}
+
+test "budgets: App.caller_of decides whose budget a call spends, for /op and /mcp" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try Store.open(":memory:");
+    defer store.close();
+    var sim: Sim = .init(1);
+    const app: App = .{
+        .io = sim.io(),
+        .routes = &budget_routes,
+        .store = &store,
+        .cost_budget = .{ .units = 4 },
+        .caller_of = callers.header("x-agent-id"),
+    };
+    const agent_a: TestHeaders = .{ .pairs = &.{.{ "x-agent-id", "a" }} };
+    const agent_b: TestHeaders = .{ .pairs = &.{.{ "x-agent-id", "b" }} };
+    // Same address, different agents: separate budgets.
+    const req_a: Request = .{ .method = .POST, .path = "/op/test.priced", .body = "{}", .caller = "10.0.0.1", .headers = agent_a.headers() };
+    const req_b: Request = .{ .method = .POST, .path = "/op/test.priced", .body = "{}", .caller = "10.0.0.1", .headers = agent_b.headers() };
+    _, const a1 = try budgetCall(&app, arena, req_a);
+    try testing.expectEqual([2]?i64{ 2, 2 }, try costOf(a1));
+    _, const b1 = try budgetCall(&app, arena, req_b);
+    try testing.expectEqual([2]?i64{ 2, 2 }, try costOf(b1));
+    _, const a2 = try budgetCall(&app, arena, req_a);
+    try testing.expectEqual([2]?i64{ 2, 0 }, try costOf(a2));
+    const refused, _ = try budgetCall(&app, arena, req_a);
+    try testing.expectEqual(@as(u16, 429), refused.status);
+
+    // MCP tools/call spends from the same budget as /op.
+    const call_body =
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"test_priced","arguments":{}}}
+    ;
+    const called = app.handle(arena, .{ .method = .POST, .path = "/mcp", .headers = agent_b.headers(), .caller = "10.0.0.1", .body = call_body });
+    try testing.expect(std.mem.indexOf(u8, called.body, "\"isError\":false") != null);
+    const b_after, _ = try budgetCall(&app, arena, req_b);
+    try testing.expectEqual(@as(u16, 429), b_after.status);
 }
 
 test "budgets: cost in the envelope, 429 budget_exceeded, per caller, per window" {

@@ -361,7 +361,7 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, comptime ops: anytype, options:
     if (info.public_url == null) info.public_url = std.fmt.bufPrint(&url_buf, "http://{s}:{d}", .{ options.address, options.port }) catch null;
     const docs = try contract.build(gpa, ops, info, &descs);
     defer contract.free(gpa, docs);
-    const app: host.App = .{ .io = io, .routes = &table, .store = &store, .docs = docs, .allowed_origins = options.allowed_origins, .auto_approve = options.auto_approve, .auto_approve_except = options.auto_approve_except, .cost_budget = options.cost_budget, .externals = options.externals };
+    const app: host.App = .{ .io = io, .routes = &table, .store = &store, .docs = docs, .allowed_origins = options.allowed_origins, .auto_approve = options.auto_approve, .auto_approve_except = options.auto_approve_except, .cost_budget = options.cost_budget, .caller_of = options.caller_of, .externals = options.externals };
     if (options.auto_approve) std.log.warn("AUTO-APPROVE is on: money/irreversible operations run without a human (conformance testing only)", .{});
     return host.Transport.serve(io, gpa, &app, options);
 }
