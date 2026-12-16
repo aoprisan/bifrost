@@ -29,8 +29,8 @@ examples/invoicing  reference app from agent-contract/reference-app/invoicing.md
    bypass `Io`. Never use `std.time.timestamp()` or a global PRNG: time and randomness
    come from `Io` so simulation stays deterministic.
 2. **Handlers never touch I/O.** They receive `*Ctx` and use `ctx.read`, `ctx.list`,
-   `ctx.insert`, `ctx.update`, `ctx.delete` and `ctx.external` (outside services,
-   implemented outside `ops/`). A handler file that imports `std.net`, `std.fs` or
+   `ctx.insert`, `ctx.update`, `ctx.delete`, `ctx.external` and `ctx.money` (outside
+   services, implemented outside `ops/`). A handler file that imports `std.net`, `std.fs` or
    `std.http` is a bug. `bifrost check` must flag it.
 3. **Comptime does the contract.** Schemas, descriptors and routing tables are computed at
    comptime from the op declaration. No runtime reflection, no hand-written JSON.
@@ -140,6 +140,14 @@ either failing.
 - [x] **v0.4.1.** README with a getting-started walkthrough run on a new app;
       `bifrost test` passes `-Dsim-seed` only with `--sim`, and a fresh database
       logs no upgrade-column errors. Version 0.4.1 (checked 2026-12-16).
+
+- [x] **Money.** `ctx.money(E, request)` / `Tx.money` move money through an outside
+      service: the `external` path (plan pretends, replay reuses, commit runs live,
+      retry-stable key), listed as a `money` effect and recorded with `"money": true`.
+      Ops declare `.money`, so the approval gate holds the call first. Checked
+      2026-12-16 by host and framework tests.
+- [x] **v0.5.0.** `ctx.money` / `Tx.money`, and the v0.4.1 work (v0.4.1 was not
+      tagged). Version 0.5.0 (checked 2026-12-16).
 
 ## Definition of done
 

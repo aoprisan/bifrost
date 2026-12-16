@@ -3,6 +3,15 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-16: Money (`ctx.money` / `Tx.money`). The contract names a `money` effect class
+  but not how money moves, and an app moves it through a payments provider, so a money
+  call is an outside call: same services (`bf.external`, `ServeOptions.externals`), same
+  key, plan, replay and commit rules. The difference is what a reader sees: plans,
+  traces and records list it as a `money` effect (`target` the service, summary `move
+  money via <service>`), not `external`, and the op must declare `.money`, which puts
+  it behind the approval gate. Records mark the call `"money": true` (absent for an
+  ordinary call, so older records read the same); replay refuses a recorded call whose
+  kind differs, as it refuses another service.
 - 2026-12-16: No `bifrost new app`. The README's getting-started section gives the four
   files of a new app (`build.zig`, `build.zig.zon` via `zig fetch --save`, `main.zig`,
   `ops.zig` with the marker line). The app's build.zig installs the CLI from the
