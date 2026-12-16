@@ -66,6 +66,30 @@ pub const ServeOptions = struct {
     allowed_origins: []const []const u8 = &.{},
     /// Cost units each caller (peer IP address) may spend per window; null: unlimited.
     cost_budget: ?CostBudget = null,
+    /// How operations reach outside services (`Tx.external`); null: they cannot.
+    externals: ?Externals = null,
+};
+
+/// One call to an outside service, as `Externals.call` receives it.
+pub const ExternalRequest = struct {
+    io: std.Io,
+    /// The call's arena: allocate the response from it.
+    arena: std.mem.Allocator,
+    /// The service's name, e.g. `payments.charge`.
+    service: []const u8,
+    /// The request as JSON.
+    request: []const u8,
+    /// An idempotency key for the service, the same whenever this call is retried
+    /// (derived from the op, its Idempotency-Key and the call's position).
+    key: []const u8,
+};
+
+/// The app's outside services: `call` performs one call and returns the response JSON.
+/// It runs in `.live` mode only, inside the call's transaction and the store lock; an
+/// error fails the operation with 500 `internal` (retryable) and rolls it back.
+pub const Externals = struct {
+    ctx: ?*const anyopaque = null,
+    call: *const fn (ctx: ?*const anyopaque, req: ExternalRequest) anyerror![]const u8,
 };
 
 const store_mod = @import("store.zig");
@@ -221,6 +245,8 @@ pub const App = struct {
     /// Cost budget per caller; null means calls are not limited (the envelope still
     /// reports the `units` of ops with a cost).
     cost_budget: ?CostBudget = null,
+    /// Outside services reachable through `Tx.external`.
+    externals: ?Externals = null,
 
     /// Answer one request. Never fails: an internal failure becomes a 500 envelope.
     pub fn handle(app: *const App, arena: std.mem.Allocator, req: Request) Response {
@@ -320,7 +346,7 @@ pub const App = struct {
         };
         if (mode == .live and app.gates(r)) return app.gate(arena, r, body, key.?, trace, rec);
         if (mode == .live and r.job) return app.startJob(arena, r, body, key, trace);
-        return app.execute(arena, r, mode, body, key, trace, null, null, rec);
+        return app.execute(arena, r, mode, body, key, trace, null, null, null, rec);
     }
 
     /// A live call of a job op: check the input (the handler does not run), then queue
@@ -465,7 +491,7 @@ pub const App = struct {
             const res = if (r.job)
                 try app.enqueueJob(arena, r.name, a.input, a.idem_key, null, trace, now)
             else
-                try app.execute(arena, r, .live, a.input, a.idem_key, trace, null, null, &rec);
+                try app.execute(arena, r, .live, a.input, a.idem_key, trace, null, null, null, &rec);
             app.record(arena, trace, r.name, "live", a.input, a.idem_key, started, res, rec);
             a.status = "approved";
             a.response = res.body;
@@ -509,7 +535,7 @@ pub const App = struct {
             const out = if (j.commit_token != null)
                 app.commitLocked(arena, body, key, trace, r, &rec, true)
             else
-                app.execute(arena, r, .live, body, key, trace, null, null, &rec);
+                app.execute(arena, r, .live, body, key, trace, null, null, null, &rec);
             break :blk out catch |err| {
                 var p = Problem.framework(500, "internal", "Internal error");
                 p.detail = @errorName(err);
@@ -655,12 +681,15 @@ pub const App = struct {
         input: ?[]const u8 = null,
         /// The versions a commit checked: its plan's reads.
         plan_reads: []const store_mod.Read = &.{},
+        /// Outside calls the handler made, with their responses (replay hands them back).
+        externals: []const store_mod.ExternalCall = &.{},
     };
 
     /// `run` without the lock and the trace. `id_seed` overrides the seed for new
     /// ids (trace replay); otherwise it is the key, or random.
-    /// `now_ns` likewise overrides the call's clock (trace replay).
-    fn execute(app: *const App, arena: std.mem.Allocator, r: Route, mode: Mode, body: []const u8, key: ?[]const u8, trace: []const u8, id_seed: ?[]const u8, now_ns: ?i64, rec: *Recording) !Response {
+    /// `now_ns` likewise overrides the call's clock, and `recorded_externals` the
+    /// responses of outside calls (trace replay).
+    fn execute(app: *const App, arena: std.mem.Allocator, r: Route, mode: Mode, body: []const u8, key: ?[]const u8, trace: []const u8, id_seed: ?[]const u8, now_ns: ?i64, recorded_externals: ?[]const store_mod.ExternalCall, rec: *Recording) !Response {
         const input_hash = try store_mod.hashHex(arena, body);
         if (r.idempotency_key_required and id_seed == null) {
             if (try app.store.recall(arena, r.name, key.?)) |m| {
@@ -680,11 +709,14 @@ pub const App = struct {
             .mode = mode,
             .op = r.name,
             .id_seed = id_seed orelse key orelse try app.randomHex(arena, 16),
+            .externals = app.externals,
+            .io = app.io,
+            .recorded_externals = recorded_externals,
         };
         const now: i64 = now_ns orelse @intCast(std.Io.Clock.real.now(app.io).nanoseconds);
         const call: Call = .{ .arena = arena, .mode = mode, .body = body, .idempotency_key = key, .now_ns = now, .tx = &tx };
         const outcome = r.call(&call);
-        rec.* = .{ .id_seed = tx.id_seed, .now_ns = now, .reads = tx.observed.items, .executed = true };
+        rec.* = .{ .id_seed = tx.id_seed, .now_ns = now, .reads = tx.observed.items, .executed = true, .externals = tx.calls.items };
         const data, const next_cursor = switch (outcome) {
             .err => |p| return problemResponse(arena, trace, p),
             .ok => |ok| .{ ok.data, ok.next_cursor },
@@ -714,6 +746,7 @@ pub const App = struct {
                     .expires_ns = expires_ns,
                     .used = false,
                     .input = body,
+                    .externals = tx.calls.items,
                 });
                 try app.store.commit();
                 done = true;
@@ -806,6 +839,17 @@ pub const App = struct {
             const res = try app.enqueueJob(arena, r.name, plan.input, plan.idem_key, in.commit_token, trace, app.nowNs());
             try app.store.commit();
             done = true;
+            return res;
+        }
+        if (plan.externals.len > 0) {
+            // The plan's outside calls were never made, so its writes cannot simply be
+            // applied: the call runs live now, with the planned input, key and ids.
+            try app.store.markPlanUsed(in.commit_token);
+            try app.store.commit();
+            done = true;
+            const res = try app.execute(arena, r, .live, plan.input, if (plan.idem_key.len > 0) plan.idem_key else null, trace, null, null, null, rec);
+            rec.input = plan.input;
+            rec.plan_reads = plan.reads;
             return res;
         }
         for (plan.writes) |w| try app.store.apply(w);
@@ -975,7 +1019,11 @@ pub fn replay(io: std.Io, routes: []const Route, arena: std.mem.Allocator, trace
     const app: App = .{ .io = io, .routes = routes, .store = &store };
     var rec: App.Recording = .{};
     const now: ?i64 = if (t.get("now_ns")) |n| (if (n == .integer) n.integer else null) else null;
-    const res = try app.execute(arena, r, mode, body, key, t.get("trace").?.string, seed orelse "", now, &rec);
+    const recorded_externals: []const store_mod.ExternalCall = if (t.get("externals")) |e|
+        std.json.parseFromValueLeaky([]const store_mod.ExternalCall, arena, e, .{}) catch return error.BadTrace
+    else
+        &.{};
+    const res = try app.execute(arena, r, mode, body, key, t.get("trace").?.string, seed orelse "", now, recorded_externals, &rec);
 
     const opts: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
     var got = try decisionOf(arena, res);
@@ -1001,7 +1049,9 @@ const TraceInput = struct {
 
 /// The replay record of a call, served at `/_agent/trace/{id}/replay` and read by
 /// `replay`: `{trace, op, mode, input, idempotency_key,
-/// id_seed, now_ns, replayable, reads, decision, effects, started_at, duration_ms}`.
+/// id_seed, now_ns, replayable, reads, externals?, decision, effects, started_at,
+/// duration_ms}`. `externals` lists the outside calls made, `{service, request,
+/// response}`, in order; replay hands the responses back instead of calling.
 /// `now_ns` is the clock the handler saw (`Call.now_ns`); records without it replay on
 /// the replaying `Io`'s clock.
 /// `input` is the request body as JSON, or `input_raw` (a string) when it is not JSON.
@@ -1036,6 +1086,10 @@ fn traceJson(arena: std.mem.Allocator, t: TraceInput) ![]const u8 {
     try w.write(t.rec.executed and !std.mem.eql(u8, t.mode, "commit"));
     try w.objectField("reads");
     try w.write(t.rec.reads);
+    if (t.rec.externals.len > 0) {
+        try w.objectField("externals");
+        try w.write(t.rec.externals);
+    }
     try w.objectField("decision");
     try w.write(try decisionOf(arena, t.res));
     try w.objectField("effects");
@@ -1048,8 +1102,6 @@ fn traceJson(arena: std.mem.Allocator, t: TraceInput) ![]const u8 {
     return aw.written();
 }
 
-/// `envelope` with its `trace` member set to `trace`; for a stored response replayed
-/// under a new request (contract section 6).
 /// `envelope` with `cost: {units, remaining}` (contract section 3); `remaining` only
 /// under a budget.
 fn withCost(arena: std.mem.Allocator, envelope: []const u8, units: u32, remaining: ?u32) ![]const u8 {
@@ -1061,6 +1113,8 @@ fn withCost(arena: std.mem.Allocator, envelope: []const u8, units: u32, remainin
     return std.json.Stringify.valueAlloc(arena, v, .{});
 }
 
+/// `envelope` with its `trace` member set to `trace`; for a stored response replayed
+/// under a new request (contract section 6).
 fn retrace(arena: std.mem.Allocator, envelope: []const u8, trace: []const u8) ![]const u8 {
     var v = try std.json.parseFromSliceLeaky(std.json.Value, arena, envelope, .{});
     try v.object.put(arena, "trace", .{ .string = trace });
@@ -2057,4 +2111,132 @@ test "budgets: cost in the envelope, 429 budget_exceeded, per caller, per window
     });
     try testing.expectEqual(@as(u16, 429), commit.status);
     try testing.expectEqualStrings("budget_exceeded", committed.get("error").?.object.get("code").?.string);
+}
+
+const ext_test = struct {
+    /// Calls `svc.echo` with its body and stores the response as a `calls` record.
+    fn handler(c: *const Call) Outcome {
+        const response = c.tx.external("svc.echo", c.body, "{\"planned\":true}") catch |err| return .{ .err = switch (err) {
+            error.ExternalFailed => blk: {
+                var p = Problem.framework(500, "internal", "External call failed");
+                p.retryable = true;
+                break :blk p;
+            },
+            else => Problem.framework(500, "internal", "store"),
+        } };
+        const id = c.tx.newId("call") catch return .{ .err = Problem.framework(500, "internal", "store") };
+        c.tx.insert("calls", id, response) catch return .{ .err = Problem.framework(500, "internal", "store") };
+        return .{ .ok = .{ .data = response } };
+    }
+    const routes = [_]Route{.{ .name = "test.ext", .call = handler, .idempotency_key_required = true }};
+
+    const Service = struct {
+        calls: usize = 0,
+        last_key: [64]u8 = undefined,
+        last_key_len: usize = 0,
+        fail: bool = false,
+
+        fn call(ctx: ?*const anyopaque, req: ExternalRequest) anyerror![]const u8 {
+            const s: *Service = @ptrCast(@alignCast(@constCast(ctx.?)));
+            s.calls += 1;
+            @memcpy(s.last_key[0..req.key.len], req.key);
+            s.last_key_len = req.key.len;
+            if (s.fail) return error.ServiceDown;
+            return std.fmt.allocPrint(req.arena, "{{\"service\":\"{s}\",\"echo\":{s}}}", .{ req.service, req.request });
+        }
+
+        fn externals(s: *Service) Externals {
+            return .{ .ctx = s, .call = call };
+        }
+    };
+};
+
+test "externals: live calls go out with a stable key and are traced; replay reuses them" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try Store.open(":memory:");
+    defer store.close();
+    var svc: ext_test.Service = .{};
+    const app: App = .{ .io = testing.io, .routes = &ext_test.routes, .store = &store, .externals = svc.externals() };
+
+    const res = app.handle(arena, .{ .method = .POST, .path = "/op/test.ext", .body = "{\"n\":1}", .idempotency_key = "k1" });
+    try testing.expectEqual(@as(u16, 200), res.status);
+    try testing.expectEqual(@as(usize, 1), svc.calls);
+    try testing.expect(std.mem.startsWith(u8, svc.last_key[0..svc.last_key_len], "ext_"));
+    const env = (try std.json.parseFromSliceLeaky(std.json.Value, arena, res.body, .{})).object;
+    try testing.expectEqualStrings("svc.echo", env.get("data").?.object.get("service").?.string);
+    try testing.expectEqual(@as(usize, 1), try store.recordCount());
+
+    const trace_id = env.get("trace").?.string;
+    const doc = (try std.json.parseFromSliceLeaky(std.json.Value, arena, app.handle(arena, .{ .method = .GET, .path = try std.fmt.allocPrint(arena, "/_agent/trace/{s}", .{trace_id}) }).body, .{})).object;
+    const effects = doc.get("effects").?.array.items;
+    try testing.expectEqual(@as(usize, 2), effects.len);
+    try testing.expectEqualStrings("external", effects[1].object.get("kind").?.string);
+    try testing.expectEqualStrings("call svc.echo", effects[1].object.get("summary").?.string);
+
+    // Replay hands back the recorded response: no outside call, same decision.
+    const record = app.handle(arena, .{ .method = .GET, .path = try std.fmt.allocPrint(arena, "/_agent/trace/{s}/replay", .{trace_id}) }).body;
+    try testing.expect(std.mem.indexOf(u8, record, "\"externals\":[{\"service\":\"svc.echo\"") != null);
+    const replayed = try replay(testing.io, &ext_test.routes, arena, record);
+    try testing.expect(replayed.same);
+    try testing.expectEqual(@as(usize, 1), svc.calls);
+
+    // The same call with the same Idempotency-Key is replayed, not sent again.
+    _ = app.handle(arena, .{ .method = .POST, .path = "/op/test.ext", .body = "{\"n\":1}", .idempotency_key = "k1" });
+    try testing.expectEqual(@as(usize, 1), svc.calls);
+}
+
+test "externals: a plan calls nothing; its commit runs the call live" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try Store.open(":memory:");
+    defer store.close();
+    var svc: ext_test.Service = .{};
+    const app: App = .{ .io = testing.io, .routes = &ext_test.routes, .store = &store, .externals = svc.externals() };
+
+    const planned = app.handle(arena, .{ .method = .POST, .path = "/op/test.ext", .query = "mode=plan", .body = "{\"n\":2}", .idempotency_key = "p1" });
+    try testing.expectEqual(@as(usize, 0), svc.calls);
+    const env = (try std.json.parseFromSliceLeaky(std.json.Value, arena, planned.body, .{})).object;
+    try testing.expect(env.get("data").?.object.get("planned").?.bool);
+    const plan = env.get("plan").?.object;
+    try testing.expectEqualStrings("external", plan.get("effects").?.array.items[1].object.get("kind").?.string);
+
+    const commit = app.handle(arena, .{
+        .method = .POST,
+        .path = "/op/test.ext/commit",
+        .body = try std.fmt.allocPrint(arena, "{{\"commit_token\":\"{s}\"}}", .{plan.get("commit_token").?.string}),
+        .idempotency_key = "p1",
+    });
+    try testing.expectEqual(@as(u16, 200), commit.status);
+    try testing.expectEqual(@as(usize, 1), svc.calls);
+    const committed = (try std.json.parseFromSliceLeaky(std.json.Value, arena, commit.body, .{})).object;
+    try testing.expectEqualStrings("svc.echo", committed.get("data").?.object.get("service").?.string);
+    try testing.expectEqual(@as(usize, 1), try store.recordCount());
+    const commit_key = try arena.dupe(u8, svc.last_key[0..svc.last_key_len]);
+
+    // A live call with the same key would have sent the service the same key.
+    var store2 = try Store.open(":memory:");
+    defer store2.close();
+    var svc2: ext_test.Service = .{};
+    const app2: App = .{ .io = testing.io, .routes = &ext_test.routes, .store = &store2, .externals = svc2.externals() };
+    _ = app2.handle(arena, .{ .method = .POST, .path = "/op/test.ext", .body = "{\"n\":2}", .idempotency_key = "p1" });
+    try testing.expectEqualStrings(commit_key, svc2.last_key[0..svc2.last_key_len]);
+}
+
+test "externals: a failed or unavailable service fails the call and applies nothing" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try Store.open(":memory:");
+    defer store.close();
+    var svc: ext_test.Service = .{ .fail = true };
+    const app: App = .{ .io = testing.io, .routes = &ext_test.routes, .store = &store, .externals = svc.externals() };
+    const res = app.handle(arena, .{ .method = .POST, .path = "/op/test.ext", .body = "{}", .idempotency_key = "f" });
+    try testing.expectEqual(@as(u16, 500), res.status);
+    try testing.expectEqual(@as(usize, 0), try store.recordCount());
+
+    const none: App = .{ .io = testing.io, .routes = &ext_test.routes, .store = &store };
+    try testing.expectEqual(@as(u16, 500), none.handle(arena, .{ .method = .POST, .path = "/op/test.ext", .body = "{}", .idempotency_key = "g" }).status);
 }

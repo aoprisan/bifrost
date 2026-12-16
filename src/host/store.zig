@@ -48,6 +48,7 @@ const schema =
 const added_columns = [_][:0]const u8{
     "ALTER TABLE plans ADD COLUMN input TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE traces ADD COLUMN replay TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE plans ADD COLUMN externals TEXT NOT NULL DEFAULT '[]'",
 };
 
 /// The application's database. Calls are serialised by `mutex`: one request runs its
@@ -187,18 +188,22 @@ pub const Store = struct {
         used: bool,
         /// The planned request body, for the commit's trace.
         input: []const u8 = "",
+        /// Outside calls the plan would make (with their `planned` responses). A plan
+        /// that has any is committed by running the call live again.
+        externals: []const ExternalCall = &.{},
     };
 
     pub fn savePlan(s: *Store, arena: std.mem.Allocator, token: []const u8, p: Plan) Error!void {
         const reads = try std.json.Stringify.valueAlloc(arena, p.reads, .{});
         const writes = try std.json.Stringify.valueAlloc(arena, p.writes, .{});
-        s.db.run("INSERT INTO plans (token, op, idem_key, input_hash, reads, writes, data, expires_ns, input) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", .{
-            token, p.op, p.idem_key, p.input_hash, reads, writes, p.data, p.expires_ns, p.input,
+        const externals = try std.json.Stringify.valueAlloc(arena, p.externals, .{});
+        s.db.run("INSERT INTO plans (token, op, idem_key, input_hash, reads, writes, data, expires_ns, input, externals) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", .{
+            token, p.op, p.idem_key, p.input_hash, reads, writes, p.data, p.expires_ns, p.input, externals,
         }) catch return error.StoreFailed;
     }
 
     pub fn loadPlan(s: *Store, arena: std.mem.Allocator, token: []const u8) Error!?Plan {
-        var st = s.db.prepare("SELECT op, idem_key, input_hash, reads, writes, data, expires_ns, used, input FROM plans WHERE token = ?") catch return error.StoreFailed;
+        var st = s.db.prepare("SELECT op, idem_key, input_hash, reads, writes, data, expires_ns, used, input, externals FROM plans WHERE token = ?") catch return error.StoreFailed;
         defer st.deinit();
         st.bindAll(.{token}) catch return error.StoreFailed;
         if (!(st.step() catch return error.StoreFailed)) return null;
@@ -213,6 +218,7 @@ pub const Store = struct {
             .expires_ns = st.int(6),
             .used = st.int(7) != 0,
             .input = (try st.text(arena, 8)) orelse "",
+            .externals = std.json.parseFromSliceLeaky([]const ExternalCall, arena, (try st.text(arena, 9)) orelse "[]", opts) catch return error.StoreFailed,
         };
     }
 
@@ -508,6 +514,13 @@ pub const Write = struct {
 /// The store as one operation call sees it. In `.live` mode writes are applied at once
 /// (inside the request's SQLite transaction); in `.plan` mode they are only recorded.
 /// Either way reads see the call's own earlier writes.
+/// One call to an outside service through `Tx.external`: request and response JSON.
+pub const ExternalCall = struct {
+    service: []const u8,
+    request: []const u8,
+    response: []const u8,
+};
+
 pub const Tx = struct {
     store: *Store,
     arena: std.mem.Allocator,
@@ -520,6 +533,13 @@ pub const Tx = struct {
     /// Every read as seen, in order, for the trace.
     observed: std.ArrayList(Observed) = .empty,
     seq: u32 = 0,
+    /// Reaches outside services in `.live` mode; null: none are configured.
+    externals: ?root.Externals = null,
+    io: ?std.Io = null,
+    /// Responses to hand back instead of calling out (trace replay), in call order.
+    recorded_externals: ?[]const ExternalCall = null,
+    /// Outside calls made (or, in `.plan` mode, planned), in order.
+    calls: std.ArrayList(ExternalCall) = .empty,
 
     /// The JSON body of record `id` in `table`, or null when absent.
     pub fn get(tx: *Tx, table: []const u8, id: []const u8) Error!?[]const u8 {
@@ -589,9 +609,43 @@ pub const Tx = struct {
         try tx.record(.{ .kind = .delete, .table = table, .id = id });
     }
 
-    /// Effects as shown to a caller: `insert invoice inv_…`.
+    /// Call outside service `service` with `request` (JSON) and return its response
+    /// (JSON). `.plan` mode calls nothing and returns `planned`. In `.live` mode the
+    /// call goes to `externals` with a key derived from the op, the id seed (the
+    /// Idempotency-Key) and the call's position, so a retried call sends the service the
+    /// same key. On trace replay the recorded responses come back in order.
+    pub fn external(tx: *Tx, service: []const u8, request: []const u8, planned: []const u8) (Error || error{ExternalFailed})![]const u8 {
+        const n = tx.calls.items.len;
+        const response: []const u8 = if (tx.mode == .plan)
+            planned
+        else if (tx.recorded_externals) |recorded| blk: {
+            if (n >= recorded.len or !std.mem.eql(u8, recorded[n].service, service)) return error.ExternalFailed;
+            break :blk recorded[n].response;
+        } else blk: {
+            const ext = tx.externals orelse return error.ExternalFailed;
+            var h = std.crypto.hash.sha2.Sha256.init(.{});
+            for ([_][]const u8{ tx.op, tx.id_seed, service }) |part| {
+                h.update(part);
+                h.update(&.{0});
+            }
+            h.update(std.mem.asBytes(&std.mem.nativeToLittle(u32, @as(u32, @intCast(n)))));
+            const digest = h.finalResult();
+            const key = try std.fmt.allocPrint(tx.arena, "ext_{x}", .{digest[0..16]});
+            break :blk ext.call(ext.ctx, .{
+                .io = tx.io orelse return error.ExternalFailed,
+                .arena = tx.arena,
+                .service = service,
+                .request = request,
+                .key = key,
+            }) catch return error.ExternalFailed;
+        };
+        try tx.calls.append(tx.arena, .{ .service = service, .request = request, .response = response });
+        return response;
+    }
+
+    /// Effects as shown to a caller: `insert invoice inv_…`, `call payments.charge`.
     pub fn effects(tx: *const Tx) Error![]const root.Effect {
-        return effectsOf(tx.arena, tx.writes.items);
+        return effectsWith(tx.arena, tx.writes.items, tx.calls.items);
     }
 
     fn record(tx: *Tx, w: Write) Error!void {
@@ -616,6 +670,20 @@ pub const Tx = struct {
         try tx.reads.append(tx.arena, .{ .table = table, .id = id, .version = version });
     }
 };
+
+/// The caller-visible effects of `writes`, then of the outside `calls`.
+pub fn effectsWith(arena: std.mem.Allocator, writes: []const Write, calls: []const ExternalCall) Error![]const root.Effect {
+    const of_writes = try effectsOf(arena, writes);
+    if (calls.len == 0) return of_writes;
+    const out = try arena.alloc(root.Effect, writes.len + calls.len);
+    @memcpy(out[0..writes.len], of_writes);
+    for (calls, out[writes.len..]) |c, *e| e.* = .{
+        .kind = .external,
+        .target = c.service,
+        .summary = try std.fmt.allocPrint(arena, "call {s}", .{c.service}),
+    };
+    return out;
+}
 
 /// The caller-visible effects of `writes`.
 pub fn effectsOf(arena: std.mem.Allocator, writes: []const Write) Error![]const root.Effect {
