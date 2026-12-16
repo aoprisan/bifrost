@@ -1,7 +1,7 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 # agent-contract suite (github.com/aoprisan/agents-web-framework) v0.2.0, pinned by its commit
-contract_rev := "9481b67383d8694ec5a9df467c0208fd1c3a8c7f"
+contract_rev := "296d6f0900844a3745e523923196a2e3e1054b60"
 
 default: check test
 

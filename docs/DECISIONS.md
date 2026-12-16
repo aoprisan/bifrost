@@ -79,7 +79,7 @@ here, newest first, one short entry each: date, decision, why.
     (it now has `invoice.totals`, see contract v0.2.0 below). Jobs were covered by the host and framework tests, and were checked end to end on a server
     with `invoice.list` made a job (job and envelope documents validated with the
     contract's schemas).
-- 2026-12-16: Conformance pin moved to agents-web-framework v0.2.0 (PR #3): the
+- 2026-12-16: Conformance pin moved to agents-web-framework v0.2.0 (296d6f0, PR #3): the
   reference app gains the job op `invoice.totals` (a customer's invoice count and total,
   `.job = true`), the suite gains `02-jobs.hurl` and counts 7 ops, trace outcome
   `job_started` is standard, and spec 3.1 describes `cost` and 429 `budget_exceeded` as
