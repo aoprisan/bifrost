@@ -3,6 +3,18 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-16: REST bindings (`.http` on an op, `host.Route.http`, `src/host/rest.zig`),
+  an extension beyond agent-contract: a plain HTTP route into an op, answering the
+  output itself and `application/problem+json` instead of the envelope
+  (`docs/rest-bindings.md`). The served descriptor gets no `http` member, because the
+  contract's descriptor schema is closed; routes are published in OpenAPI and in the
+  `<app> contract` snapshot (`route`), where `contract diff` treats a changed or
+  removed route as breaking. Domain errors stay 422 unless the binding maps them
+  (`.errors`). The binding rules live in `host.rest.check`, allocation-free so bifrost
+  runs them at comptime and galdr at startup. Without `Content-Length` or chunked
+  encoding the std.Io transport now treats a request as bodiless (it used to read a
+  PUT or POST until the peer closed, and asserted on a kept-alive connection).
+  Version 0.6.0.
 - 2026-12-16: A second transport, `host.IoTransport` (`src/host/io_http.zig`), built
   on `std.Io.net` and `std.http.Server` only. http.zig stays the default: it runs its
   own threads and epoll loop, so norn cannot simulate it. `ServeOptions.transport`
