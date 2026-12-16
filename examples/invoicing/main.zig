@@ -8,7 +8,7 @@ const ops = @import("ops.zig");
 pub const info: bf.host.Info = .{
     .name = "invoicing",
     .description = "Reference invoicing app for the agent contract: customers and draft invoices, amounts in integer cents.",
-    .version = "0.1.0",
+    .version = "0.1.1",
 };
 
 pub fn main(init: std.process.Init) !void {
