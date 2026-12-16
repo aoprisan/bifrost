@@ -134,6 +134,9 @@ either failing.
       budget) and `invoice.send` (outside service `mail.send`, a fake). `just conformance`
       passes all 13 files (126 requests), checked 2026-12-16. Tagged v0.3.0 on
       2026-12-16.
+- [x] **v0.4.0.** `ServeOptions.caller_of` (who a caller is for cost budgets, with
+      `host.callers`) and job progress (`ctx.progress`, served from `Store.running`).
+      Version 0.4.0 (checked 2026-12-16).
 
 ## Definition of done
 
