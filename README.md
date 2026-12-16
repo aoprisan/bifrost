@@ -47,6 +47,7 @@ pub fn handle(ctx: *bf.Ctx, in: Op.Input) Op.Result { ... }
 | Approvals | Ops with `money` or `irreversible` effects wait for a human: 202 `approval_required`, then `<app> approvals approve ID`. |
 | Cost budgets | An op declares `.cost = N`, and `ServeOptions.cost_budget` caps what each caller spends per window (429 `budget_exceeded`). `caller_of` decides who the caller is. |
 | Outside services | `bf.external` declares a service and `ctx.external` calls it. In plan mode the call is planned, not made; on replay it gets the recorded response; in tests it is stubbed. |
+| Money | `ctx.money(E, request)` moves money through an outside service the same way, listed as a `money` effect; ops declare `.money`, so a human approves first. |
 | Traces | Every call (HTTP and MCP) records a trace at `/_agent/trace/{id}`. `bf.testing.Harness.replayTrace` reruns it. |
 | Untrusted text | `bf.Untrusted([]const u8)` serialises as `{"untrusted": …}`, with `x-untrusted` in the schema, so callers treat it as data. |
 | MCP | Streamable HTTP: `initialize`, `ping`, `tools/list`, `tools/call`. The Origin header is checked. |
@@ -66,7 +67,7 @@ zig init --minimal
 ```
 
 ```bash
-zig fetch --save=bifrost https://github.com/aoprisan/bifrost/archive/refs/tags/v0.4.1.tar.gz
+zig fetch --save=bifrost https://github.com/aoprisan/bifrost/archive/refs/tags/v0.5.0.tar.gz
 ```
 
 Replace `build.zig` with the following. It builds the app, installs the `bifrost` CLI
@@ -226,7 +227,7 @@ the rules and the milestones.
 
 ## Status
 
-v0.4.1. All milestones in `AGENTS.md` are done. Public API names are kept stable, and
+v0.5.0. All milestones in `AGENTS.md` are done. Public API names are kept stable, and
 any change is recorded in `docs/DECISIONS.md`. Op tests run on `host.Sim`. `sim/norn`
 runs a bifrost server on the `std_io` transport and its clients in a
 [norn](https://github.com/aoprisan/norn) world, through partitions and swarm faults

@@ -658,6 +658,9 @@ pub const ExternalCall = struct {
     service: []const u8,
     request: []const u8,
     response: []const u8,
+    /// True for a call that moves money (`Tx.money`), shown as a `money` effect; null
+    /// for an ordinary outside call, so older records read the same.
+    money: ?bool = null,
 };
 
 pub const Tx = struct {
@@ -765,11 +768,24 @@ pub const Tx = struct {
     /// Idempotency-Key) and the call's position, so a retried call sends the service the
     /// same key. On trace replay the recorded responses come back in order.
     pub fn external(tx: *Tx, service: []const u8, request: []const u8, planned: []const u8) (Error || error{ExternalFailed})![]const u8 {
+        return tx.callOut(service, request, planned, false);
+    }
+
+    /// Move money through outside service `service`: `external`, but the call is listed
+    /// as a `money` effect (`target` the service), in plans, traces and records. Plan
+    /// mode moves nothing and returns `planned`; replay returns the recorded response.
+    /// Routes that call it list `.money` in `gated_effects`, so a human approves first.
+    pub fn money(tx: *Tx, service: []const u8, request: []const u8, planned: []const u8) (Error || error{ExternalFailed})![]const u8 {
+        return tx.callOut(service, request, planned, true);
+    }
+
+    fn callOut(tx: *Tx, service: []const u8, request: []const u8, planned: []const u8, moves_money: bool) (Error || error{ExternalFailed})![]const u8 {
         const n = tx.calls.items.len;
         const response: []const u8 = if (tx.mode == .plan)
             planned
         else if (tx.recorded_externals) |recorded| blk: {
             if (n >= recorded.len or !std.mem.eql(u8, recorded[n].service, service)) return error.ExternalFailed;
+            if ((recorded[n].money orelse false) != moves_money) return error.ExternalFailed;
             break :blk recorded[n].response;
         } else blk: {
             const ext = tx.externals orelse return error.ExternalFailed;
@@ -789,11 +805,12 @@ pub const Tx = struct {
                 .key = key,
             }) catch return error.ExternalFailed;
         };
-        try tx.calls.append(tx.arena, .{ .service = service, .request = request, .response = response });
+        try tx.calls.append(tx.arena, .{ .service = service, .request = request, .response = response, .money = if (moves_money) true else null });
         return response;
     }
 
-    /// Effects as shown to a caller: `insert invoice inv_…`, `call payments.charge`.
+    /// Effects as shown to a caller: `insert invoice inv_…`, `call mail.send`,
+    /// `move money via payments.refund`.
     pub fn effects(tx: *const Tx) Error![]const root.Effect {
         return effectsWith(tx.arena, tx.writes.items, tx.calls.items);
     }
@@ -827,11 +844,14 @@ pub fn effectsWith(arena: std.mem.Allocator, writes: []const Write, calls: []con
     if (calls.len == 0) return of_writes;
     const out = try arena.alloc(root.Effect, writes.len + calls.len);
     @memcpy(out[0..writes.len], of_writes);
-    for (calls, out[writes.len..]) |c, *e| e.* = .{
-        .kind = .external,
-        .target = c.service,
-        .summary = try std.fmt.allocPrint(arena, "call {s}", .{c.service}),
-    };
+    for (calls, out[writes.len..]) |c, *e| {
+        const moves_money = c.money orelse false;
+        e.* = .{
+            .kind = if (moves_money) .money else .external,
+            .target = c.service,
+            .summary = try std.fmt.allocPrint(arena, "{s} {s}", .{ if (moves_money) "move money via" else "call", c.service }),
+        };
+    }
     return out;
 }
 

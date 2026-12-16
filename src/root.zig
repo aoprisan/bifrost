@@ -315,6 +315,19 @@ pub const Ctx = struct {
             error.ExternalFailed;
     }
 
+    /// Move money through outside service `E` (declared with `bf.external`): `external`,
+    /// but it needs `.money` and is listed as a `money` effect. Declare the op with
+    /// `.money` so a human approves the call before it runs (contract 2.2). Plan mode
+    /// moves nothing and gets `E.planned(request)`; replay gets the recorded response.
+    pub fn money(ctx: *Ctx, comptime E: type, request: E.Request) FrameworkError!E.Response {
+        try ctx.need(.money);
+        const req = try std.json.Stringify.valueAlloc(ctx.arena, request, .{});
+        const planned = try std.json.Stringify.valueAlloc(ctx.arena, E.planned(request), .{});
+        const res = try ctx.tx.money(E.name, req, planned);
+        return std.json.parseFromSliceLeaky(E.Response, ctx.arena, res, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+            error.ExternalFailed;
+    }
+
     fn need(ctx: *const Ctx, e: Effect) error{EffectNotDeclared}!void {
         for (ctx.declared) |d| if (d == e) return;
         return error.EffectNotDeclared;
@@ -1535,6 +1548,62 @@ test "external: ctx.external calls the service live, pretends in a plan, replays
     const sneaky = try h.call("order.sneaky", .{}, .{ .key = "e" });
     try std.testing.expectEqual(@as(u16, 500), sneaky.status);
     try std.testing.expectEqual(@as(usize, 3), h.external_calls.items.len);
+}
+
+const money_app = struct {
+    const RefundRequest = struct { amount: i64 };
+    const RefundResponse = struct { refund_id: []const u8 };
+    const Refund = external(.{
+        .name = "payments.refund",
+        .doc = "Refund an amount to a customer; returns the refund id.",
+        .Request = RefundRequest,
+        .Response = RefundResponse,
+        .planned = struct {
+            fn f(_: RefundRequest) RefundResponse {
+                return .{ .refund_id = "rf_planned" };
+            }
+        }.f,
+    });
+
+    const RefundOp = op(.{
+        .name = "order.refund",
+        .doc = "Refund an amount.",
+        .effects = &.{.money},
+        .idempotency = .key_required,
+        .Input = struct { amount: i64 },
+        .Output = struct { refund_id: []const u8 },
+        .Errors = error{},
+    });
+
+    fn refund(ctx: *Ctx, in: RefundOp.Input) RefundOp.Result {
+        return .{ .refund_id = (try ctx.money(Refund, .{ .amount = in.amount })).refund_id };
+    }
+
+    const ops = .{.{ RefundOp, refund }};
+
+    fn fakeRefund(_: Refund.Request) anyerror!Refund.Response {
+        return .{ .refund_id = "rf_real" };
+    }
+};
+
+test "money: ctx.money waits for approval, then moves money as a money effect" {
+    var h = try testing.Harness(money_app.ops).init(std.testing.allocator);
+    defer h.deinit();
+    try h.stub(money_app.Refund, money_app.fakeRefund);
+
+    const plan = try h.call("order.refund", .{ .amount = 5 }, .{ .mode = .plan, .key = "p" });
+    try expectEqualStrings("rf_planned", plan.data().?.object.get("refund_id").?.string);
+    try expectEqualStrings("money", plan.plan().?.get("effects").?.array.items[0].object.get("kind").?.string);
+    try std.testing.expectEqual(@as(usize, 0), h.external_calls.items.len);
+
+    const waiting = try h.call("order.refund", .{ .amount = 5 }, .{ .key = "r" });
+    try std.testing.expectEqual(@as(u16, 202), waiting.status);
+    try std.testing.expectEqual(@as(usize, 0), h.external_calls.items.len);
+    _ = try h.approve(waiting);
+    const done = try h.call("order.refund", .{ .amount = 5 }, .{ .key = "r" });
+    try std.testing.expectEqual(@as(u16, 200), done.status);
+    try expectEqualStrings("rf_real", done.data().?.object.get("refund_id").?.string);
+    try std.testing.expectEqual(@as(usize, 1), h.external_calls.items.len);
 }
 
 test "external: bf.externals dispatches by service name" {

@@ -31,7 +31,8 @@ Reference invoicing app for the agent contract: customers and draft invoices, am
   `bifrost new op <name>` creates the file, a plan-mode test and a replay fixture.
 - Handlers reach data only through `ctx` (`read`, `list`, `insert`, `update`,
   `delete`) and allocate from `ctx.arena`. Outside services go through
-  `ctx.external(E, request)` with `E = bf.external(...)` (op effect `.external`); their
+  `ctx.external(E, request)` with `E = bf.external(...)` (op effect `.external`), or
+  `ctx.money(E, request)` when the call moves money (op effect `.money`); their
   implementations live outside `ops/` and are wired in `main` with
   `.externals = bf.externals(...)`. Tests stub them with `Harness.stub`. Importing `std.net`, `std.fs`, `std.http`,
   `std.process`, `std.posix` or `std.Io.Dir`/`File`/`net` in an op file is rule
