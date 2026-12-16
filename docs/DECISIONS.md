@@ -3,6 +3,16 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-16: A second transport, `host.IoTransport` (`src/host/io_http.zig`), built
+  on `std.Io.net` and `std.http.Server` only. http.zig stays the default: it runs its
+  own threads and epoll loop, so norn cannot simulate it. `ServeOptions.transport`
+  chooses, and `host.serve` dispatches. The new transport takes heads up to 16 KiB
+  (a larger one closes the connection) and bodies up to 1 MiB (413), and it decodes
+  chunked request bodies. The norn test is a separate package (`sim/norn`), so norn
+  is never a dependency of bifrost's users. It uses an in-memory database: SQLite does
+  its own syscalls, which norn cannot see, so a server crash or disk fault cannot be
+  simulated until a SQLite VFS on `std.Io` files exists. `host.Sim` stays for op tests
+  (`bf.testing.Harness`).
 - 2026-12-16: No `bifrost new app`. The README's getting-started section gives the four
   files of a new app (`build.zig`, `build.zig.zon` via `zig fetch --save`, `main.zig`,
   `ops.zig` with the marker line). The app's build.zig installs the CLI from the
