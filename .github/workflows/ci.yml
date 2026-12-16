@@ -39,7 +39,8 @@ jobs:
   # The agent-contract Hurl suite (pinned in the justfile) against the example app.
   conformance:
     needs: build
-    runs-on: ubuntu-latest
+    # The Hurl .deb depends on libxml2, which newer Ubuntu images no longer ship.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
