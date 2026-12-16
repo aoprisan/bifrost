@@ -2,7 +2,7 @@
 //! Rust server (`server/src/api.rs`) for gardeners, the market, the inbox, gardens on
 //! show and plant identification, with the same paths, bodies and `{"error": ...}`
 //! answers, a WebSocket at `/v1/live` and CORS for the game's WebView
-//! (docs/garden-port.md).
+//! (docs/garden-port.md). `garden call demo.load @FILE` stands in for its `demos FILE`.
 //!
 //! Environment, as the Rust server reads it: `GARDEN_DB` (default `garden.db`),
 //! `GARDEN_PORT` (8787), `GARDEN_ORIGINS` (comma-separated, default `*`).
@@ -10,6 +10,7 @@
 const std = @import("std");
 const bf = @import("bifrost");
 const ops = @import("ops.zig");
+const admin = @import("admin.zig");
 const services = @import("services.zig");
 
 pub const info: bf.host.Info = .{
@@ -25,7 +26,7 @@ pub fn main(init: std.process.Init) !void {
     var it = std.mem.tokenizeScalar(u8, env.get("GARDEN_ORIGINS") orelse "*", ',');
     while (it.next()) |o| try origins.append(arena, std.mem.trim(u8, o, " "));
     const port = std.fmt.parseInt(u16, env.get("GARDEN_PORT") orelse "8787", 10) catch 8787;
-    return bf.run(init, ops.all, .{
+    return bf.runWith(init, ops.all, admin.all, .{
         .port = port,
         .db_path = env.get("GARDEN_DB") orelse "garden.db",
         .info = info,
@@ -40,6 +41,7 @@ pub fn main(init: std.process.Init) !void {
 
 test {
     _ = ops;
+    _ = admin;
     _ = @import("model.zig");
     _ = @import("tests.zig");
 }
