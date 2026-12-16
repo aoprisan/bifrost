@@ -294,7 +294,8 @@ pub const App = struct {
             .err => |p| return problemResponse(arena, trace, p),
             .ok => |ok| .{ ok.data, ok.next_cursor },
         };
-        rec.effects = try tx.effects();
+        // A trace lists applied effects only; a plan applies none (contract section 9).
+        if (mode == .live) rec.effects = try tx.effects();
 
         switch (mode) {
             .live => {

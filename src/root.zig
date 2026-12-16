@@ -1038,7 +1038,9 @@ test "traces: every op call is recorded with its reads, decision and effects" {
     try expectEqualStrings("error", tm.get("outcome").?.string);
     try expectEqualStrings("counter_not_found", tm.get("code").?.string);
     const p = try h.call("counter.create", .{}, .{ .mode = .plan, .key = "k2" });
-    try expectEqualStrings("plan", (try h.trace(p)).?.envelope.get("mode").?.string);
+    const tp = (try h.trace(p)).?.envelope;
+    try expectEqualStrings("plan", tp.get("mode").?.string);
+    try expectEqual(@as(usize, 0), tp.get("effects").?.array.items.len);
     const cm = try h.commit("counter.create", p, "k2");
     const tc = (try h.trace(cm)).?.envelope;
     try expectEqualStrings("commit", tc.get("mode").?.string);
