@@ -14,7 +14,7 @@ pub const Op = bf.op(.{
 });
 
 pub fn handle(ctx: *bf.Ctx, in: Op.Input) Op.Result {
-    const g = (try ctx.read(m.Garden, in.id)) orelse return ctx.fail(error.NotFound, "no such garden");
-    const who = (try ctx.read(m.Gardener, in.id)) orelse return ctx.fail(error.NotFound, "no such garden");
+    const g = (try ctx.read(m.Garden, in.id)) orelse return ctx.fail(error.NotFound, "that garden hasn’t been shared yet");
+    const who = (try ctx.read(m.Gardener, in.id)) orelse return ctx.fail(error.NotFound, "that garden hasn’t been shared yet");
     return .{ .id = who.id, .name = who.name, .country = who.country, .charm = who.charm, .at = g.updated_at, .garden = g.body };
 }

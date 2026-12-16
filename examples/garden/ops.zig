@@ -14,6 +14,18 @@ pub const all = .{
     @import("ops/garden_put.zig"),
     @import("ops/garden_visit.zig"),
     @import("ops/plant_identify.zig"),
+    @import("ops/countries_list.zig"),
+    @import("ops/swaps_list.zig"),
+    @import("ops/swaps_mine.zig"),
+    @import("ops/swap_post.zig"),
+    @import("ops/swap_cancel.zig"),
+    @import("ops/swap_take.zig"),
+    @import("ops/friends_get.zig"),
+    @import("ops/friend_accept.zig"),
+    @import("ops/friend_remove.zig"),
+    @import("ops/gardens_best.zig"),
+    @import("ops/checkin.zig"),
+    @import("ops/gift_send.zig"),
     // bifrost: new ops go above this line
 };
 

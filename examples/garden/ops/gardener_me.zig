@@ -9,11 +9,11 @@ pub const Op = bf.op(.{
     .effects = &.{.read},
     .auth = .required,
     .Input = struct {},
-    .Output = m.Gardener,
+    .Output = m.Profile,
     .Errors = error{},
     .http = .{ .method = .GET, .path = "/v1/me" },
 });
 
 pub fn handle(ctx: *bf.Ctx, _: Op.Input) Op.Result {
-    return (try ctx.read(m.Gardener, ctx.caller().?)) orelse error.StoreFailed;
+    return m.profile((try ctx.read(m.Gardener, ctx.caller().?)) orelse return error.StoreFailed);
 }

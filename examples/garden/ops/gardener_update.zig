@@ -13,7 +13,7 @@ pub const Op = bf.op(.{
     .auth = .required,
     .context = .{ .request = true },
     .Input = struct { name: ?[]const u8 = null, home: bf.Maybe([]const u8) = .absent, country: ?[]const u8 = null, charm: ?i64 = null },
-    .Output = m.Gardener,
+    .Output = m.Profile,
     .Errors = error{Invalid},
     .http = .{ .method = .PATCH, .path = "/v1/me", .idempotency = .optional, .errors = .{ .Invalid = 400 } },
 });
@@ -33,5 +33,5 @@ pub fn handle(ctx: *bf.Ctx, in: Op.Input) Op.Result {
         error.NotFound => error.StoreFailed,
         else => |e| e,
     };
-    return g;
+    return m.profile(g);
 }

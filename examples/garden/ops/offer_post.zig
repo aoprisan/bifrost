@@ -24,13 +24,8 @@ pub fn handle(ctx: *bf.Ctx, in: Op.Input) Op.Result {
         return ctx.fail(error.Invalid, std.fmt.comptimePrint("offer between 1 and {d} seeds", .{m.max_offer_seeds}));
     if (in.price < 0 or in.price > m.max_offer_petals)
         return ctx.fail(error.Invalid, std.fmt.comptimePrint("ask between 0 and {d} petals", .{m.max_offer_petals}));
-    var species = in.species;
-    if (species) |sp| switch (sp.value) {
-        .null => species = null,
-        .object => if ((try std.json.Stringify.valueAlloc(ctx.arena, sp.value, .{})).len > m.max_species_json)
-            return ctx.fail(error.Invalid, "that species row can’t travel"),
-        else => return ctx.fail(error.Invalid, "that species row can’t travel"),
-    };
+    if (!try m.speciesOk(ctx, in.species)) return ctx.fail(error.Invalid, "that species row can’t travel");
+    const species: ?bf.Json = if (in.species) |sp| (if (sp.value == .null) null else sp) else null;
     var open: usize = 0;
     for (try ctx.find(m.Offer, "seller", me, 100_000)) |o| {
         if (std.mem.eql(u8, m.stateOf(o, now), "open")) open += 1;
