@@ -217,8 +217,14 @@ pub fn newOp(io: Io, arena: std.mem.Allocator, name: []const u8, app_arg: ?[]con
         return 1;
     }
     const cwd = Io.Dir.cwd();
-    const app = app_arg orelse (try findApp(io, arena)) orelse {
-        try err.writeStreamingAll(io, "bifrost: no ops.zig containing \"" ++ newop.marker ++ "\" below this directory; pass --app DIR\n");
+    const app = app_arg orelse found: {
+        const apps = try findApps(io, arena);
+        if (apps.len == 1) break :found apps[0];
+        if (apps.len == 0) {
+            try err.writeStreamingAll(io, "bifrost: no ops.zig containing \"" ++ newop.marker ++ "\" below this directory; pass --app DIR\n");
+        } else {
+            try err.writeStreamingAll(io, try std.fmt.allocPrint(arena, "bifrost: {d} apps below this directory ({s}); pass --app DIR\n", .{ apps.len, try std.mem.join(arena, ", ", apps) }));
+        }
         return 1;
     };
     const file_stem = try newop.stem(arena, name);
@@ -278,12 +284,13 @@ pub fn contractDiff(io: Io, arena: std.mem.Allocator, old_path: []const u8, new_
 }
 
 /// The directory below cwd whose ops.zig carries the registry marker, if exactly one.
-fn findApp(io: Io, arena: std.mem.Allocator) !?[]const u8 {
+/// The directories below the working one whose `ops.zig` has the new-op marker.
+fn findApps(io: Io, arena: std.mem.Allocator) ![]const []const u8 {
     var root = try Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
     defer root.close(io);
     var walker = try root.walkSelectively(arena);
     defer walker.deinit();
-    var found: ?[]const u8 = null;
+    var found: std.ArrayList([]const u8) = .empty;
     while (try walker.next(io)) |e| {
         if (e.kind == .directory) {
             if (!skipDir(e.basename)) try walker.enter(io, e);
@@ -292,11 +299,14 @@ fn findApp(io: Io, arena: std.mem.Allocator) !?[]const u8 {
         if (e.kind != .file or !std.mem.eql(u8, e.basename, "ops.zig")) continue;
         const src = try e.dir.readFileAlloc(io, e.basename, arena, .limited(1 << 20));
         if (std.mem.indexOf(u8, src, newop.marker) == null) continue;
-        if (found != null) return null;
-        found = std.fs.path.dirname(e.path) orelse ".";
-        found = try arena.dupe(u8, found.?);
+        try found.append(arena, try arena.dupe(u8, std.fs.path.dirname(e.path) orelse "."));
     }
-    return found;
+    std.mem.sort([]const u8, found.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.lt);
+    return found.items;
 }
 
 fn skipDir(name: []const u8) bool {
