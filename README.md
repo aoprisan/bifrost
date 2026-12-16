@@ -249,8 +249,9 @@ the rules and the milestones.
 
 ## Status
 
-0.8.0 (app tasks and feeds, memory records, live topics, quiet reads, shutdown on
-SIGINT/SIGTERM; `examples/quotes`, `docs/feeds.md`); v0.7.0 is the latest tag. All
+0.8.1 (0.8.0's app tasks and feeds, memory records, live topics, quiet reads and
+shutdown on SIGINT/SIGTERM, `examples/quotes`, `docs/feeds.md`; 0.8.1 keeps live-channel
+commands out of `unknown_op` suggestions); v0.8.0 is the latest tag. All
 milestones in `AGENTS.md` are done. Public API names are kept stable, and any change is recorded in
 `docs/DECISIONS.md`. Op tests run on `host.Sim`. `sim/norn` runs a bifrost server on the
 `std_io` transport and its clients in a
