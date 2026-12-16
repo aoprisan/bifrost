@@ -1,0 +1,112 @@
+# AGENTS.md: bifrost
+
+You are building bifrost, an agent-native web framework for **Zig 0.17**. Read
+`docs/agent-contract.md` before changing anything that touches HTTP behaviour. The
+contract repo's Hurl suite is the acceptance test.
+
+## Architecture
+
+```
+src/root.zig        public API: op(), Ctx, serve(), Effect, Idempotency
+src/schema.zig      comptime JSON Schema generation from Zig types
+src/contract.zig    op descriptors, OpenAPI, MCP tools, agent card, llms.txt (generated)
+src/host/mcp.zig    MCP JSON-RPC over Streamable HTTP; tools/call runs through App.run
+src/host/root.zig   bifrost_host: App.handle (routing, envelope, plan/commit, idempotency)
+src/host/store.zig  SQLite records, Tx (reads, writes, derived ids), plans, idempotency rows
+src/host/sqlite.zig hand-declared SQLite binding (amalgamation compiled by build.zig)
+src/host/http.zig   host.Transport on http.zig; the only file that imports httpz
+src/host/sim.zig    host.Sim: simulated std.Io (no files/network, seeded entropy, manual clock)
+src/testing.zig     bf.testing.Harness: call/commit/replay ops and traces on host.Sim
+src/cli/            the `bifrost` CLI: check, test, new op, contract diff (std only)
+examples/invoicing  reference app from agent-contract/reference-app/invoicing.md
+```
+
+`bifrost_host` must not import `bifrost`; galdr depends on it alone.
+
+## Ground rules
+
+1. **Zig 0.17 only.** All I/O takes an `std.Io` parameter. Never call blocking APIs that
+   bypass `Io`. Never use `std.time.timestamp()` or a global PRNG: time and randomness
+   come from `Io` so simulation stays deterministic.
+2. **Handlers never touch I/O.** They receive `*Ctx` and use `ctx.read`, `ctx.list`,
+   `ctx.insert`, `ctx.update`, `ctx.delete` (and `ctx.external` later). A handler file that imports `std.net`, `std.fs` or `std.http` is a
+   bug. `bifrost check` must flag it.
+3. **Comptime does the contract.** Schemas, descriptors and routing tables are computed at
+   comptime from the op declaration. No runtime reflection, no hand-written JSON.
+4. **Contract violations are compile errors** with a message that names the rule, e.g.
+   `bifrost: op "invoice.create" declares effect .write but idempotency = .none (rule
+   idempotency-required)`.
+5. **One arena per request.** Handlers allocate from `ctx.arena`; nothing outlives the
+   request except what goes through the store.
+6. Keep public API names stable once M3 ships; changes go in `docs/DECISIONS.md`.
+
+## The loop
+
+| Command | Does |
+| --- | --- |
+| `just check` | `zig build` + `zig fmt --check` + `bifrost check` (op-file rules). |
+| `just check-json` | `bifrost check --json`: one diagnostic per line, `{"file","line","col","rule","message","fix"}`. |
+| `just test` | Unit tests for both modules, the CLI and the example. |
+| `just test-sim` | `bifrost test --json --sim --seeds 8`: the suite on 8 simulation seeds. |
+| `just test-json` | `bifrost test --json`: `fail` lines, then a `summary` line. |
+| `just drift` | Regenerates `examples/invoicing/AGENTS.md`; fails if it changed. |
+| `just contract-diff` | `bifrost contract diff` against `examples/invoicing/contract.json`. |
+| `just example` | Runs the invoicing reference app on :8080. |
+| `just conformance` | Runs the agent-contract Hurl suite against the example. |
+
+Run `just check && just test` after every change. Never declare a milestone done with
+either failing.
+
+## Milestones
+
+- [x] **M0: it builds.** The skeleton builds and its 6 tests pass on Zig 0.17.1
+      (checked 2026-12-15). `examples/invoicing` exits with `error.NotImplemented` from
+      `host.serve`, which is expected until M1. When changing Zig versions, record it in
+      `docs/DECISIONS.md` and bump `minimum_zig_version` and the CI pin together.
+- [x] **M1: transport.** http.zig master (pinned commit, Zig 0.17) behind
+      `host.Transport`. `POST /op/{name}` decodes input with unknown-field rejection
+      and returns the envelope; routing and the envelope live in transport-neutral
+      `host.App.handle`, which the tests drive without a socket (checked 2026-12-15).
+- [x] **M2: errors.** Zig error sets become problem+json with `code` = snake_case of the
+      error name, `type` = `urn:op:{name}:{code}`, the declaration's `.next` hints and
+      `.paths` pointers. `invalid_input` carries the JSON Pointer of the first bad member;
+      428 `idempotency_key_required` is enforced. Rules next-unknown-error,
+      path-unknown-field and next-unknown-op are compile errors (checked 2026-12-15).
+      `04-errors.hurl` not yet run: the agent-contract repo was unreachable here.
+      Codes 202/409/410/429 and `idempotency_key_reused` arrive with M3 and budgets.
+- [x] **M3: store, idempotency, plan/commit.** SQLite 3.49.2 (official amalgamation,
+      hand-declared binding), versioned JSON records, typed `ctx.read/list/insert/update/
+      delete`, `?mode=plan` with effects + commit token, `/op/{name}/commit` with 409
+      `plan_stale` / 410 `plan_expired`, ids derived from the idempotency key, replay with
+      `Idempotent-Replayed: true` and 422 `idempotency_key_reused` (checked 2026-12-15).
+      `05-plan-commit.hurl` / `06-idempotency.hurl` not yet run (contract repo unreachable).
+- [x] **M4: discovery.** `/_agent/ops[/{name}]`, `/openapi.json` (3.1), `/llms.txt`,
+      `/.well-known/agent-card.json` and `/mcp` (Streamable HTTP: initialize, ping,
+      tools/list, tools/call; Origin checked; GET 405), all generated from the
+      declarations; MCP verified with the official Python SDK (checked 2026-12-15).
+      Rule mcp-reserved-field. `02-discovery.hurl` not yet run (contract repo unreachable).
+- [x] **M5: author tooling.** `bifrost check --json` (compiler rule errors located at
+      the op declaration, `zig fmt`, lints handler-io and one-op-per-file),
+      `bifrost test --json`, `bifrost new op <name>` (op file, plan-mode test, replay
+      fixture run by `Harness.replay`), `bifrost contract diff` (`.breaking` text or
+      `--allow-removal` acknowledges), generated app `AGENTS.md` via
+      `<app> agents-md --write` (checked 2026-12-15).
+- [x] **M6: traces and simulation.** Every op call (HTTP and MCP) records a trace
+      served at `/_agent/trace/{id}`; `host.replay` / `Harness.replayTrace` rerun it on
+      exactly what it read and compare decisions, and the example replays three traces
+      recorded from a running server. Tests run on `host.Sim`, a simulated `Io`;
+      `bifrost test --sim` sweeps seeds (checked 2026-12-15). norn was unreachable, so
+      Sim stands in for it and covers `App.handle`, not the socket transport.
+- [x] **M7: untrusted text.** `bf.Untrusted([]const u8)` type serialised as
+      `{"untrusted": …}` with `x-untrusted` in the schema. Full suite passes; tag v0.1.0.
+      Done: `bf.Untrusted(T)` / `bf.untrusted(text)` (output-only, rule
+      untrusted-in-input), schema and MCP `outputSchema` carry `x-untrusted`, llms.txt
+      tells callers to treat such values as data; the example's customer names use it
+      (checked 2026-12-15). Tagged v0.1.0 on 2026-12-15 at the owner's request with the
+      Hurl suite never run (agent-contract repo unreachable): run `just conformance`
+      before v0.1.1 and fix what it finds.
+
+## Definition of done
+
+`just check`, `just test` and `just conformance` pass; new public API has a doc comment
+written for an agent reader; `docs/DECISIONS.md` notes any deviation from the contract.

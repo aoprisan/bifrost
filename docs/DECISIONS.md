@@ -1,0 +1,144 @@
+# Decisions
+
+Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
+here, newest first, one short entry each: date, decision, why.
+
+- 2026-12-15: v0.1.0 tagged before the agent-contract Hurl suite could run (the repo
+  was unreachable from the build environment). Unit, simulation and trace-replay
+  tests pass, and MCP was checked with the official Python SDK; contract conformance is
+  unverified.
+- 2026-12-15: M7 `bf.Untrusted(T)` is a wrapper struct (`.value`) whose JSON is
+  `{"untrusted": value}` and whose schema is the closed object
+  `{"type":"object","properties":{"untrusted":T},"required":["untrusted"],
+  "additionalProperties":false,"x-untrusted":true}` (the contract does not say where
+  `x-untrusted` goes; it is on the wrapper). It is output-only: an `Input` containing
+  one is rule untrusted-in-input, since the caller supplied that text itself. Records
+  store the wrapped form; parsing also accepts a bare value so earlier records load.
+- 2026-12-15: The invoicing example marks `Customer.name` untrusted. `vat_code` is an
+  identifier and stays plain; `Line.description` stays plain because `Line` is part of
+  `invoice.create`'s input. The contract snapshot and trace fixtures were re-recorded
+  without `.breaking`: nothing had been released.
+- 2026-12-15: M6 simulation without norn (github.com/aoprisan/norn was not reachable
+  from this environment). `host.Sim` is `std.Io.failing` (no files, network or
+  concurrency) with a seeded PRNG and a clock moved only by `advance` or `sleep`. Tests
+  drive `App.handle` on it, so the transport (http.zig sockets) is not simulated;
+  swap Sim for norn's `Io` when available. `bf.testing.Harness` always runs on Sim
+  (seed from `-Dsim-seed`, default 0); `bifrost test --sim` reruns the suite on seeds
+  1..8. SQLite stays outside `Io` (`:memory:` does no I/O).
+- 2026-12-15: Trace document: `{trace, op, mode (live|plan|commit), input (or input_raw
+  when the body is not JSON), idempotency_key, id_seed, replayable, reads, decision,
+  effects, started_at, duration_ms}`. `reads` lists what each `get` (`{table, id,
+  version, record}`, record null when absent) and `list` (`{table, limit, records[]}`)
+  saw, records embedded as JSON; list reads omit records the call wrote itself.
+  `decision` is `{status, ok, data}` or `{status, ok, code}`, plus `replayed: true` for
+  an idempotent replay. `id_seed` is kept so keyless calls replay to the same ids.
+- 2026-12-15: Traces are recorded for operation calls that reach the store lock (HTTP
+  run and commit, MCP tools/call), including domain errors, invalid input and
+  idempotent replays; refusals before that (404, 405, 428, bad `?mode`) are not, and
+  their trace ids answer 404 `trace_not_found`. The newest 10000 are kept, in the app
+  database. Traces hold inputs and read records and the endpoint has no auth, like the
+  rest of the surface for now. Commit and idempotent-replay traces are not replayable
+  (`replayable: false`): a commit's decision comes from a stored plan, not a handler.
+- 2026-12-15: Replay compares the decision only (status, ok, data or code), not trace
+  ids, tokens or timestamps.
+- 2026-12-15: M5 author tooling is a separate `bifrost` executable (`src/cli/`, std
+  only) that drives `zig` as a child process; app-specific output (`contract`,
+  `agents-md`) comes from the app binary through `bf.run`, because only the app knows
+  its ops. `check` reports a bifrost rule error at the first `note:` outside the
+  framework (the author's `bf.op` call), not inside `src/root.zig`. handler-io is a
+  textual lint over files under an `ops/` directory (std.net, std.fs, std.http,
+  std.process, std.posix, std.os, std.Io.Dir/File/net, @cImport; comments ignored).
+- 2026-12-15: `test --json` lines: `{"event":"fail","test","message","file","line"}`,
+  `{"event":"diagnostic",...}` for compile errors, and a final `{"event":"summary",
+  "passed","failed","skipped","total","cached","ok"}`. Zig does not rerun unchanged test
+  binaries, so their tests are counted in `cached` (binaries), not in `passed`.
+- 2026-12-15: Replay fixtures (`<app>/fixtures/<op>.json`, `{"calls":[{op, input, mode
+  (live|plan|commit), key, expect{status, code, replayed}}]}`) are a provisional format
+  until M6 records real traces; `Harness.replay` runs them through `App.handle`.
+- 2026-12-15: `contract diff` input is `<app> contract` output. Breaking: op removed;
+  input field removed, required field added, field made required, enum value removed,
+  null no longer accepted; output field removed, field no longer required, enum value
+  added, null now possible; any type change; effect kind added; idempotency none →
+  key_required. Non-breaking: op/optional field/error added, effects or errors removed.
+  An op's breaking changes are acknowledged when its `.breaking` text is set and differs
+  from the old one; removed ops by `--allow-removal`.
+- 2026-12-15: M4 op descriptor fields (the contract's op-descriptor schema was not
+  available): `name, doc, effects, idempotency, cost?, input, output, errors[{code,
+  type, title, status, path?, next}], http{call, plan, commit?, headers?}, mcp{tool,
+  key_argument?}`. `/_agent/ops` is `{"ops":[descriptor...]}`. Provisional until checked
+  against `schemas/op-descriptor.schema.json` and `02-discovery.hurl`.
+- 2026-12-15: Per-op fragments are comptime strings; the documents are joined with the
+  runtime `ServeOptions.info` (name, description, version, public_url) once at startup.
+  OpenAPI declares responses as the envelope (`Success` with `data` = output,
+  `default` = `Failure`), plus a `/op/{name}/commit` path for `key_required` ops.
+- 2026-12-15: MCP: tool names are the op names (dots are allowed by MCP 2025-11-25 but
+  some clients only accept `[A-Za-z0-9_-]`; revisit if one rejects them). Tools that need
+  an Idempotency-Key take it as an `idempotency_key` argument (rule mcp-reserved-field
+  keeps it free); tools/call runs live only (no plan mode over MCP yet). Results carry
+  the output as `structuredContent` (matching `outputSchema`) and as text; failures set
+  `isError` with the problem as text. Responses are plain JSON, never SSE; `GET /mcp` is
+  405, notifications get 202, batches are rejected. Origins other than localhost and
+  `ServeOptions.allowed_origins` get 403 (MCP's DNS-rebinding rule).
+- 2026-12-15: JSON Schemas now render optionals as `anyOf [T, null]`; strict clients
+  (the MCP SDK validates `structuredContent`) rejected `null` under the old `T` schema.
+- 2026-12-15: Agent card follows A2A 0.3 field names (`protocolVersion`, `url`,
+  `preferredTransport`, `skills[]`), one skill per operation tagged with its effects.
+  `url` defaults to `http://{address}:{port}`.
+- 2026-12-15: M3 store API. `Ctx.write(kind, value)` from the skeleton is replaced by
+  `read/list/insert/update/delete(T, ...)` (allowed: public names freeze when M3 ships).
+  Records are JSON in one `records(tbl, id, version, body)` table; the table name is a
+  type's `table` decl or its snake_case name, the id prefix its `id_prefix` decl or the
+  table's first three letters. Versions come from one store-wide counter so a delete +
+  re-create never looks unchanged. `list` reads are not re-checked at commit.
+- 2026-12-15: SQLite does its own file I/O through its VFS, outside `std.Io` (ground
+  rule 1). Accepted for now: simulation (M6) will use `:memory:`, which does no file I/O.
+  The amalgamation is compiled from the official zip (no translate-c dependency).
+- 2026-12-15: One request at a time touches the store: `Store.mutex` is held from the
+  idempotency lookup to COMMIT, and the handler runs inside `BEGIN IMMEDIATE`. Simple and
+  correct; revisit for throughput.
+- 2026-12-15: Plans: writes are buffered (reads see them), `reads` (table, id, version) and
+  `writes` are stored with the response data; commit re-checks every version (409
+  `plan_stale`, nothing applied), applies the writes verbatim and returns the planned
+  data. Tokens are single-use and live 5 minutes (410 `plan_expired`). A commit with a
+  different Idempotency-Key, or for another op's token, is 400 `invalid_input`.
+- 2026-12-15: Idempotency rows are kept per (op, key) for successful calls of
+  `key_required` ops only, including successful commits (so a live retry after
+  plan+commit replays the commit). Domain errors and 5xx are not stored: retrying them
+  runs the op again, which is safe because nothing was applied. The body is compared by
+  SHA-256 of its raw bytes, so re-serialised JSON counts as a different body.
+- 2026-12-15: The invoicing example gained `customer.create` and a real
+  `customer.search` (case-insensitive substring of name or VAT code, max 20); both are
+  provisional until the reference-app spec is available.
+- 2026-12-15: M2 extends the op declaration with optional `.paths` (per error, a JSON
+  Pointer into Input, checked at comptime) so domain problems carry `path` as in the
+  contract example. `.next` entries may be one hint or a tuple of hints. `routes()`
+  rejects hints naming ops that are not served (rule next-unknown-op); for that the
+  invoicing example gained a minimal read-only `customer.search` whose input shape
+  (`{query}`) is a guess until the reference-app spec is available.
+- 2026-12-15: Input is decoded in three steps: JSON syntax (path `""` on failure), then
+  `schema.check` against the same rules as `schemaOf` (gives the JSON Pointer), then the
+  typed parse. `check` fills absent optional members with `null`, because std.json
+  otherwise rejects them with MissingField while the schema calls them optional.
+- 2026-12-15: 428 is checked before the body is decoded: a missing or empty
+  `Idempotency-Key` on a `key_required` op wins over invalid input.
+- 2026-12-15: M1 framework problems use `type` = `urn:agent-contract:{code}`; the contract
+  only shows the `urn:op:{name}:{code}` form for domain errors. Provisional until M2.
+  Responses the contract does not list: 404 `not_found` (path outside the surface),
+  405 `method_not_allowed` (non-POST on `/op/*`), 501 `not_implemented` (commit, until
+  M3), and 400 `invalid_input` with `path: "?mode"` for a bad `mode`. The envelope omits
+  `cost` until budgets land.
+- 2026-12-15: Routing and the envelope live in `host.App.handle(arena, Request) Response`,
+  free of any transport, so galdr shares them and tests need no socket. `host.Transport`
+  is a module offering `serve(io, gpa, *const App, ServeOptions)`; `src/host/http.zig` is
+  the only file importing httpz. bifrost builds the `[]Route` table at comptime
+  (`bifrost.routes`), and each route decodes with `ignore_unknown_fields = false`.
+- 2026-12-15: http.zig pinned to a master commit (f9ee998), which targets Zig 0.17.
+  Zig 0.17 unpacks dependencies into a project-local `zig-pkg/` (gitignored).
+- 2026-12-15: Target Zig 0.17.1 instead of 0.16.0, before any public API shipped. 0.17
+  keeps `std.Io` and `std.process.Init`, and http.zig master targets it (its 0.16 branch
+  is frozen). Port: `@typeInfo` structs/enums now expose `field_names`/`field_types`/
+  `field_attrs` slices and functions `param_types` instead of `fields`/`params`.
+- 2026-12-15: Target Zig 0.16.0 (`std.Io`, `std.process.Init` main) so norn's simulated
+  `Io` can drive the server. (Superseded by 0.17.1, above.)
+- 2026-12-15: Contract violations in op declarations are compile errors that name a rule
+  (`rule idempotency-required`), so author agents can map them to fixes.

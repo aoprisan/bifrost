@@ -1,0 +1,41 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - uses: extractions/setup-just@v2
+      - run: just check
+      - run: just test
+      - run: just check-json
+      - run: just test-json
+      - run: just test-sim
+      - run: just drift
+      - run: just contract-diff
+      # A freshly scaffolded op must build, pass its tests and its replay fixture.
+      - name: scaffold smoke
+        run: |
+          ./zig-out/bin/bifrost new op smoke.check
+          zig build
+          ./zig-out/bin/bifrost check --json
+          ./zig-out/bin/bifrost test --json
+
+  # Enable once the agent-contract repo is reachable from CI.
+  # conformance:
+  #   needs: build
+  #   runs-on: ubuntu-latest
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #     - uses: mlugg/setup-zig@v2
+  #       with: { version: 0.17.1 }
+  #     - uses: extractions/setup-just@v2
+  #     - uses: gacts/install-hurl@v1
+  #     - run: just conformance

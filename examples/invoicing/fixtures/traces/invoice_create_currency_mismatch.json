@@ -1,0 +1,42 @@
+{
+  "trace": "tr_527da39087677288",
+  "op": "invoice.create",
+  "mode": "live",
+  "input": {
+    "customer_id": "cus_d12c87d4a20f7eba",
+    "currency": "EUR",
+    "lines": [
+      {
+        "description": "Audit",
+        "amount_cents": 100
+      }
+    ]
+  },
+  "idempotency_key": "rec-i2",
+  "id_seed": "rec-i2",
+  "replayable": true,
+  "reads": [
+    {
+      "kind": "get",
+      "table": "customer",
+      "id": "cus_d12c87d4a20f7eba",
+      "version": 1,
+      "record": {
+        "id": "cus_d12c87d4a20f7eba",
+        "name": {
+          "untrusted": "Acme SRL"
+        },
+        "vat_code": "RO123",
+        "currency": "RON"
+      }
+    }
+  ],
+  "decision": {
+    "status": 422,
+    "ok": false,
+    "code": "currency_mismatch"
+  },
+  "effects": [],
+  "started_at": "2026-12-15T21:17:44Z",
+  "duration_ms": 0
+}

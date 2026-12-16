@@ -1,0 +1,846 @@
+//! bifrost_host: the shared host core used by bifrost (Zig) and galdr (Roc).
+//!
+//! Owns transport, the SQLite store, idempotency records, commit tokens and traces.
+//! It knows nothing about how operations are declared; it routes `POST /op/{name}` to a
+//! table of `Route`s built by the caller and wraps every answer in the contract envelope
+//! (docs/agent-contract.md section 3). Must not import `bifrost`.
+
+const std = @import("std");
+
+/// The HTTP transport. Any replacement (e.g. fourneau) must offer the same
+/// `serve(io, gpa, app, options) !void` that turns each HTTP request into a
+/// `Request`, calls `App.handle` and writes the returned `Response` unchanged.
+pub const Transport = @import("http.zig");
+
+/// The SQLite binding behind `Store`.
+pub const sqlite = @import("sqlite.zig");
+
+pub const EffectKind = enum { insert, update, delete, external, money, irreversible };
+
+/// One effect, as shown to a caller in a plan and stored in a trace.
+pub const Effect = struct {
+    kind: EffectKind,
+    target: []const u8,
+    summary: []const u8,
+};
+
+/// Mode a request runs in. In `.plan`, writes and external calls are recorded, not applied.
+pub const Mode = enum { live, plan };
+
+/// Who the app is, for OpenAPI `info`, the agent card, llms.txt and MCP `serverInfo`.
+pub const Info = struct {
+    name: []const u8 = "bifrost app",
+    description: []const u8 = "",
+    version: []const u8 = "0.0.0",
+    /// Absolute base URL for the agent card; null means unknown.
+    public_url: ?[]const u8 = null,
+};
+
+/// One op descriptor (JSON), served at `/_agent/ops/{name}`.
+pub const Descriptor = struct { name: []const u8, json: []const u8 };
+
+/// Discovery documents the host serves verbatim. Built by the framework from its op
+/// declarations (bifrost: `bifrost.contract.build`).
+pub const Docs = struct {
+    info: Info = .{},
+    /// `{"ops":[descriptor, ...]}`.
+    ops_index: []const u8 = "{\"ops\":[]}",
+    descriptors: []const Descriptor = &.{},
+    openapi: []const u8 = "{}",
+    llms: []const u8 = "",
+    agent_card: []const u8 = "{}",
+    /// JSON array of MCP tools, one per operation, in the same order as the routes.
+    mcp_tools: []const u8 = "[]",
+};
+
+pub const ServeOptions = struct {
+    /// IPv4 or IPv6 literal to bind.
+    address: []const u8 = "127.0.0.1",
+    port: u16 = 8080,
+    db_path: []const u8 = "app.sqlite",
+    /// Set by the conformance suite; never in production.
+    auto_approve: bool = false,
+    info: Info = .{},
+    /// Browser origins allowed to call `/mcp` besides localhost ones (MCP requires
+    /// Origin validation against DNS rebinding), e.g. "https://app.example.com".
+    allowed_origins: []const []const u8 = &.{},
+};
+
+const store_mod = @import("store.zig");
+const mcp = @import("mcp.zig");
+/// A simulated, deterministic `std.Io` for tests: see `sim.zig`.
+pub const Sim = @import("sim.zig").Sim;
+/// The SQLite-backed record store, plans and idempotency records.
+pub const Store = store_mod.Store;
+/// The store as one operation call sees it; see `Call.tx`.
+pub const Tx = store_mod.Tx;
+
+/// How long a plan's commit token stays valid.
+pub const plan_ttl_ns: i64 = 5 * std.time.ns_per_min;
+
+/// A transport-neutral HTTP request. Slices are owned by the transport and live for
+/// the request.
+pub const Request = struct {
+    method: Method,
+    /// Path without the query string, e.g. `/op/invoice.create`.
+    path: []const u8,
+    /// Raw query string without `?`, e.g. `mode=plan`.
+    query: []const u8 = "",
+    body: []const u8 = "",
+    idempotency_key: ?[]const u8 = null,
+    /// The `Origin` header, if any.
+    origin: ?[]const u8 = null,
+
+    pub const Method = enum { GET, POST, other };
+};
+
+/// A transport-neutral HTTP response; `body` is JSON allocated from the request arena.
+pub const Response = struct {
+    status: u16,
+    body: []const u8,
+    content_type: []const u8 = "application/json",
+    /// Set when this is a stored response replayed for a repeated Idempotency-Key; the
+    /// transport sends `Idempotent-Replayed: true`.
+    replayed: bool = false,
+};
+
+/// One help hint in a problem: an operation that can fix the error, and why.
+pub const Next = struct { op: []const u8, why: []const u8 };
+
+/// A failure, rendered as the envelope's `error` member (RFC 9457 plus extensions).
+pub const Problem = struct {
+    status: u16,
+    /// snake_case code, e.g. `customer_not_found` or `invalid_input`.
+    code: []const u8,
+    /// URN naming the error, e.g. `urn:op:invoice.create:customer_not_found`.
+    type: []const u8,
+    title: []const u8,
+    detail: ?[]const u8 = null,
+    /// JSON Pointer of the offending input field, when known.
+    path: ?[]const u8 = null,
+    retryable: bool = false,
+    next: []const Next = &.{},
+
+    /// A contract-level (not operation-specific) problem.
+    pub fn framework(status: u16, comptime code: []const u8, title: []const u8) Problem {
+        return .{ .status = status, .code = code, .type = "urn:agent-contract:" ++ code, .title = title };
+    }
+};
+
+/// What one operation call produced.
+pub const Outcome = union(enum) {
+    /// `data` is the operation's output, already serialised as JSON.
+    ok: struct { data: []const u8 },
+    err: Problem,
+};
+
+/// Everything an operation adapter receives for one call.
+pub const Call = struct {
+    arena: std.mem.Allocator,
+    mode: Mode,
+    /// Raw request body; the adapter decodes it against the operation's input schema.
+    body: []const u8,
+    idempotency_key: ?[]const u8,
+    /// Reads and writes for this call. Writes are applied in `.live` mode and only
+    /// recorded in `.plan` mode; either way the host commits or discards them.
+    tx: *Tx,
+};
+
+/// One routable operation. `call` must not fail: every error becomes a `Problem`.
+pub const Route = struct {
+    name: []const u8,
+    call: *const fn (*const Call) Outcome,
+    /// Calls without a non-empty `Idempotency-Key` header get 428 before `call` runs.
+    idempotency_key_required: bool = false,
+};
+
+/// The host application: a route table plus the services handlers reach through `Ctx`.
+pub const App = struct {
+    io: std.Io,
+    routes: []const Route,
+    store: *Store,
+    docs: Docs = .{},
+    allowed_origins: []const []const u8 = &.{},
+
+    /// Answer one request. Never fails: an internal failure becomes a 500 envelope.
+    pub fn handle(app: *const App, arena: std.mem.Allocator, req: Request) Response {
+        var trace_buf: [trace_len]u8 = undefined;
+        const trace = app.newTraceId(&trace_buf);
+        return app.route(arena, req, trace) catch |err| {
+            var p = Problem.framework(500, "internal", "Internal error");
+            p.detail = @errorName(err);
+            p.retryable = true;
+            return problemResponse(arena, trace, p) catch Response{ .status = 500, .body = oom_body };
+        };
+    }
+
+    fn route(app: *const App, arena: std.mem.Allocator, req: Request, trace: []const u8) !Response {
+        if (std.mem.eql(u8, req.path, "/mcp")) return mcp.handle(app, arena, req, trace);
+        if (req.method == .GET) {
+            if (try app.document(arena, req.path, trace)) |res| return res;
+        }
+        const prefix = "/op/";
+        if (!std.mem.startsWith(u8, req.path, prefix)) {
+            var p = Problem.framework(404, "not_found", "No such endpoint");
+            p.detail = "operations are at POST /op/{name}; see GET /llms.txt or /_agent/ops";
+            return problemResponse(arena, trace, p);
+        }
+        var name = req.path[prefix.len..];
+        const is_commit = std.mem.endsWith(u8, name, "/commit");
+        if (is_commit) name = name[0 .. name.len - "/commit".len];
+
+        if (req.method != .POST) {
+            var p = Problem.framework(405, "method_not_allowed", "Operations are called with POST");
+            p.detail = "POST /op/{name} with the input as a JSON body";
+            return problemResponse(arena, trace, p);
+        }
+
+        const r = app.find(name) orelse {
+            var p = Problem.framework(404, "unknown_op", "Unknown operation");
+            p.detail = try std.fmt.allocPrint(arena, "no operation named \"{s}\"", .{name});
+            p.next = try app.closeNames(arena, name);
+            return problemResponse(arena, trace, p);
+        };
+
+        const key: ?[]const u8 = if (req.idempotency_key) |k| (if (k.len > 0) k else null) else null;
+        if (r.idempotency_key_required and key == null) {
+            var p = Problem.framework(428, "idempotency_key_required", "Idempotency-Key header required");
+            p.detail = try std.fmt.allocPrint(arena, "\"{s}\" has side effects; send a unique Idempotency-Key header and reuse it on retries", .{r.name});
+            return problemResponse(arena, trace, p);
+        }
+        if (is_commit) return app.commitPlan(arena, req.body, key, trace, r);
+
+        const mode = parseMode(req.query) orelse {
+            var p = Problem.framework(400, "invalid_input", "mode must be live or plan");
+            p.path = "?mode";
+            return problemResponse(arena, trace, p);
+        };
+        return app.run(arena, r, mode, req.body, key, trace);
+    }
+
+    /// Run one operation call end to end: idempotency replay, transaction, handler,
+    /// plan or commit. Shared by `POST /op/{name}` and MCP `tools/call`. `key` must be
+    /// non-null when the route requires one.
+    /// The call is recorded as trace `trace` (see `GET /_agent/trace/{id}`).
+    pub fn run(app: *const App, arena: std.mem.Allocator, r: Route, mode: Mode, body: []const u8, key: ?[]const u8, trace: []const u8) !Response {
+        const started = std.Io.Clock.real.now(app.io).nanoseconds;
+        app.store.mutex.lockUncancelable(app.io);
+        defer app.store.mutex.unlock(app.io);
+        var rec: Recording = .{};
+        const res = try app.execute(arena, r, mode, body, key, trace, null, &rec);
+        app.record(arena, trace, r.name, @tagName(mode), body, key, started, res, rec);
+        return res;
+    }
+
+    /// What a call leaves behind for its trace.
+    const Recording = struct {
+        id_seed: ?[]const u8 = null,
+        reads: []const store_mod.Observed = &.{},
+        effects: []const Effect = &.{},
+        /// The handler ran (so the call can be replayed).
+        executed: bool = false,
+    };
+
+    /// `run` without the lock and the trace. `id_seed` overrides the seed for new
+    /// ids (trace replay); otherwise it is the key, or random.
+    fn execute(app: *const App, arena: std.mem.Allocator, r: Route, mode: Mode, body: []const u8, key: ?[]const u8, trace: []const u8, id_seed: ?[]const u8, rec: *Recording) !Response {
+        const input_hash = try store_mod.hashHex(arena, body);
+        if (r.idempotency_key_required and id_seed == null) {
+            if (try app.store.recall(arena, r.name, key.?)) |m| {
+                if (!std.mem.eql(u8, m.input_hash, input_hash)) return problemResponse(arena, trace, keyReused(r.name));
+                return .{ .status = m.status, .body = m.response, .replayed = true };
+            }
+        }
+
+        try app.store.begin();
+        var done = false;
+        defer if (!done) app.store.rollback();
+
+        var tx: Tx = .{
+            .store = app.store,
+            .arena = arena,
+            .mode = mode,
+            .op = r.name,
+            .id_seed = id_seed orelse key orelse try app.randomHex(arena, 16),
+        };
+        const call: Call = .{ .arena = arena, .mode = mode, .body = body, .idempotency_key = key, .tx = &tx };
+        const outcome = r.call(&call);
+        rec.* = .{ .id_seed = tx.id_seed, .reads = tx.observed.items, .executed = true };
+        const data = switch (outcome) {
+            .err => |p| return problemResponse(arena, trace, p),
+            .ok => |ok| ok.data,
+        };
+        rec.effects = try tx.effects();
+
+        switch (mode) {
+            .live => {
+                const envelope = try okEnvelope(arena, trace, data, null);
+                if (r.idempotency_key_required)
+                    try app.store.remember(r.name, key.?, .{ .input_hash = input_hash, .status = 200, .response = envelope });
+                try app.store.commit();
+                done = true;
+                return .{ .status = 200, .body = envelope };
+            },
+            .plan => {
+                const token = try std.fmt.allocPrint(arena, "ct_{s}", .{try app.randomHex(arena, 16)});
+                const expires_ns: i64 = @intCast(@divFloor(std.Io.Clock.real.now(app.io).nanoseconds, 1) + plan_ttl_ns);
+                try app.store.savePlan(arena, token, .{
+                    .op = r.name,
+                    .idem_key = key orelse "",
+                    .input_hash = input_hash,
+                    .reads = tx.reads.items,
+                    .writes = tx.writes.items,
+                    .data = data,
+                    .expires_ns = expires_ns,
+                    .used = false,
+                });
+                try app.store.commit();
+                done = true;
+                const plan_json = try std.json.Stringify.valueAlloc(arena, .{
+                    .effects = try tx.effects(),
+                    .commit_token = token,
+                    .expires_at = try rfc3339(arena, expires_ns),
+                }, .{});
+                return .{ .status = 200, .body = try okEnvelope(arena, trace, data, plan_json) };
+            },
+        }
+    }
+
+    /// `POST /op/{name}/commit`: apply exactly the planned writes, or 409/410.
+    fn commitPlan(app: *const App, arena: std.mem.Allocator, body: []const u8, key: ?[]const u8, trace: []const u8, r: Route) !Response {
+        const started = std.Io.Clock.real.now(app.io).nanoseconds;
+        app.store.mutex.lockUncancelable(app.io);
+        defer app.store.mutex.unlock(app.io);
+        var rec: Recording = .{};
+        const res = try app.commitLocked(arena, body, key, trace, r, &rec);
+        app.record(arena, trace, r.name, "commit", body, key, started, res, rec);
+        return res;
+    }
+
+    fn commitLocked(app: *const App, arena: std.mem.Allocator, body: []const u8, key: ?[]const u8, trace: []const u8, r: Route, rec: *Recording) !Response {
+        const Body = struct { commit_token: []const u8 };
+        const in = std.json.parseFromSliceLeaky(Body, arena, body, .{ .allocate = .alloc_always }) catch {
+            var p = Problem.framework(400, "invalid_input", "Commit body must be {\"commit_token\": \"ct_...\"}");
+            p.path = "/commit_token";
+            return problemResponse(arena, trace, p);
+        };
+
+        try app.store.begin();
+        var done = false;
+        defer if (!done) app.store.rollback();
+
+        const expired = Problem.framework(410, "plan_expired", "Commit token expired or already used");
+        const plan = (try app.store.loadPlan(arena, in.commit_token)) orelse {
+            var p = expired;
+            p.detail = "unknown commit token";
+            p.next = try replan(arena, r.name);
+            return problemResponse(arena, trace, p);
+        };
+        if (!std.mem.eql(u8, plan.op, r.name)) {
+            var p = Problem.framework(400, "invalid_input", "Commit token belongs to another operation");
+            p.path = "/commit_token";
+            p.detail = try std.fmt.allocPrint(arena, "this token was issued by \"{s}\"; POST it to /op/{s}/commit", .{ plan.op, plan.op });
+            return problemResponse(arena, trace, p);
+        }
+        if (plan.used or std.Io.Clock.real.now(app.io).nanoseconds >= plan.expires_ns) {
+            var p = expired;
+            p.detail = if (plan.used) "this plan was already committed" else "this plan expired";
+            p.next = try replan(arena, r.name);
+            return problemResponse(arena, trace, p);
+        }
+        if (!std.mem.eql(u8, plan.idem_key, key orelse "")) {
+            var p = Problem.framework(400, "invalid_input", "Idempotency-Key differs from the plan's");
+            p.detail = "commit with the same Idempotency-Key the plan was made with";
+            return problemResponse(arena, trace, p);
+        }
+        for (plan.reads) |rd| {
+            if (try app.store.version(rd.table, rd.id) != rd.version) {
+                var p = Problem.framework(409, "plan_stale", "Data read by the plan changed");
+                p.detail = try std.fmt.allocPrint(arena, "{s} {s} changed since the plan was made; nothing was applied", .{ rd.table, rd.id });
+                p.next = try replan(arena, r.name);
+                return problemResponse(arena, trace, p);
+            }
+        }
+        for (plan.writes) |w| try app.store.apply(w);
+        try app.store.markPlanUsed(in.commit_token);
+        rec.effects = try store_mod.effectsOf(arena, plan.writes);
+
+        const out = try okEnvelope(arena, trace, plan.data, null);
+        if (plan.idem_key.len > 0 and r.idempotency_key_required)
+            try app.store.remember(r.name, plan.idem_key, .{ .input_hash = plan.input_hash, .status = 200, .response = out });
+        try app.store.commit();
+        done = true;
+        return .{ .status = 200, .body = out };
+    }
+
+    /// Store the trace of one operation call. Called with the store lock held, after
+    /// the call's own transaction ended; a failure here is logged, never surfaced,
+    /// because the call's outcome already stands.
+    fn record(app: *const App, arena: std.mem.Allocator, trace: []const u8, op: []const u8, mode: []const u8, body: []const u8, key: ?[]const u8, started: i96, res: Response, rec: Recording) void {
+        const json = traceJson(arena, .{
+            .trace = trace,
+            .op = op,
+            .mode = mode,
+            .body = body,
+            .key = key,
+            .started_ns = started,
+            .ended_ns = std.Io.Clock.real.now(app.io).nanoseconds,
+            .res = res,
+            .rec = rec,
+        }) catch |e| return log.warn("trace {s} not recorded: {s}", .{ trace, @errorName(e) });
+        app.store.saveTrace(trace, json) catch |e| log.warn("trace {s} not stored: {s}", .{ trace, @errorName(e) });
+    }
+
+    fn randomHex(app: *const App, arena: std.mem.Allocator, comptime n: usize) ![]const u8 {
+        var bytes: [n]u8 = undefined;
+        app.io.random(&bytes);
+        return std.fmt.allocPrint(arena, "{x}", .{&bytes});
+    }
+
+    /// GET discovery documents; null when `path` is not one.
+    fn document(app: *const App, arena: std.mem.Allocator, path: []const u8, trace: []const u8) !?Response {
+        const d = app.docs;
+        if (std.mem.eql(u8, path, "/openapi.json")) return .{ .status = 200, .body = d.openapi };
+        if (std.mem.eql(u8, path, "/llms.txt")) return .{ .status = 200, .body = d.llms, .content_type = "text/plain; charset=utf-8" };
+        if (std.mem.eql(u8, path, "/.well-known/agent-card.json")) return .{ .status = 200, .body = d.agent_card };
+        if (std.mem.eql(u8, path, "/_agent/ops")) return .{ .status = 200, .body = d.ops_index };
+        const trace_prefix = "/_agent/trace/";
+        if (std.mem.startsWith(u8, path, trace_prefix)) {
+            const id = path[trace_prefix.len..];
+            app.store.mutex.lockUncancelable(app.io);
+            const found = app.store.loadTrace(arena, id);
+            app.store.mutex.unlock(app.io);
+            if (try found) |t| return .{ .status = 200, .body = t };
+            var p = Problem.framework(404, "trace_not_found", "No such trace");
+            p.detail = "traces are kept for operation calls (POST /op/..., MCP tools/call), the most recent 10000";
+            return try problemResponse(arena, trace, p);
+        }
+        const prefix = "/_agent/ops/";
+        if (std.mem.startsWith(u8, path, prefix)) {
+            const name = path[prefix.len..];
+            for (d.descriptors) |desc| {
+                if (std.mem.eql(u8, desc.name, name)) return .{ .status = 200, .body = desc.json };
+            }
+            var p = Problem.framework(404, "unknown_op", "Unknown operation");
+            p.detail = try std.fmt.allocPrint(arena, "no operation named \"{s}\"", .{name});
+            p.next = try app.closeNames(arena, name);
+            return try problemResponse(arena, trace, p);
+        }
+        return null;
+    }
+
+    /// The route named `name`, if served.
+    pub fn find(app: *const App, name: []const u8) ?Route {
+        for (app.routes) |r| if (std.mem.eql(u8, r.name, name)) return r;
+        return null;
+    }
+
+    /// Up to three operation names that are probably what the caller meant.
+    pub fn closeNames(app: *const App, arena: std.mem.Allocator, name: []const u8) ![]const Next {
+        var out: std.ArrayList(Next) = .empty;
+        const resource = name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
+        for (app.routes) |r| {
+            if (out.items.len == 3) break;
+            const same_resource = resource.len > 0 and std.mem.startsWith(u8, r.name, resource) and
+                r.name.len > resource.len and r.name[resource.len] == '.';
+            if (same_resource or editDistanceAtMost(name, r.name, 3)) {
+                try out.append(arena, .{ .op = r.name, .why = "closest existing operation" });
+            }
+        }
+        return out.items;
+    }
+
+    const trace_len = 3 + 16;
+
+    fn newTraceId(app: *const App, buf: *[trace_len]u8) []const u8 {
+        var bytes: [8]u8 = undefined;
+        app.io.random(&bytes);
+        buf[0..3].* = "tr_".*;
+        _ = std.fmt.bufPrint(buf[3..], "{x}", .{&bytes}) catch unreachable;
+        return buf;
+    }
+};
+
+/// What replaying a trace produced.
+pub const Replayed = struct {
+    /// The replayed decision equals the recorded one.
+    same: bool,
+    /// Both decisions as JSON, for a failure message.
+    recorded: []const u8,
+    replayed: []const u8,
+};
+
+pub const ReplayError = error{ NotReplayable, UnknownOp, BadTrace };
+
+/// Replay trace document `trace_json` (from `GET /_agent/trace/{id}`) against `routes`:
+/// a fresh in-memory store holds exactly the records the trace says the call read, the
+/// call runs again with the recorded input, mode, Idempotency-Key and id seed, and the
+/// new decision is compared with the recorded one (contract §9). Run it on a
+/// simulated `Io` (`Sim`) to keep tokens and timestamps deterministic.
+pub fn replay(io: std.Io, routes: []const Route, arena: std.mem.Allocator, trace_json: []const u8) !Replayed {
+    const t = (std.json.parseFromSliceLeaky(std.json.Value, arena, trace_json, .{}) catch return error.BadTrace).object;
+    if (!(t.get("replayable") orelse return error.BadTrace).bool) return error.NotReplayable;
+    const probe: App = .{ .io = io, .routes = routes, .store = undefined };
+    const r = probe.find(t.get("op").?.string) orelse return error.UnknownOp;
+    const mode = std.meta.stringToEnum(Mode, t.get("mode").?.string) orelse return error.NotReplayable;
+
+    var store = try Store.open(":memory:");
+    defer store.close();
+    for (t.get("reads").?.array.items) |rv| {
+        const rd = rv.object;
+        const table = rd.get("table").?.string;
+        if (rd.get("records")) |list| {
+            for (list.array.items) |item| {
+                const o = item.object;
+                try store.seed(table, o.get("id").?.string, o.get("version").?.integer, try std.json.Stringify.valueAlloc(arena, o.get("record").?, .{}));
+            }
+        } else if (rd.get("record")) |rec| {
+            if (rec != .null) try store.seed(table, rd.get("id").?.string, rd.get("version").?.integer, try std.json.Stringify.valueAlloc(arena, rec, .{}));
+        }
+    }
+
+    const body = if (t.get("input_raw")) |raw| raw.string else try std.json.Stringify.valueAlloc(arena, t.get("input").?, .{});
+    const key: ?[]const u8 = if (t.get("idempotency_key")) |k| (if (k == .string) k.string else null) else null;
+    const seed: ?[]const u8 = if (t.get("id_seed")) |k| (if (k == .string) k.string else null) else null;
+    const app: App = .{ .io = io, .routes = routes, .store = &store };
+    var rec: App.Recording = .{};
+    const res = try app.execute(arena, r, mode, body, key, t.get("trace").?.string, seed orelse "", &rec);
+
+    const opts: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
+    var got = try decisionOf(arena, res);
+    got.replayed = null;
+    const recorded = try std.json.Stringify.valueAlloc(arena, t.get("decision").?, opts);
+    const replayed = try std.json.Stringify.valueAlloc(arena, got, opts);
+    return .{ .same = std.mem.eql(u8, recorded, replayed), .recorded = recorded, .replayed = replayed };
+}
+
+const log = std.log.scoped(.bifrost);
+
+const TraceInput = struct {
+    trace: []const u8,
+    op: []const u8,
+    mode: []const u8,
+    body: []const u8,
+    key: ?[]const u8,
+    started_ns: i96,
+    ended_ns: i96,
+    res: Response,
+    rec: App.Recording,
+};
+
+/// The trace document (contract §9): `{trace, op, mode, input, idempotency_key,
+/// id_seed, replayable, reads, decision, effects, started_at, duration_ms}`.
+/// `input` is the request body as JSON, or `input_raw` (a string) when it is not JSON.
+/// `decision` is `{status, ok, data}` or `{status, ok, code}`, plus `replayed` for an
+/// idempotent replay.
+fn traceJson(arena: std.mem.Allocator, t: TraceInput) ![]const u8 {
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    var w: std.json.Stringify = .{ .writer = &aw.writer, .options = .{ .emit_null_optional_fields = false } };
+    try w.beginObject();
+    try w.objectField("trace");
+    try w.write(t.trace);
+    try w.objectField("op");
+    try w.write(t.op);
+    try w.objectField("mode");
+    try w.write(t.mode);
+    if (std.json.parseFromSliceLeaky(std.json.Value, arena, t.body, .{})) |v| {
+        try w.objectField("input");
+        try w.write(v);
+    } else |_| {
+        try w.objectField("input_raw");
+        try w.write(t.body);
+    }
+    try w.objectField("idempotency_key");
+    try w.write(t.key);
+    try w.objectField("id_seed");
+    try w.write(t.rec.id_seed);
+    try w.objectField("replayable");
+    try w.write(t.rec.executed and !std.mem.eql(u8, t.mode, "commit"));
+    try w.objectField("reads");
+    try w.write(t.rec.reads);
+    try w.objectField("decision");
+    try w.write(try decisionOf(arena, t.res));
+    try w.objectField("effects");
+    try w.write(t.rec.effects);
+    try w.objectField("started_at");
+    try w.write(try rfc3339(arena, @intCast(t.started_ns)));
+    try w.objectField("duration_ms");
+    try w.write(@divFloor(@max(0, t.ended_ns - t.started_ns), std.time.ns_per_ms));
+    try w.endObject();
+    return aw.written();
+}
+
+/// The decision a response carries: what replay must reproduce.
+pub const Decision = struct {
+    status: u16,
+    ok: bool,
+    data: ?std.json.Value = null,
+    code: ?[]const u8 = null,
+    replayed: ?bool = null,
+};
+
+pub fn decisionOf(arena: std.mem.Allocator, res: Response) !Decision {
+    const env = (try std.json.parseFromSliceLeaky(std.json.Value, arena, res.body, .{})).object;
+    const ok = env.get("ok").?.bool;
+    return .{
+        .status = res.status,
+        .ok = ok,
+        .data = if (ok) env.get("data") else null,
+        .code = if (ok) null else env.get("error").?.object.get("code").?.string,
+        .replayed = if (res.replayed) true else null,
+    };
+}
+
+fn keyReused(op: []const u8) Problem {
+    var p = Problem.framework(422, "idempotency_key_reused", "Idempotency-Key reused with a different body");
+    p.detail = "this key was already used for a different request to this operation; use a new key";
+    _ = op;
+    return p;
+}
+
+fn replan(arena: std.mem.Allocator, op: []const u8) ![]const Next {
+    const hints = try arena.alloc(Next, 1);
+    hints[0] = .{ .op = op, .why = "plan again with ?mode=plan, then commit the new token" };
+    return hints;
+}
+
+/// `2026-12-15T12:05:00Z` for a Unix time in nanoseconds.
+fn rfc3339(arena: std.mem.Allocator, ns: i64) ![]const u8 {
+    const es: std.time.epoch.EpochSeconds = .{ .secs = @intCast(@divFloor(ns, std.time.ns_per_s)) };
+    const yd = es.getEpochDay().calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const ds = es.getDaySeconds();
+    return std.fmt.allocPrint(arena, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+        yd.year, md.month.numeric(), md.day_index + 1, ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
+    });
+}
+
+const oom_body =
+    \\{"ok":false,"trace":"tr_unavailable","error":{"type":"urn:agent-contract:internal","code":"internal","title":"Out of memory","retryable":true,"next":[]}}
+;
+
+fn parseMode(query: []const u8) ?Mode {
+    var it = std.mem.splitScalar(u8, query, '&');
+    var mode: Mode = .live;
+    while (it.next()) |pair| {
+        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+        if (!std.mem.eql(u8, pair[0..eq], "mode")) continue;
+        mode = std.meta.stringToEnum(Mode, pair[eq + 1 ..]) orelse return null;
+    }
+    return mode;
+}
+
+pub fn okEnvelope(arena: std.mem.Allocator, trace: []const u8, data: []const u8, plan: ?[]const u8) ![]const u8 {
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    const w = &aw.writer;
+    try w.writeAll("{\"ok\":true,\"data\":");
+    try w.writeAll(data);
+    if (plan) |p| {
+        try w.writeAll(",\"plan\":");
+        try w.writeAll(p);
+    }
+    try w.writeAll(",\"trace\":");
+    try std.json.Stringify.value(trace, .{}, w);
+    try w.writeAll(",\"truncated\":false}");
+    return aw.written();
+}
+
+pub fn problemResponse(arena: std.mem.Allocator, trace: []const u8, p: Problem) !Response {
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    const w = &aw.writer;
+    try w.writeAll("{\"ok\":false,\"trace\":");
+    try std.json.Stringify.value(trace, .{}, w);
+    try w.writeAll(",\"error\":");
+    try std.json.Stringify.value(.{
+        .type = p.type,
+        .code = p.code,
+        .title = p.title,
+        .detail = p.detail,
+        .path = p.path,
+        .retryable = p.retryable,
+        .next = p.next,
+    }, .{ .emit_null_optional_fields = false }, w);
+    try w.writeAll("}");
+    return .{ .status = p.status, .body = aw.written() };
+}
+
+/// Whether the Levenshtein distance between `a` and `b` is at most `max`.
+fn editDistanceAtMost(a: []const u8, b: []const u8, comptime max: usize) bool {
+    const n = 64;
+    if (a.len >= n or b.len >= n) return false;
+    if ((if (a.len > b.len) a.len - b.len else b.len - a.len) > max) return false;
+    var prev: [n]usize = undefined;
+    var cur: [n]usize = undefined;
+    for (0..b.len + 1) |j| prev[j] = j;
+    for (a, 0..) |ca, i| {
+        cur[0] = i + 1;
+        for (b, 0..) |cb, j| {
+            const sub = prev[j] + @intFromBool(ca != cb);
+            cur[j + 1] = @min(sub, prev[j + 1] + 1, cur[j] + 1);
+        }
+        @memcpy(prev[0 .. b.len + 1], cur[0 .. b.len + 1]);
+    }
+    return prev[b.len] <= max;
+}
+
+/// snake_case code for a Zig error name, used in problem+json `code`.
+pub fn errorCode(comptime name: []const u8) []const u8 {
+    comptime {
+        var out: []const u8 = "";
+        for (name, 0..) |c, i| {
+            if (std.ascii.isUpper(c)) {
+                if (i > 0) out = out ++ "_";
+                out = out ++ [_]u8{std.ascii.toLower(c)};
+            } else {
+                out = out ++ [_]u8{c};
+            }
+        }
+        return out;
+    }
+}
+
+/// Human title for a Zig error name: `CustomerNotFound` -> `Customer not found`.
+pub fn errorTitle(comptime name: []const u8) []const u8 {
+    comptime {
+        const code = errorCode(name);
+        var out: [code.len]u8 = undefined;
+        for (code, 0..) |c, i| out[i] = if (c == '_') ' ' else c;
+        out[0] = std.ascii.toUpper(out[0]);
+        const final = out;
+        return &final;
+    }
+}
+
+const testing = std.testing;
+
+test "errorCode" {
+    try testing.expectEqualStrings("customer_not_found", comptime errorCode("CustomerNotFound"));
+    try testing.expectEqualStrings("plan_stale", comptime errorCode("PlanStale"));
+}
+
+test "errorTitle" {
+    try testing.expectEqualStrings("Customer not found", comptime errorTitle("CustomerNotFound"));
+}
+
+test "parseMode" {
+    try testing.expectEqual(Mode.live, parseMode("").?);
+    try testing.expectEqual(Mode.plan, parseMode("mode=plan").?);
+    try testing.expectEqual(Mode.plan, parseMode("fields=a&mode=plan").?);
+    try testing.expectEqual(@as(?Mode, null), parseMode("mode=yolo"));
+}
+
+test "editDistanceAtMost" {
+    try testing.expect(editDistanceAtMost("invoice.creat", "invoice.create", 1));
+    try testing.expect(!editDistanceAtMost("customer.search", "invoice.create", 3));
+}
+
+const test_routes = struct {
+    fn echo(c: *const Call) Outcome {
+        const data = std.fmt.allocPrint(c.arena, "{{\"mode\":\"{s}\",\"body\":{s}}}", .{ @tagName(c.mode), c.body }) catch
+            return .{ .err = Problem.framework(500, "internal", "oom") };
+        return .{ .ok = .{ .data = data } };
+    }
+    fn fail(_: *const Call) Outcome {
+        return .{ .err = .{
+            .status = 422,
+            .code = "customer_not_found",
+            .type = "urn:op:test.fail:customer_not_found",
+            .title = "Customer not found",
+            .next = &.{.{ .op = "customer.search", .why = "find it" }},
+        } };
+    }
+    const all = [_]Route{
+        .{ .name = "test.echo", .call = echo },
+        .{ .name = "test.fail", .call = fail },
+        .{ .name = "test.write", .call = echo, .idempotency_key_required = true },
+    };
+};
+
+fn testHandle(arena: std.mem.Allocator, req: Request) !std.json.Value {
+    var store = try Store.open(":memory:");
+    defer store.close();
+    const app: App = .{ .io = testing.io, .routes = &test_routes.all, .store = &store };
+    const res = app.handle(arena, req);
+    var v = try std.json.parseFromSliceLeaky(std.json.Value, arena, res.body, .{});
+    try v.object.put(arena, "_status", .{ .integer = res.status });
+    return v;
+}
+
+test "App.handle wraps success in the envelope" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const v = try testHandle(arena, .{ .method = .POST, .path = "/op/test.echo", .query = "mode=plan", .body = "{\"a\":1}" });
+    try testing.expectEqual(@as(i64, 200), v.object.get("_status").?.integer);
+    try testing.expect(v.object.get("ok").?.bool);
+    try testing.expect(!v.object.get("truncated").?.bool);
+    try testing.expect(std.mem.startsWith(u8, v.object.get("trace").?.string, "tr_"));
+    const data = v.object.get("data").?.object;
+    try testing.expectEqualStrings("plan", data.get("mode").?.string);
+    try testing.expectEqual(@as(i64, 1), data.get("body").?.object.get("a").?.integer);
+}
+
+test "App.handle renders problems" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const v = try testHandle(arena, .{ .method = .POST, .path = "/op/test.fail" });
+    try testing.expectEqual(@as(i64, 422), v.object.get("_status").?.integer);
+    try testing.expect(!v.object.get("ok").?.bool);
+    const e = v.object.get("error").?.object;
+    try testing.expectEqualStrings("customer_not_found", e.get("code").?.string);
+    try testing.expectEqualStrings("customer.search", e.get("next").?.array.items[0].object.get("op").?.string);
+    try testing.expect(e.get("path") == null);
+}
+
+test "App.handle: unknown op suggests close names" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const v = try testHandle(arena, .{ .method = .POST, .path = "/op/test.ecno" });
+    try testing.expectEqual(@as(i64, 404), v.object.get("_status").?.integer);
+    const e = v.object.get("error").?.object;
+    try testing.expectEqualStrings("unknown_op", e.get("code").?.string);
+    try testing.expect(e.get("next").?.array.items.len >= 1);
+}
+
+test "App.handle: 428 without Idempotency-Key on a keyed op" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const v = try testHandle(arena, .{ .method = .POST, .path = "/op/test.write", .body = "{}" });
+    try testing.expectEqual(@as(i64, 428), v.object.get("_status").?.integer);
+    try testing.expectEqualStrings("idempotency_key_required", v.object.get("error").?.object.get("code").?.string);
+    const empty = try testHandle(arena, .{ .method = .POST, .path = "/op/test.write", .body = "{}", .idempotency_key = "" });
+    try testing.expectEqual(@as(i64, 428), empty.object.get("_status").?.integer);
+    const ok = try testHandle(arena, .{ .method = .POST, .path = "/op/test.write", .body = "{}", .idempotency_key = "k" });
+    try testing.expectEqual(@as(i64, 200), ok.object.get("_status").?.integer);
+}
+
+test "App.handle: wrong method, bad mode, other paths" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expectEqual(@as(i64, 405), (try testHandle(arena, .{ .method = .GET, .path = "/op/test.echo" })).object.get("_status").?.integer);
+    try testing.expectEqual(@as(i64, 400), (try testHandle(arena, .{ .method = .POST, .path = "/op/test.echo", .query = "mode=x" })).object.get("_status").?.integer);
+    try testing.expectEqual(@as(i64, 404), (try testHandle(arena, .{ .method = .GET, .path = "/" })).object.get("_status").?.integer);
+}
+
+test {
+    _ = Transport;
+    _ = sqlite;
+    _ = store_mod;
+    _ = mcp;
+    _ = @import("sim.zig");
+}
+
+test "rfc3339" {
+    var buf: [64]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    try testing.expectEqualStrings("2026-12-15T12:05:00Z", try rfc3339(fba.allocator(), 1_797_336_300 * std.time.ns_per_s));
+}

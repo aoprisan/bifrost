@@ -1,0 +1,199 @@
+//! Test helpers for applications: drive operations through the real request pipeline
+//! (decode, store transaction, plan/commit, idempotency, envelope) against an
+//! in-memory database, without a socket, on a simulated `Io` (`host.Sim`): the clock
+//! moves only through `advance`, entropy comes from the seed (`zig build test
+//! -Dsim-seed=N`, or `bifrost test --sim`), and file or network I/O fails.
+//!
+//! ```zig
+//! test "invoice.create plans without applying" {
+//!     var h = try bf.testing.Harness(ops.all).init(std.testing.allocator);
+//!     defer h.deinit();
+//!     const r = try h.call("invoice.create", .{ .customer_id = "cus_x", .lines = .{} }, .{ .mode = .plan, .key = "t1" });
+//!     try std.testing.expectEqualStrings("customer_not_found", r.errorCode().?);
+//!     try std.testing.expectEqual(@as(usize, 0), try h.recordCount());
+//! }
+//! ```
+
+const std = @import("std");
+const host = @import("bifrost_host");
+const root = @import("root.zig");
+const build_options = @import("build_options");
+
+/// The seed every Harness starts from (`-Dsim-seed=N`; 0 by default).
+pub const sim_seed: u64 = build_options.sim_seed;
+
+pub const CallOptions = struct {
+    mode: host.Mode = .live,
+    /// The Idempotency-Key header.
+    key: ?[]const u8 = null,
+};
+
+/// One response, parsed.
+pub const Reply = struct {
+    status: u16,
+    body: []const u8,
+    envelope: std.json.ObjectMap,
+    replayed: bool,
+
+    /// `data` on success, null on failure.
+    pub fn data(r: Reply) ?std.json.Value {
+        return r.envelope.get("data");
+    }
+
+    /// `error.code` on failure, null on success.
+    pub fn errorCode(r: Reply) ?[]const u8 {
+        const e = r.envelope.get("error") orelse return null;
+        return e.object.get("code").?.string;
+    }
+
+    /// `plan` in plan mode.
+    pub fn plan(r: Reply) ?std.json.ObjectMap {
+        const p = r.envelope.get("plan") orelse return null;
+        return p.object;
+    }
+};
+
+/// A test app serving `ops` (same tuple as `bifrost.serve`) on a private in-memory
+/// store. All replies live until `deinit`.
+pub fn Harness(comptime ops: anytype) type {
+    return struct {
+        const Self = @This();
+        const table = root.routes(ops);
+
+        arena_state: std.heap.ArenaAllocator,
+        store: host.Store,
+        sim: host.Sim,
+
+        pub fn init(gpa: std.mem.Allocator) !Self {
+            return .{ .arena_state = .init(gpa), .store = try host.Store.open(":memory:"), .sim = .init(sim_seed) };
+        }
+
+        /// Move the simulated clock forward, e.g. past a plan's expiry.
+        pub fn advance(h: *Self, ns: i96) void {
+            h.sim.advance(ns);
+        }
+
+        /// The simulated Io the app runs on.
+        pub fn io(h: *Self) std.Io {
+            return h.sim.io();
+        }
+
+        pub fn deinit(h: *Self) void {
+            h.store.close();
+            h.arena_state.deinit();
+        }
+
+        pub fn arena(h: *Self) std.mem.Allocator {
+            return h.arena_state.allocator();
+        }
+
+        /// Call op `name` with `input` serialised as JSON.
+        /// An empty `.{}` (a zero-length tuple, which std.json writes as `[]`) sends `{}`.
+        pub fn call(h: *Self, name: []const u8, input: anytype, opts: CallOptions) !Reply {
+            const T = @TypeOf(input);
+            if (@typeInfo(T) == .@"struct" and @typeInfo(T).@"struct".is_tuple and @typeInfo(T).@"struct".field_names.len == 0)
+                return h.callRaw(name, "{}", opts);
+            return h.callRaw(name, try std.json.Stringify.valueAlloc(h.arena(), input, .{}), opts);
+        }
+
+        /// Call op `name` with a raw body.
+        pub fn callRaw(h: *Self, name: []const u8, body: []const u8, opts: CallOptions) !Reply {
+            const path = try std.fmt.allocPrint(h.arena(), "/op/{s}", .{name});
+            const query = if (opts.mode == .plan) "mode=plan" else "";
+            return h.send(path, query, body, opts.key);
+        }
+
+        /// Commit a plan reply made with `key`.
+        pub fn commit(h: *Self, name: []const u8, planned: Reply, key: []const u8) !Reply {
+            const token = planned.plan().?.get("commit_token").?.string;
+            const body = try std.fmt.allocPrint(h.arena(), "{{\"commit_token\":\"{s}\"}}", .{token});
+            const path = try std.fmt.allocPrint(h.arena(), "/op/{s}/commit", .{name});
+            return h.send(path, "", body, key);
+        }
+
+        /// Run a replay fixture: a JSON document
+        /// `{"calls":[{"op","input","mode"?,"key"?,"expect":{"status","code"?,"replayed"?}}]}`.
+        /// `mode` is `live` (default), `plan`, or `commit` (commits the previous
+        /// call's plan with that call's key). `code` is the expected `error.code`, or
+        /// null for success. Fails with error.ReplayMismatch naming the call.
+        pub fn replay(h: *Self, fixture: []const u8) !void {
+            const doc = try std.json.parseFromSliceLeaky(std.json.Value, h.arena(), fixture, .{});
+            var last: ?Reply = null;
+            var last_key: ?[]const u8 = null;
+            for (doc.object.get("calls").?.array.items, 0..) |c, i| {
+                const o = c.object;
+                const name = o.get("op").?.string;
+                const key: ?[]const u8 = if (o.get("key")) |k| switch (k) {
+                    .string => |s| s,
+                    else => null,
+                } else null;
+                const mode = if (o.get("mode")) |m| m.string else "live";
+                const r = if (std.mem.eql(u8, mode, "commit"))
+                    try h.commit(name, last orelse return error.ReplayMismatch, last_key orelse return error.ReplayMismatch)
+                else
+                    try h.callRaw(name, try std.json.Stringify.valueAlloc(h.arena(), o.get("input") orelse std.json.Value{ .object = .empty }, .{}), .{
+                        .mode = if (std.mem.eql(u8, mode, "plan")) .plan else .live,
+                        .key = key,
+                    });
+                const expect = o.get("expect").?.object;
+                const want_status: u16 = @intCast(expect.get("status").?.integer);
+                const want_code: ?[]const u8 = if (expect.get("code")) |v| switch (v) {
+                    .string => |s| s,
+                    else => null,
+                } else null;
+                const code_ok = if (expect.get("code") == null) true else if (want_code) |w|
+                    (if (r.errorCode()) |got| std.mem.eql(u8, got, w) else false)
+                else
+                    r.errorCode() == null;
+                const replayed_ok = if (expect.get("replayed")) |v| v.bool == r.replayed else true;
+                if (r.status != want_status or !code_ok or !replayed_ok) {
+                    std.debug.print("replay call {d} ({s} {s}): expected status {d}, got {d}: {s}\n", .{ i, mode, name, want_status, r.status, r.body });
+                    return error.ReplayMismatch;
+                }
+                last = r;
+                last_key = key;
+            }
+        }
+
+        /// Records stored, across all tables.
+        pub fn recordCount(h: *Self) !usize {
+            return h.store.recordCount();
+        }
+
+        /// The recorded trace of a reply (`GET /_agent/trace/{id}`), or null when
+        /// none was kept (only operation calls are recorded).
+        pub fn trace(h: *Self, r: Reply) !?Reply {
+            const id = r.envelope.get("trace").?.string;
+            const t = try h.get(try std.fmt.allocPrint(h.arena(), "/_agent/trace/{s}", .{id}));
+            return if (t.status == 200) t else null;
+        }
+
+        /// Replay a recorded trace (the JSON of `GET /_agent/trace/{id}`, e.g. saved from
+        /// production into a fixture) against this app's ops: the store holds exactly
+        /// what the trace read, and the decision must come out the same. Fails with
+        /// error.TraceDiverged, printing both decisions, when it does not.
+        pub fn replayTrace(h: *Self, trace_json: []const u8) !void {
+            const r = try host.replay(h.io(), &table, h.arena(), trace_json);
+            if (!r.same) {
+                std.debug.print("trace replay diverged\n  recorded: {s}\n  replayed: {s}\n", .{ r.recorded, r.replayed });
+                return error.TraceDiverged;
+            }
+        }
+
+        /// `GET path` (discovery documents and traces).
+        pub fn get(h: *Self, path: []const u8) !Reply {
+            return h.request(.GET, path, "", "", null);
+        }
+
+        fn send(h: *Self, path: []const u8, query: []const u8, body: []const u8, key: ?[]const u8) !Reply {
+            return h.request(.POST, path, query, body, key);
+        }
+
+        fn request(h: *Self, method: @FieldType(host.Request, "method"), path: []const u8, query: []const u8, body: []const u8, key: ?[]const u8) !Reply {
+            const app: host.App = .{ .io = h.io(), .routes = &table, .store = &h.store };
+            const res = app.handle(h.arena(), .{ .method = method, .path = path, .query = query, .body = body, .idempotency_key = key });
+            const v = try std.json.parseFromSliceLeaky(std.json.Value, h.arena(), res.body, .{});
+            return .{ .status = res.status, .body = res.body, .envelope = v.object, .replayed = res.replayed };
+        }
+    };
+}

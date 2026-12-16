@@ -1,0 +1,1077 @@
+//! bifrost: an agent-native web framework for Zig 0.17.
+//!
+//! An application is a set of operations declared with `op(...)`. Everything an agent
+//! reads (schemas, MCP tools, OpenAPI, errors with next hints) is derived from that
+//! declaration at comptime. See docs/agent-contract.md.
+
+const std = @import("std");
+pub const host = @import("bifrost_host");
+pub const schema = @import("schema.zig");
+pub const schemaOf = schema.schemaOf;
+/// Discovery documents generated from op declarations (descriptors, OpenAPI, MCP, ...).
+pub const contract = @import("contract.zig");
+/// Test helpers: run ops through the real pipeline on an in-memory store.
+pub const testing = @import("testing.zig");
+const untrusted_mod = @import("untrusted.zig");
+/// Text from outside the app, sent as `{"untrusted": …}` with `x-untrusted` in the
+/// schema (contract section 8). Use it for output and record fields holding what users
+/// or third parties wrote; read it as `.value`. Not allowed in `Input`.
+pub const Untrusted = untrusted_mod.Untrusted;
+/// Wrap text from outside the app: `.name = bf.untrusted(in.name)`.
+pub const untrusted = untrusted_mod.untrusted;
+
+/// Effect classes an operation may declare (contract section 1).
+pub const Effect = enum { read, write, external, money, irreversible };
+
+/// Whether a caller must send an Idempotency-Key header.
+pub const Idempotency = enum { none, key_required };
+
+/// Errors any handler may return in addition to its declared domain errors.
+/// `EffectNotDeclared`: the handler wrote without declaring `.write` (a bug; 500).
+pub const FrameworkError = error{ OutOfMemory, StoreFailed, ExternalFailed, EffectNotDeclared };
+
+/// Declare an operation. `spec` fields:
+/// - `name`: dotted lowercase, e.g. `invoice.create` (rule op-name).
+/// - `doc`: one or two sentences for an agent reader (rule doc-required).
+/// - `effects`: subset of `Effect`; anything but `.read` needs `.idempotency = .key_required`.
+/// - `Input`, `Output`: JSON-shaped types; `Errors`: the domain error set.
+/// - `next` (optional): per error name, `.{ .op = "x.y", .why = "..." }` or a tuple of
+///   them: operations that help the caller fix that error. Every op named must be served
+///   alongside this one (rule next-unknown-op).
+/// - `paths` (optional): per error name, the JSON Pointer of the input field it is
+///   about, e.g. `.CustomerNotFound = "/customer_id"` (rule path-unknown-field).
+/// - `cost` (optional): abstract cost units per call, published in descriptors.
+/// - `breaking` (optional): why this release changes the op incompatibly. Published in
+///   the descriptor; `bifrost contract diff` accepts breaking changes to an op only when
+///   its new `breaking` text is set and differs from the old one.
+pub fn op(comptime spec: anytype) type {
+    const S = @TypeOf(spec);
+    const effects: []const Effect = spec.effects;
+    const idempotency: Idempotency = if (@hasField(S, "idempotency")) spec.idempotency else .none;
+
+    comptime {
+        validateName(spec.name);
+        if (spec.doc.len == 0) @compileError("bifrost: op \"" ++ spec.name ++ "\" needs a doc (rule doc-required)");
+        if (untrusted_mod.untrustedPath(spec.Input)) |p|
+            @compileError("bifrost: op \"" ++ spec.name ++ "\" takes an Untrusted value in its input at " ++ p ++
+                "; Untrusted marks output text (rule untrusted-in-input)");
+        for (effects) |e| {
+            if (e != .read and idempotency != .key_required) {
+                @compileError("bifrost: op \"" ++ spec.name ++ "\" declares effect ." ++ @tagName(e) ++
+                    " but idempotency = .none (rule idempotency-required)");
+            }
+        }
+        if (@hasField(S, "next")) checkPerError(spec.name, spec.Errors, @TypeOf(spec.next), "next", "next-unknown-error");
+        if (@hasField(S, "paths")) {
+            checkPerError(spec.name, spec.Errors, @TypeOf(spec.paths), "paths", "path-unknown-field");
+            for (@typeInfo(@TypeOf(spec.paths)).@"struct".field_names) |e| {
+                const ptr: []const u8 = @field(spec.paths, e);
+                if (!pointerResolves(spec.Input, ptr))
+                    @compileError("bifrost: op \"" ++ spec.name ++ "\" maps error " ++ e ++ " to path \"" ++ ptr ++
+                        "\", which is not a field of Input (rule path-unknown-field)");
+            }
+        }
+    }
+
+    return struct {
+        pub const name: []const u8 = spec.name;
+        pub const doc: []const u8 = spec.doc;
+        pub const declared_effects = effects;
+        pub const idempotency_mode = idempotency;
+        pub const Input = spec.Input;
+        pub const Output = spec.Output;
+        pub const Errors = spec.Errors;
+        pub const Result = (Errors || FrameworkError)!Output;
+        pub const input_schema = schemaOf(Input);
+        pub const output_schema = schemaOf(Output);
+        pub const next = if (@hasField(S, "next")) spec.next else .{};
+        pub const cost: ?u32 = if (@hasField(S, "cost")) spec.cost else null;
+        pub const breaking: ?[]const u8 = if (@hasField(S, "breaking")) spec.breaking else null;
+
+        /// The `next` hints declared for domain error `err` (by name).
+        pub fn hints(comptime err: []const u8) []const host.Next {
+            comptime {
+                if (!@hasField(@TypeOf(next), err)) return &.{};
+                const h = @field(next, err);
+                const list = if (@hasField(@TypeOf(h), "op")) .{h} else h;
+                var out: [list.len]host.Next = undefined;
+                for (list, 0..) |item, i| {
+                    validateName(item.op);
+                    out[i] = .{ .op = item.op, .why = item.why };
+                }
+                const final = out;
+                return &final;
+            }
+        }
+
+        /// The input JSON Pointer declared for domain error `err`, if any.
+        pub fn errorPath(comptime err: []const u8) ?[]const u8 {
+            if (comptime !@hasField(S, "paths")) return null;
+            if (comptime !@hasField(@TypeOf(spec.paths), err)) return null;
+            return @field(spec.paths, err);
+        }
+
+        pub fn allows(comptime e: Effect) bool {
+            for (declared_effects) |d| if (d == e) return true;
+            return false;
+        }
+    };
+}
+
+fn checkPerError(comptime op_name: []const u8, comptime E: type, comptime M: type, comptime what: []const u8, comptime rule: []const u8) void {
+    const declared = @typeInfo(E).error_set.error_names orelse &.{};
+    for (@typeInfo(M).@"struct".field_names) |key| {
+        for (declared) |d| {
+            if (std.mem.eql(u8, d, key)) break;
+        } else @compileError("bifrost: op \"" ++ op_name ++ "\" lists ." ++ key ++ " in ." ++ what ++
+            " but Errors has no error." ++ key ++ " (rule " ++ rule ++ ")");
+    }
+}
+
+/// Whether JSON Pointer `ptr` names a member reachable in `T` (array indices: any number).
+fn pointerResolves(comptime T: type, comptime ptr: []const u8) bool {
+    comptime {
+        if (ptr.len == 0) return true;
+        if (ptr[0] != '/') return false;
+        const rest = ptr[1..];
+        const end = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+        const token = rest[0..end];
+        const tail = rest[end..];
+        return switch (@typeInfo(T)) {
+            .optional => |o| pointerResolves(o.child, ptr),
+            .pointer => |p| p.child != u8 and token.len > 0 and
+                for (token) |c| (if (!std.ascii.isDigit(c)) break false) else true and pointerResolves(p.child, tail),
+            .@"struct" => |st| for (st.field_names, st.field_types) |n, ft| {
+                if (std.mem.eql(u8, n, token)) break pointerResolves(ft, tail);
+            } else false,
+            else => false,
+        };
+    }
+}
+
+fn validateName(comptime n: []const u8) void {
+    if (std.mem.indexOfScalar(u8, n, '.') == null)
+        @compileError("bifrost: op name \"" ++ n ++ "\" must be dotted, e.g. invoice.create (rule op-name)");
+    for (n) |c| {
+        if (!(std.ascii.isLower(c) or std.ascii.isDigit(c) or c == '.' or c == '_'))
+            @compileError("bifrost: op name \"" ++ n ++ "\" must be lowercase [a-z0-9_.] (rule op-name)");
+    }
+}
+
+/// Mode a request runs in. In `.plan`, writes and external calls are recorded, not applied.
+pub const Mode = host.Mode;
+
+/// Per-request context handed to every handler. The only door to I/O.
+///
+/// Records are stored per table as JSON. A type's table is its `table` decl if it has
+/// one, else the snake_case of its name (`Invoice` -> `invoice`); new ids are
+/// `{prefix}_{16 hex}` with `prefix` from an `id_prefix` decl or the table's first three
+/// letters. A type with an `id: []const u8` field gets the new id written into it.
+///
+/// In `.plan` mode writes are recorded, not applied, and later reads see them; ids are
+/// derived from the Idempotency-Key, so a plan and its commit report the same ids.
+pub const Ctx = struct {
+    arena: std.mem.Allocator,
+    mode: Mode,
+    tx: *host.Tx,
+    declared: []const Effect,
+
+    /// Read one record by id; null when absent. The version read is recorded so a
+    /// commit of this plan fails with `plan_stale` if the record changes meanwhile.
+    pub fn read(ctx: *Ctx, comptime T: type, id: []const u8) FrameworkError!?T {
+        const body = (try ctx.tx.get(comptime tableOf(T), id)) orelse return null;
+        return try decodeRecord(T, ctx.arena, body);
+    }
+
+    /// Up to `limit` records of `T`, ordered by id. Not re-checked at commit.
+    pub fn list(ctx: *Ctx, comptime T: type, limit: usize) FrameworkError![]T {
+        const bodies = try ctx.tx.list(comptime tableOf(T), limit);
+        const out = try ctx.arena.alloc(T, bodies.len);
+        for (bodies, out) |b, *o| o.* = try decodeRecord(T, ctx.arena, b);
+        return out;
+    }
+
+    /// Insert `value` as a new record and return its id. Needs `.write`.
+    pub fn insert(ctx: *Ctx, comptime T: type, value: T) FrameworkError![]const u8 {
+        try ctx.need(.write);
+        const id = try ctx.tx.newId(comptime prefixOf(T));
+        var v = value;
+        if (@hasField(T, "id")) v.id = id;
+        ctx.tx.insert(comptime tableOf(T), id, try encodeRecord(ctx.arena, v)) catch |err| return switch (err) {
+            error.Conflict => error.StoreFailed,
+            else => |e| e,
+        };
+        return id;
+    }
+
+    /// Replace record `id` with `value`. Needs `.write`.
+    pub fn update(ctx: *Ctx, comptime T: type, id: []const u8, value: T) (FrameworkError || error{NotFound})!void {
+        try ctx.need(.write);
+        var v = value;
+        if (@hasField(T, "id")) v.id = id;
+        try ctx.tx.update(comptime tableOf(T), id, try encodeRecord(ctx.arena, v));
+    }
+
+    /// Delete record `id`. Needs `.write`.
+    pub fn delete(ctx: *Ctx, comptime T: type, id: []const u8) (FrameworkError || error{NotFound})!void {
+        try ctx.need(.write);
+        try ctx.tx.delete(comptime tableOf(T), id);
+    }
+
+    fn need(ctx: *const Ctx, e: Effect) error{EffectNotDeclared}!void {
+        for (ctx.declared) |d| if (d == e) return;
+        return error.EffectNotDeclared;
+    }
+};
+
+fn tableOf(comptime T: type) []const u8 {
+    comptime {
+        if (@hasDecl(T, "table")) return T.table;
+        const full = @typeName(T);
+        const short = full[if (std.mem.lastIndexOfScalar(u8, full, '.')) |i| i + 1 else 0..];
+        return host.errorCode(short);
+    }
+}
+
+fn prefixOf(comptime T: type) []const u8 {
+    comptime {
+        if (@hasDecl(T, "id_prefix")) return T.id_prefix;
+        const t = tableOf(T);
+        return t[0..@min(3, t.len)];
+    }
+}
+
+fn encodeRecord(arena: std.mem.Allocator, value: anytype) error{OutOfMemory}![]const u8 {
+    return std.json.Stringify.valueAlloc(arena, value, .{});
+}
+
+fn decodeRecord(comptime T: type, arena: std.mem.Allocator, body: []const u8) FrameworkError!T {
+    return std.json.parseFromSliceLeaky(T, arena, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.StoreFailed,
+    };
+}
+
+/// `ops` entries are `.{ OpType, handler }` pairs or op files (`@import("ops/x.zig")`
+/// exporting `pub const Op` and `pub fn handle`); see `contract.opOf`.
+///
+/// Serve the given operations over HTTP until the process stops, storing records in
+/// the SQLite database at `options.db_path` (created if missing). Besides
+/// `POST /op/{name}` this serves the discovery surface generated from the declarations:
+/// `/_agent/ops[/{name}]`, `/openapi.json`, `/llms.txt`,
+/// `/.well-known/agent-card.json` and MCP at `/mcp`. `options.info` names the app. `ops` is a tuple of
+/// `.{ OpType, handlerFn }` pairs; each becomes `POST /op/{OpType.name}`.
+pub fn serve(io: std.Io, gpa: std.mem.Allocator, comptime ops: anytype, options: host.ServeOptions) !void {
+    const table = comptime routes(ops);
+    const path = try gpa.dupeSentinel(u8, options.db_path, 0);
+    defer gpa.free(path);
+    var store = try host.Store.open(path);
+    defer store.close();
+    const descs = comptime contract.descriptors(ops);
+    var info = options.info;
+    var url_buf: [128]u8 = undefined;
+    if (info.public_url == null) info.public_url = std.fmt.bufPrint(&url_buf, "http://{s}:{d}", .{ options.address, options.port }) catch null;
+    const docs = try contract.build(gpa, ops, info, &descs);
+    defer contract.free(gpa, docs);
+    const app: host.App = .{ .io = io, .routes = &table, .store = &store, .docs = docs, .allowed_origins = options.allowed_origins };
+    return host.Transport.serve(io, gpa, &app, options);
+}
+
+/// The app's entry point: `pub fn main(init: std.process.Init) !void { return bf.run(init, ops.all, .{...}); }`.
+/// Subcommands (first argument):
+/// - none or `serve`: serve HTTP (see `serve`).
+/// - `contract`: print `{"ops":[descriptor...]}` (the `/_agent/ops` document) and exit;
+///   input for `bifrost contract diff`.
+/// - `agents-md [--write FILE]`: print the generated AGENTS.md section, or splice it into
+///   FILE between the `bifrost:begin`/`bifrost:end` markers (appending if absent).
+pub fn run(init: std.process.Init, comptime ops: anytype, options: host.ServeOptions) !void {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const cmd: []const u8 = if (args.len > 1) args[1] else "serve";
+    const out = std.Io.File.stdout();
+    if (std.mem.eql(u8, cmd, "serve")) return serve(init.io, init.gpa, ops, options);
+    if (std.mem.eql(u8, cmd, "contract")) {
+        return out.writeStreamingAll(init.io, comptime "{\"ops\":[" ++ contract.joinedDescriptors(ops) ++ "]}\n");
+    }
+    if (std.mem.eql(u8, cmd, "agents-md")) {
+        const arena = init.arena.allocator();
+        const md = try contract.agentsMd(arena, ops, options.info);
+        if (args.len == 4 and std.mem.eql(u8, args[2], "--write")) {
+            const cwd = std.Io.Dir.cwd();
+            const existing = cwd.readFileAlloc(init.io, args[3], arena, .limited(4 << 20)) catch |e| switch (e) {
+                error.FileNotFound => "",
+                else => return e,
+            };
+            const spliced = try contract.spliceAgentsMd(arena, existing, md);
+            return cwd.writeFile(init.io, .{ .sub_path = args[3], .data = spliced });
+        }
+        if (args.len == 2) return out.writeStreamingAll(init.io, md);
+    }
+    try std.Io.File.stderr().writeStreamingAll(init.io, "usage: <app> [serve | contract | agents-md [--write FILE]]\n");
+    std.process.exit(2);
+}
+
+/// The comptime routing table for `ops` (same tuple as `serve`). Exposed so tests can
+/// drive an app through `host.App.handle` without a socket.
+pub fn routes(comptime ops: anytype) [ops.len]host.Route {
+    comptime {
+        var table: [ops.len]host.Route = undefined;
+        for (ops, 0..) |entry, i| {
+            const O = contract.opOf(entry);
+            checkHandler(O, @TypeOf(contract.handlerOf(entry)));
+            for (table[0..i]) |prev| {
+                if (std.mem.eql(u8, prev.name, O.name))
+                    @compileError("bifrost: op \"" ++ O.name ++ "\" is served twice (rule op-unique)");
+            }
+            table[i] = .{
+                .name = O.name,
+                .call = Adapter(O, contract.handlerOf(entry)).call,
+                .idempotency_key_required = O.idempotency_mode == .key_required,
+            };
+        }
+        for (ops) |entry| {
+            const O = contract.opOf(entry);
+            for (@typeInfo(@TypeOf(O.next)).@"struct".field_names) |err| {
+                for (O.hints(err)) |h| {
+                    for (ops) |other| {
+                        if (std.mem.eql(u8, contract.opOf(other).name, h.op)) break;
+                    } else @compileError("bifrost: op \"" ++ O.name ++ "\" points error." ++ err ++ " to \"" ++
+                        h.op ++ "\", which is not served (rule next-unknown-op)");
+                }
+            }
+        }
+        const final = table;
+        return final;
+    }
+}
+
+/// Turns a host call into a typed handler call: decode, run, encode, map errors.
+fn Adapter(comptime O: type, comptime handler: anytype) type {
+    return struct {
+        fn call(c: *const host.Call) host.Outcome {
+            const input = switch (decode(O.Input, c.arena, c.body)) {
+                .ok => |v| v,
+                .err => |p| return .{ .err = p },
+            };
+            var ctx: Ctx = .{ .arena = c.arena, .mode = c.mode, .tx = c.tx, .declared = O.declared_effects };
+            const output = handler(&ctx, input) catch |err| return .{ .err = problemFor(O, err) };
+            const data = std.json.Stringify.valueAlloc(c.arena, output, .{}) catch
+                return .{ .err = internal("Out of memory encoding the output", true) };
+            return .{ .ok = .{ .data = data } };
+        }
+    };
+}
+
+fn Decoded(comptime T: type) type {
+    return union(enum) { ok: T, err: host.Problem };
+}
+
+/// Decode `body` as `T`: JSON syntax first, then `schema.check` for a JSON Pointer to
+/// the first bad member, then the typed parse.
+fn decode(comptime T: type, arena: std.mem.Allocator, body: []const u8) Decoded(T) {
+    var value = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch |err| return .{ .err = switch (err) {
+        error.OutOfMemory => internal("Out of memory decoding the input", true),
+        error.DuplicateField => badInput("", "a member appears twice"),
+        else => badInput("", "the body is not valid JSON; send a JSON object matching the op's input schema"),
+    } };
+    const found = schema.check(T, arena, &value) catch return .{ .err = internal("Out of memory decoding the input", true) };
+    if (found) |v| return .{ .err = badInput(v.path, v.detail) };
+    const typed = std.json.parseFromValueLeaky(T, arena, value, .{ .ignore_unknown_fields = false }) catch |err| return .{ .err = switch (err) {
+        error.OutOfMemory => internal("Out of memory decoding the input", true),
+        else => badInput("", @errorName(err)),
+    } };
+    return .{ .ok = typed };
+}
+
+fn badInput(path: []const u8, detail: []const u8) host.Problem {
+    var p = host.Problem.framework(400, "invalid_input", "Input does not match the operation's input schema");
+    p.path = path;
+    p.detail = detail;
+    return p;
+}
+
+fn internal(title: []const u8, retryable: bool) host.Problem {
+    var p = host.Problem.framework(500, "internal", title);
+    p.retryable = retryable;
+    return p;
+}
+
+/// Map a handler error to its problem: declared domain errors are 422 with the
+/// declaration's `next` hints and `paths`; framework errors are 500.
+fn problemFor(comptime O: type, err: (O.Errors || FrameworkError)) host.Problem {
+    if (comptime (@typeInfo(O.Errors).error_set.error_names orelse &.{}).len == 0) return switch (err) {
+        error.OutOfMemory => internal("Out of memory", true),
+        error.StoreFailed => internal("Store failed", true),
+        error.ExternalFailed => internal("External call failed", true),
+        error.EffectNotDeclared => internal("Handler wrote without declaring .write", false),
+    };
+    return switch (err) {
+        error.OutOfMemory => internal("Out of memory", true),
+        error.StoreFailed => internal("Store failed", true),
+        error.ExternalFailed => internal("External call failed", true),
+        error.EffectNotDeclared => internal("Handler wrote without declaring .write", false),
+        inline else => |e| comptime blk: {
+            const name = @errorName(e);
+            const code = host.errorCode(name);
+            break :blk .{
+                .status = 422,
+                .code = code,
+                .type = "urn:op:" ++ O.name ++ ":" ++ code,
+                .title = host.errorTitle(name),
+                .path = O.errorPath(name),
+                .next = O.hints(name),
+            };
+        },
+    };
+}
+
+fn checkHandler(comptime O: type, comptime H: type) void {
+    const shape = "bifrost: handler for \"" ++ O.name ++ "\" must be fn(*bifrost.Ctx, " ++
+        "@\"" ++ O.name ++ "\".Input) Result (rule handler-shape)";
+    const info = switch (@typeInfo(H)) {
+        .@"fn" => |f| f,
+        else => @compileError(shape),
+    };
+    if (info.param_types.len != 2 or info.param_types[0] != *Ctx or info.param_types[1] != O.Input or
+        info.return_type != O.Result) @compileError(shape);
+}
+
+test {
+    std.testing.refAllDecls(@This());
+    _ = schema;
+    _ = untrusted_mod;
+}
+
+test "op rejects writes without idempotency" {
+    // Uncomment to see the compile error agents should get:
+    // _ = op(.{ .name = "x.y", .doc = "d", .effects = &.{.write}, .Input = struct {}, .Output = struct {}, .Errors = error{} });
+}
+
+const test_app = struct {
+    const Greet = op(.{
+        .name = "greet.say",
+        .doc = "Say hello.",
+        .effects = &.{.read},
+        .Input = struct { name: []const u8, times: u8 = 1 },
+        .Output = struct { text: []const u8, mode: Mode },
+        .Errors = error{NameTooLong},
+        .next = .{ .NameTooLong = .{ .op = "greet.shorten", .why = "get a name that fits" } },
+        .paths = .{ .NameTooLong = "/name" },
+    });
+
+    const Shorten = op(.{
+        .name = "greet.shorten",
+        .doc = "Shorten a name to at most 8 bytes.",
+        .effects = &.{.write},
+        .idempotency = .key_required,
+        .Input = struct { name: []const u8 },
+        .Output = struct { name: []const u8 },
+        .Errors = error{},
+    });
+
+    fn shorten(_: *Ctx, in: Shorten.Input) Shorten.Result {
+        return .{ .name = in.name[0..@min(in.name.len, 8)] };
+    }
+
+    fn greet(ctx: *Ctx, in: Greet.Input) Greet.Result {
+        if (in.name.len > 8) return error.NameTooLong;
+        return .{ .text = try std.fmt.allocPrint(ctx.arena, "hello {s} x{d}", .{ in.name, in.times }), .mode = ctx.mode };
+    }
+
+    const table = routes(.{ .{ Greet, greet }, .{ Shorten, shorten } });
+
+    fn call(arena: std.mem.Allocator, path: []const u8, query: []const u8, body: []const u8) !struct { u16, std.json.ObjectMap } {
+        return callKeyed(arena, path, query, body, null);
+    }
+
+    fn callKeyed(arena: std.mem.Allocator, path: []const u8, query: []const u8, body: []const u8, key: ?[]const u8) !struct { u16, std.json.ObjectMap } {
+        var store = try host.Store.open(":memory:");
+        defer store.close();
+        const app: host.App = .{ .io = std.testing.io, .routes = &table, .store = &store };
+        const res = app.handle(arena, .{ .method = .POST, .path = path, .query = query, .body = body, .idempotency_key = key });
+        const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, res.body, .{});
+        return .{ res.status, v.object };
+    }
+};
+
+test "serve: decoded input, typed output, envelope" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const status, const env = try test_app.call(arena_state.allocator(), "/op/greet.say", "mode=plan", "{\"name\":\"ana\",\"times\":2}");
+    try std.testing.expectEqual(@as(u16, 200), status);
+    try std.testing.expect(env.get("ok").?.bool);
+    const data = env.get("data").?.object;
+    try std.testing.expectEqualStrings("hello ana x2", data.get("text").?.string);
+    try std.testing.expectEqualStrings("plan", data.get("mode").?.string);
+}
+
+test "serve: unknown input fields are rejected" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const status, const env = try test_app.call(arena_state.allocator(), "/op/greet.say", "", "{\"name\":\"ana\",\"nmae\":\"x\"}");
+    try std.testing.expectEqual(@as(u16, 400), status);
+    const e = env.get("error").?.object;
+    try std.testing.expectEqualStrings("invalid_input", e.get("code").?.string);
+    try std.testing.expectEqualStrings("/nmae", e.get("path").?.string);
+}
+
+test "serve: invalid_input path points at the first bad member" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cases = [_][2][]const u8{
+        .{ "{}", "/name" },
+        .{ "{\"name\":\"a\",\"times\":300}", "/times" },
+        .{ "{\"name\":1}", "/name" },
+        .{ "[1]", "" },
+        .{ "{\"name\":", "" },
+    };
+    for (cases) |c| {
+        _, const env = try test_app.call(arena, "/op/greet.say", "", c[0]);
+        try std.testing.expectEqualStrings(c[1], env.get("error").?.object.get("path").?.string);
+    }
+}
+
+test "serve: missing field and bad JSON are invalid_input" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ "{}", "", "{\"name\":", "{\"name\":\"a\",\"times\":300}" }) |body| {
+        const status, const env = try test_app.call(arena, "/op/greet.say", "", body);
+        try std.testing.expectEqual(@as(u16, 400), status);
+        try std.testing.expectEqualStrings("invalid_input", env.get("error").?.object.get("code").?.string);
+    }
+}
+
+test "serve: domain errors carry code and type" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const status, const env = try test_app.call(arena_state.allocator(), "/op/greet.say", "", "{\"name\":\"bartholomew\"}");
+    try std.testing.expectEqual(@as(u16, 422), status);
+    const e = env.get("error").?.object;
+    try std.testing.expectEqualStrings("name_too_long", e.get("code").?.string);
+    try std.testing.expectEqualStrings("urn:op:greet.say:name_too_long", e.get("type").?.string);
+    try std.testing.expectEqualStrings("Name too long", e.get("title").?.string);
+    try std.testing.expectEqualStrings("/name", e.get("path").?.string);
+    try std.testing.expect(!e.get("retryable").?.bool);
+    const hint = e.get("next").?.array.items[0].object;
+    try std.testing.expectEqualStrings("greet.shorten", hint.get("op").?.string);
+    try std.testing.expectEqualStrings("get a name that fits", hint.get("why").?.string);
+}
+
+test "serve: write ops need an Idempotency-Key; ops without domain errors work" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const body = "{\"name\":\"bartholomew\"}";
+    const s1, _ = try test_app.call(arena, "/op/greet.shorten", "", body);
+    try std.testing.expectEqual(@as(u16, 428), s1);
+    const s2, const env = try test_app.callKeyed(arena, "/op/greet.shorten", "", body, "k1");
+    try std.testing.expectEqual(@as(u16, 200), s2);
+    try std.testing.expectEqualStrings("bartholo", env.get("data").?.object.get("name").?.string);
+}
+
+test "op declaration rules are compile errors" {
+    // Each line below fails to compile with the named rule. Uncomment one to see it.
+    // rule next-unknown-error:
+    // _ = op(.{ .name = "x.y", .doc = "d", .effects = &.{.read}, .Input = struct {}, .Output = struct {}, .Errors = error{A}, .next = .{ .B = .{ .op = "x.z", .why = "w" } } });
+    // rule path-unknown-field:
+    // _ = op(.{ .name = "x.y", .doc = "d", .effects = &.{.read}, .Input = struct { a: u8 }, .Output = struct {}, .Errors = error{A}, .paths = .{ .A = "/b" } });
+    // rule next-unknown-op: serve an op whose `next` names an op that is not served.
+    // rule untrusted-in-input:
+    // _ = op(.{ .name = "x.y", .doc = "d", .effects = &.{.read}, .Input = struct { a: Untrusted([]const u8) }, .Output = struct {}, .Errors = error{} });
+    try std.testing.expect(comptime pointerResolves(struct { a: []const struct { b: ?u8 } }, "/a/0/b"));
+    try std.testing.expect(!comptime pointerResolves(struct { a: []const struct { b: u8 } }, "/a/x/b"));
+    try std.testing.expect(!comptime pointerResolves(struct { a: u8 }, "/b"));
+}
+
+/// A tiny stateful app for store, plan/commit and idempotency tests.
+const counter_app = struct {
+    const Counter = struct {
+        pub const id_prefix = "ctr";
+        id: []const u8 = "",
+        n: i64,
+    };
+
+    const Create = op(.{
+        .name = "counter.create",
+        .doc = "Create a counter at zero.",
+        .effects = &.{.write},
+        .idempotency = .key_required,
+        .Input = struct {},
+        .Output = struct { id: []const u8, again: []const u8 },
+        .Errors = error{},
+    });
+
+    fn create(ctx: *Ctx, _: Create.Input) Create.Result {
+        const id = try ctx.insert(Counter, .{ .n = 0 });
+        // A plan must see its own write.
+        const again = (try ctx.read(Counter, id)).?;
+        return .{ .id = id, .again = again.id };
+    }
+
+    const Bump = op(.{
+        .name = "counter.bump",
+        .doc = "Add one to a counter.",
+        .effects = &.{.write},
+        .idempotency = .key_required,
+        .Input = struct { id: []const u8 },
+        .Output = struct { n: i64 },
+        .Errors = error{CounterNotFound},
+    });
+
+    fn bump(ctx: *Ctx, in: Bump.Input) Bump.Result {
+        var c = (try ctx.read(Counter, in.id)) orelse return error.CounterNotFound;
+        c.n += 1;
+        ctx.update(Counter, in.id, c) catch |err| return switch (err) {
+            error.NotFound => error.CounterNotFound,
+            else => |e| e,
+        };
+        return .{ .n = c.n };
+    }
+
+    const Get = op(.{
+        .name = "counter.get",
+        .doc = "Read a counter.",
+        .effects = &.{.read},
+        .Input = struct { id: []const u8 },
+        .Output = struct { n: ?i64 },
+        .Errors = error{},
+    });
+
+    fn get(ctx: *Ctx, in: Get.Input) Get.Result {
+        return .{ .n = if (try ctx.read(Counter, in.id)) |c| c.n else null };
+    }
+
+    const Sneaky = op(.{
+        .name = "counter.sneaky",
+        .doc = "A read-only op that writes anyway (a bug).",
+        .effects = &.{.read},
+        .Input = struct {},
+        .Output = struct {},
+        .Errors = error{},
+    });
+
+    fn sneaky(ctx: *Ctx, _: Sneaky.Input) Sneaky.Result {
+        _ = try ctx.insert(Counter, .{ .n = 0 });
+        return .{};
+    }
+
+    const table = routes(.{ .{ Create, create }, .{ Bump, bump }, .{ Get, get }, .{ Sneaky, sneaky } });
+
+    const Harness = struct {
+        arena_state: std.heap.ArenaAllocator,
+        store: host.Store,
+        sim: host.Sim = .init(0),
+
+        fn init() !Harness {
+            return .{ .arena_state = .init(std.testing.allocator), .store = try host.Store.open(":memory:") };
+        }
+
+        fn deinit(h: *Harness) void {
+            h.store.close();
+            h.arena_state.deinit();
+        }
+
+        const Reply = struct { status: u16, env: std.json.ObjectMap, replayed: bool };
+
+        fn post(h: *Harness, path: []const u8, query: []const u8, key: ?[]const u8, body: []const u8) !Reply {
+            const arena = h.arena_state.allocator();
+            const app: host.App = .{ .io = h.sim.io(), .routes = &table, .store = &h.store };
+            const res = app.handle(arena, .{ .method = .POST, .path = path, .query = query, .body = body, .idempotency_key = key });
+            const v = try std.json.parseFromSliceLeaky(std.json.Value, arena, res.body, .{});
+            return .{ .status = res.status, .env = v.object, .replayed = res.replayed };
+        }
+
+        fn countOf(h: *Harness, id: []const u8) !?i64 {
+            const body = try std.fmt.allocPrint(h.arena_state.allocator(), "{{\"id\":\"{s}\"}}", .{id});
+            const r = try h.post("/op/counter.get", "", null, body);
+            return switch (r.env.get("data").?.object.get("n").?) {
+                .integer => |n| n,
+                else => null,
+            };
+        }
+    };
+};
+
+const expectEqual = std.testing.expectEqual;
+const expectEqualStrings = std.testing.expectEqualStrings;
+
+test "store: live insert, read, update" {
+    var h = try counter_app.Harness.init();
+    defer h.deinit();
+    const c = try h.post("/op/counter.create", "", "k1", "{}");
+    try expectEqual(@as(u16, 200), c.status);
+    const id = c.env.get("data").?.object.get("id").?.string;
+    try std.testing.expect(std.mem.startsWith(u8, id, "ctr_"));
+    try expectEqualStrings(id, c.env.get("data").?.object.get("again").?.string);
+    try expectEqual(@as(?i64, 0), try h.countOf(id));
+
+    const body = try std.fmt.allocPrint(h.arena_state.allocator(), "{{\"id\":\"{s}\"}}", .{id});
+    const b = try h.post("/op/counter.bump", "", "b1", body);
+    try expectEqual(@as(i64, 1), b.env.get("data").?.object.get("n").?.integer);
+    try expectEqual(@as(?i64, 1), try h.countOf(id));
+}
+
+test "plan applies nothing; commit applies the same ids once" {
+    var h = try counter_app.Harness.init();
+    defer h.deinit();
+    const p = try h.post("/op/counter.create", "mode=plan", "k1", "{}");
+    try expectEqual(@as(u16, 200), p.status);
+    const id = p.env.get("data").?.object.get("id").?.string;
+    try expectEqualStrings(id, p.env.get("data").?.object.get("again").?.string);
+    const plan = p.env.get("plan").?.object;
+    const effect = plan.get("effects").?.array.items[0].object;
+    try expectEqualStrings("insert", effect.get("kind").?.string);
+    try expectEqualStrings("counter", effect.get("target").?.string);
+    try std.testing.expect(std.mem.endsWith(u8, effect.get("summary").?.string, id));
+    try std.testing.expect(std.mem.endsWith(u8, plan.get("expires_at").?.string, "Z"));
+    try expectEqual(@as(?i64, null), try h.countOf(id));
+
+    const token = plan.get("commit_token").?.string;
+    const commit_body = try std.fmt.allocPrint(h.arena_state.allocator(), "{{\"commit_token\":\"{s}\"}}", .{token});
+    const c = try h.post("/op/counter.create/commit", "", "k1", commit_body);
+    try expectEqual(@as(u16, 200), c.status);
+    try expectEqualStrings(id, c.env.get("data").?.object.get("id").?.string);
+    try expectEqual(@as(?i64, 0), try h.countOf(id));
+
+    const again = try h.post("/op/counter.create/commit", "", "k1", commit_body);
+    try expectEqual(@as(u16, 410), again.status);
+    try expectEqualStrings("plan_expired", again.env.get("error").?.object.get("code").?.string);
+
+    // A live retry with the plan's key and body replays the committed response.
+    const live = try h.post("/op/counter.create", "", "k1", "{}");
+    try std.testing.expect(live.replayed);
+    try expectEqualStrings(id, live.env.get("data").?.object.get("id").?.string);
+}
+
+test "commit is 409 plan_stale when data the plan read changed" {
+    var h = try counter_app.Harness.init();
+    defer h.deinit();
+    const arena = h.arena_state.allocator();
+    const id = (try h.post("/op/counter.create", "", "k1", "{}")).env.get("data").?.object.get("id").?.string;
+    const body = try std.fmt.allocPrint(arena, "{{\"id\":\"{s}\"}}", .{id});
+
+    const p = try h.post("/op/counter.bump", "mode=plan", "plan-key", body);
+    try expectEqual(@as(i64, 1), p.env.get("data").?.object.get("n").?.integer);
+    _ = try h.post("/op/counter.bump", "", "other-key", body);
+    try expectEqual(@as(?i64, 1), try h.countOf(id));
+
+    const token = p.env.get("plan").?.object.get("commit_token").?.string;
+    const c = try h.post("/op/counter.bump/commit", "", "plan-key", try std.fmt.allocPrint(arena, "{{\"commit_token\":\"{s}\"}}", .{token}));
+    try expectEqual(@as(u16, 409), c.status);
+    const e = c.env.get("error").?.object;
+    try expectEqualStrings("plan_stale", e.get("code").?.string);
+    try expectEqualStrings("counter.bump", e.get("next").?.array.items[0].object.get("op").?.string);
+    try expectEqual(@as(?i64, 1), try h.countOf(id));
+}
+
+test "commit checks token, op and key" {
+    var h = try counter_app.Harness.init();
+    defer h.deinit();
+    const p = try h.post("/op/counter.create", "mode=plan", "k1", "{}");
+    const token = p.env.get("plan").?.object.get("commit_token").?.string;
+    const body = try std.fmt.allocPrint(h.arena_state.allocator(), "{{\"commit_token\":\"{s}\"}}", .{token});
+
+    try expectEqual(@as(u16, 410), (try h.post("/op/counter.create/commit", "", "k1", "{\"commit_token\":\"ct_nope\"}")).status);
+    try expectEqual(@as(u16, 400), (try h.post("/op/counter.create/commit", "", "k1", "{}")).status);
+    try expectEqual(@as(u16, 400), (try h.post("/op/counter.create/commit", "", "k2", body)).status);
+    try expectEqual(@as(u16, 428), (try h.post("/op/counter.create/commit", "", null, body)).status);
+    try expectEqual(@as(u16, 400), (try h.post("/op/counter.bump/commit", "", "k1", body)).status);
+    try expectEqual(@as(u16, 200), (try h.post("/op/counter.create/commit", "", "k1", body)).status);
+}
+
+test "idempotency: replay with the same body, 422 with a different one" {
+    var h = try counter_app.Harness.init();
+    defer h.deinit();
+    const first = try h.post("/op/counter.create", "", "k1", "{}");
+    try std.testing.expect(!first.replayed);
+    const second = try h.post("/op/counter.create", "", "k1", "{}");
+    try std.testing.expect(second.replayed);
+    try expectEqualStrings(first.env.get("trace").?.string, second.env.get("trace").?.string);
+    const other = try h.post("/op/counter.create", "", "k1", "{ }");
+    try expectEqual(@as(u16, 422), other.status);
+    try expectEqualStrings("idempotency_key_reused", other.env.get("error").?.object.get("code").?.string);
+    // The same key on another op is independent: no 422 reuse, the op runs (and 422s on its own).
+    const bump = try h.post("/op/counter.bump", "", "k1", "{\"id\":\"x\"}");
+    try expectEqualStrings("counter_not_found", bump.env.get("error").?.object.get("code").?.string);
+}
+
+test "domain errors are not stored for replay; undeclared writes are 500" {
+    var h = try counter_app.Harness.init();
+    defer h.deinit();
+    const miss = try h.post("/op/counter.bump", "", "k1", "{\"id\":\"ctr_missing\"}");
+    try expectEqual(@as(u16, 422), miss.status);
+    try std.testing.expect(!(try h.post("/op/counter.bump", "", "k1", "{\"id\":\"ctr_missing\"}")).replayed);
+
+    const s = try h.post("/op/counter.sneaky", "", null, "{}");
+    try expectEqual(@as(u16, 500), s.status);
+    try std.testing.expect(!s.env.get("error").?.object.get("retryable").?.bool);
+}
+
+fn expectJson(arena: std.mem.Allocator, text: []const u8) !std.json.Value {
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| {
+        std.debug.print("invalid JSON ({s}):\n{s}\n", .{ @errorName(err), text });
+        return err;
+    };
+}
+
+test "contract: per-op documents are valid JSON with the declared facts" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const G = test_app.Greet;
+
+    const d = (try expectJson(arena, comptime contract.descriptor(G))).object;
+    try expectEqualStrings("greet.say", d.get("name").?.string);
+    try expectEqualStrings("none", d.get("idempotency").?.string);
+    const err0 = d.get("errors").?.array.items[0].object;
+    try expectEqualStrings("name_too_long", err0.get("code").?.string);
+    try expectEqualStrings("/name", err0.get("path").?.string);
+    try expectEqualStrings("greet.shorten", err0.get("next").?.array.items[0].object.get("op").?.string);
+    try std.testing.expect(d.get("http").?.object.get("commit") == null);
+
+    const keyed = (try expectJson(arena, comptime contract.mcpTool(counter_app.Bump))).object;
+    const req = keyed.get("inputSchema").?.object.get("required").?.array.items;
+    try expectEqualStrings("idempotency_key", req[req.len - 1].string);
+    try std.testing.expect(!keyed.get("annotations").?.object.get("readOnlyHint").?.bool);
+    const ro = (try expectJson(arena, comptime contract.mcpTool(counter_app.Get))).object;
+    try std.testing.expect(ro.get("annotations").?.object.get("readOnlyHint").?.bool);
+    try std.testing.expect(ro.get("inputSchema").?.object.get("properties").?.object.get("idempotency_key") == null);
+
+    _ = try expectJson(arena, comptime "{" ++ contract.openapiPaths(counter_app.Bump) ++ "}");
+    _ = try expectJson(arena, comptime contract.skill(G));
+    try expectEqualStrings("\"a\\\"b\\\\c\\nd\\u0001\"", comptime contract.str("a\"b\\c\nd\x01"));
+}
+
+test "contract.build: OpenAPI, agent card, llms.txt and MCP tools" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ops = .{ .{ counter_app.Create, counter_app.create }, .{ counter_app.Bump, counter_app.bump } };
+    const descs = comptime contract.descriptors(ops);
+    const docs = try contract.build(std.testing.allocator, ops, .{ .name = "Count \"er\"", .description = "Counts.", .public_url = "http://x" }, &descs);
+    defer contract.free(std.testing.allocator, docs);
+
+    const oa = (try expectJson(arena, docs.openapi)).object;
+    try expectEqualStrings("3.1.0", oa.get("openapi").?.string);
+    try expectEqualStrings("Count \"er\"", oa.get("info").?.object.get("title").?.string);
+    const paths = oa.get("paths").?.object;
+    try std.testing.expect(paths.get("/op/counter.bump") != null);
+    try std.testing.expect(paths.get("/op/counter.bump/commit") != null);
+
+    const card = (try expectJson(arena, docs.agent_card)).object;
+    try expectEqual(@as(usize, 2), card.get("skills").?.array.items.len);
+    try expectEqualStrings("http://x", card.get("url").?.string);
+    try expectEqual(@as(usize, 2), (try expectJson(arena, docs.mcp_tools)).array.items.len);
+    try expectEqual(@as(usize, 2), (try expectJson(arena, docs.ops_index)).object.get("ops").?.array.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, docs.llms, "- [counter.bump](/_agent/ops/counter.bump): Add one to a counter.\n") != null);
+}
+
+const DocsHarness = struct {
+    h: counter_app.Harness,
+    docs: host.Docs,
+    descs: [counter_app.table.len]host.Descriptor,
+
+    const ops = .{ .{ counter_app.Create, counter_app.create }, .{ counter_app.Bump, counter_app.bump }, .{ counter_app.Get, counter_app.get }, .{ counter_app.Sneaky, counter_app.sneaky } };
+
+    fn init(self: *DocsHarness) !void {
+        self.h = try counter_app.Harness.init();
+        self.descs = comptime contract.descriptors(ops);
+        self.docs = try contract.build(std.testing.allocator, ops, .{ .name = "counters" }, &self.descs);
+    }
+
+    fn deinit(self: *DocsHarness) void {
+        contract.free(std.testing.allocator, self.docs);
+        self.h.deinit();
+    }
+
+    fn send(self: *DocsHarness, method: host.Request.Method, path: []const u8, body: []const u8, origin: ?[]const u8) !struct { u16, []const u8 } {
+        const app: host.App = .{ .io = std.testing.io, .routes = &counter_app.table, .store = &self.h.store, .docs = self.docs };
+        const res = app.handle(self.h.arena_state.allocator(), .{ .method = method, .path = path, .body = body, .origin = origin });
+        return .{ res.status, res.body };
+    }
+
+    fn rpc(self: *DocsHarness, body: []const u8) !std.json.ObjectMap {
+        const status, const out = try self.send(.POST, "/mcp", body, null);
+        try expectEqual(@as(u16, 200), status);
+        return (try expectJson(self.h.arena_state.allocator(), out)).object;
+    }
+};
+
+test "host serves the discovery documents" {
+    var d: DocsHarness = undefined;
+    try d.init();
+    defer d.deinit();
+    for ([_][]const u8{ "/openapi.json", "/.well-known/agent-card.json", "/_agent/ops", "/_agent/ops/counter.bump" }) |p| {
+        const status, const body = try d.send(.GET, p, "", null);
+        try expectEqual(@as(u16, 200), status);
+        _ = try expectJson(d.h.arena_state.allocator(), body);
+    }
+    const s1, const llms = try d.send(.GET, "/llms.txt", "", null);
+    try expectEqual(@as(u16, 200), s1);
+    try std.testing.expect(std.mem.startsWith(u8, llms, "# counters\n"));
+    const s2, _ = try d.send(.GET, "/_agent/ops/counter.bmp", "", null);
+    try expectEqual(@as(u16, 404), s2);
+    const s3, _ = try d.send(.GET, "/nope", "", null);
+    try expectEqual(@as(u16, 404), s3);
+}
+
+test "MCP: initialize, list, call, errors" {
+    var d: DocsHarness = undefined;
+    try d.init();
+    defer d.deinit();
+    const arena = d.h.arena_state.allocator();
+
+    const init_res = (try d.rpc("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}")).get("result").?.object;
+    try expectEqualStrings("2025-06-18", init_res.get("protocolVersion").?.string);
+    try expectEqualStrings("counters", init_res.get("serverInfo").?.object.get("name").?.string);
+
+    const n_status, _ = try d.send(.POST, "/mcp", "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", null);
+    try expectEqual(@as(u16, 202), n_status);
+
+    const tools = (try d.rpc("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"tools/list\"}")).get("result").?.object.get("tools").?.array.items;
+    try expectEqual(@as(usize, 4), tools.len);
+
+    const no_key = (try d.rpc("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"counter.create\",\"arguments\":{}}}")).get("result").?.object;
+    try std.testing.expect(no_key.get("isError").?.bool);
+
+    const created = (try d.rpc("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"counter.create\",\"arguments\":{\"idempotency_key\":\"k\"}}}")).get("result").?.object;
+    try std.testing.expect(!created.get("isError").?.bool);
+    const id = created.get("structuredContent").?.object.get("id").?.string;
+    try expectEqual(@as(?i64, 0), try d.h.countOf(id));
+
+    const bump_req = try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"name\":\"counter.bump\",\"arguments\":{{\"id\":\"{s}\",\"idempotency_key\":\"b\"}}}}}}", .{id});
+    _ = try d.rpc(bump_req);
+    _ = try d.rpc(bump_req); // replayed: no second bump
+    try expectEqual(@as(?i64, 1), try d.h.countOf(id));
+
+    const bad = (try d.rpc("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"counter.bump\",\"arguments\":{\"id\":\"x\",\"extra\":1,\"idempotency_key\":\"c\"}}}")).get("result").?.object;
+    try std.testing.expect(bad.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, bad.get("content").?.array.items[0].object.get("text").?.string, "invalid_input") != null);
+
+    try expectEqual(@as(i64, -32602), (try d.rpc("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"no.such\"}}")).get("error").?.object.get("code").?.integer);
+    try expectEqual(@as(i64, -32601), (try d.rpc("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"prompts/list\"}")).get("error").?.object.get("code").?.integer);
+    const p_status, _ = try d.send(.POST, "/mcp", "{nope", null);
+    try expectEqual(@as(u16, 400), p_status);
+    const o_status, _ = try d.send(.POST, "/mcp", "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\"}", "https://evil.example");
+    try expectEqual(@as(u16, 403), o_status);
+    const g_status, _ = try d.send(.GET, "/mcp", "", null);
+    try expectEqual(@as(u16, 405), g_status);
+}
+
+const counter_ops = .{ .{ counter_app.Create, counter_app.create }, .{ counter_app.Bump, counter_app.bump }, .{ counter_app.Get, counter_app.get } };
+
+test "sim: a plan expires when the simulated clock passes its TTL" {
+    var h = try testing.Harness(counter_ops).init(std.testing.allocator);
+    defer h.deinit();
+    const p = try h.call("counter.create", .{}, .{ .mode = .plan, .key = "k1" });
+    try expectEqualStrings("2026-01-01T00:05:00Z", p.plan().?.get("expires_at").?.string);
+    h.advance(host.plan_ttl_ns - 1);
+    const p2 = try h.call("counter.create", .{}, .{ .mode = .plan, .key = "k2" });
+    try expectEqual(@as(u16, 200), (try h.commit("counter.create", p2, "k2")).status);
+    h.advance(1);
+    const late = try h.commit("counter.create", p, "k1");
+    try expectEqual(@as(u16, 410), late.status);
+    try expectEqualStrings("plan_expired", late.errorCode().?);
+}
+
+test "sim: the same seed gives byte-identical responses" {
+    var bodies: [2][]const u8 = undefined;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    for (&bodies) |*b| {
+        var h = try testing.Harness(counter_ops).init(std.testing.allocator);
+        defer h.deinit();
+        const p = try h.call("counter.create", .{}, .{ .mode = .plan, .key = "k1" });
+        const c = try h.commit("counter.create", p, "k1");
+        b.* = try std.mem.concat(arena_state.allocator(), u8, &.{ p.body, c.body });
+    }
+    try expectEqualStrings(bodies[0], bodies[1]);
+}
+
+test "traces: every op call is recorded with its reads, decision and effects" {
+    var h = try testing.Harness(counter_ops).init(std.testing.allocator);
+    defer h.deinit();
+    const c = try h.call("counter.create", .{}, .{ .key = "k1" });
+    const id = c.data().?.object.get("id").?.string;
+    h.advance(3 * std.time.ns_per_ms);
+    const b = try h.call("counter.bump", .{ .id = id }, .{ .key = "b1" });
+
+    const t = (try h.trace(b)).?.envelope;
+    try expectEqualStrings("counter.bump", t.get("op").?.string);
+    try expectEqualStrings("live", t.get("mode").?.string);
+    try expectEqualStrings(id, t.get("input").?.object.get("id").?.string);
+    try expectEqualStrings("b1", t.get("idempotency_key").?.string);
+    try std.testing.expect(t.get("replayable").?.bool);
+    const read = t.get("reads").?.array.items[0].object;
+    try expectEqualStrings("get", read.get("kind").?.string);
+    try expectEqualStrings(id, read.get("id").?.string);
+    try expectEqual(@as(i64, 0), read.get("record").?.object.get("n").?.integer);
+    const decision = t.get("decision").?.object;
+    try expectEqual(@as(i64, 200), decision.get("status").?.integer);
+    try expectEqual(@as(i64, 1), decision.get("data").?.object.get("n").?.integer);
+    try expectEqualStrings("update", t.get("effects").?.array.items[0].object.get("kind").?.string);
+    try expectEqualStrings("2026-01-01T00:00:00Z", t.get("started_at").?.string);
+    try expectEqual(@as(i64, 0), t.get("duration_ms").?.integer);
+
+    // Domain errors, plans and commits are recorded too; framework refusals before the
+    // op runs (here 428) are not.
+    const missing = try h.call("counter.bump", .{ .id = "ctr_nope" }, .{ .key = "b2" });
+    const tm = (try h.trace(missing)).?.envelope.get("decision").?.object;
+    try expectEqualStrings("counter_not_found", tm.get("code").?.string);
+    const p = try h.call("counter.create", .{}, .{ .mode = .plan, .key = "k2" });
+    try expectEqualStrings("plan", (try h.trace(p)).?.envelope.get("mode").?.string);
+    const cm = try h.commit("counter.create", p, "k2");
+    const tc = (try h.trace(cm)).?.envelope;
+    try expectEqualStrings("commit", tc.get("mode").?.string);
+    try std.testing.expect(!tc.get("replayable").?.bool);
+    try expectEqualStrings("insert", tc.get("effects").?.array.items[0].object.get("kind").?.string);
+    try std.testing.expect(try h.trace(try h.call("counter.bump", .{ .id = id }, .{})) == null);
+
+    const unknown = try h.get("/_agent/trace/tr_0000000000000000");
+    try expectEqual(@as(u16, 404), unknown.status);
+    try expectEqualStrings("trace_not_found", unknown.errorCode().?);
+}
+
+test "traces replay to the same decision; a changed handler diverges" {
+    var h = try testing.Harness(counter_ops).init(std.testing.allocator);
+    defer h.deinit();
+    const c = try h.call("counter.create", .{}, .{ .key = "k1" });
+    const id = c.data().?.object.get("id").?.string;
+    _ = try h.call("counter.bump", .{ .id = id }, .{ .key = "b1" });
+    const b = try h.call("counter.bump", .{ .id = id }, .{ .key = "b2" });
+    const missing = try h.call("counter.bump", .{ .id = "ctr_nope" }, .{ .key = "b3" });
+    const bad = try h.callRaw("counter.bump", "{\"id\":", .{ .key = "b4" });
+    const planned = try h.call("counter.create", .{}, .{ .mode = .plan, .key = "k2" });
+    const unkeyed = try h.call("counter.get", .{ .id = id }, .{});
+
+    // Each replays on a fresh harness: nothing but the trace carries state over.
+    for ([_]testing.Reply{ c, b, missing, bad, planned, unkeyed }) |r| {
+        const t = (try h.trace(r)).?;
+        var fresh = try testing.Harness(counter_ops).init(std.testing.allocator);
+        defer fresh.deinit();
+        try fresh.replayTrace(t.body);
+    }
+
+    // The bump trace read n = 1 and decided n = 2. A handler that adds two instead
+    // decides differently from the same reads.
+    const Bump2 = struct {
+        fn bump(ctx: *Ctx, in: counter_app.Bump.Input) counter_app.Bump.Result {
+            var x = (try ctx.read(counter_app.Counter, in.id)) orelse return error.CounterNotFound;
+            x.n += 2;
+            ctx.update(counter_app.Counter, in.id, x) catch return error.CounterNotFound;
+            return .{ .n = x.n };
+        }
+    };
+    const changed_ops = .{ .{ counter_app.Create, counter_app.create }, .{ counter_app.Bump, Bump2.bump } };
+    const changed_table = comptime routes(changed_ops);
+    var sim: host.Sim = .init(0);
+    const r = try host.replay(sim.io(), &changed_table, h.arena(), (try h.trace(b)).?.body);
+    try std.testing.expect(!r.same);
+    try expectEqualStrings("{\"status\":200,\"ok\":true,\"data\":{\"n\":2}}", r.recorded);
+    try expectEqualStrings("{\"status\":200,\"ok\":true,\"data\":{\"n\":3}}", r.replayed);
+
+    // Commits are recorded but not replayable.
+    const cm = try h.commit("counter.create", planned, "k2");
+    try std.testing.expectError(error.NotReplayable, h.replayTrace((try h.trace(cm)).?.body));
+}
