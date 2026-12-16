@@ -20,13 +20,19 @@ const schema =
     \\CREATE TABLE IF NOT EXISTS plans (
     \\  token TEXT PRIMARY KEY, op TEXT NOT NULL, idem_key TEXT NOT NULL, input_hash TEXT NOT NULL,
     \\  reads TEXT NOT NULL, writes TEXT NOT NULL, data TEXT NOT NULL,
-    \\  expires_ns INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);
-    \\CREATE TABLE IF NOT EXISTS traces (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, body TEXT NOT NULL);
+    \\  expires_ns INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0, input TEXT NOT NULL DEFAULT '');
+    \\CREATE TABLE IF NOT EXISTS traces (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, body TEXT NOT NULL,
+    \\  replay TEXT NOT NULL DEFAULT '');
     \\CREATE TABLE IF NOT EXISTS idempotency (
     \\  op TEXT NOT NULL, idem_key TEXT NOT NULL, input_hash TEXT NOT NULL,
     \\  status INTEGER NOT NULL, response TEXT NOT NULL,
     \\  PRIMARY KEY (op, idem_key)) WITHOUT ROWID;
 ;
+
+const added_columns = [_][:0]const u8{
+    "ALTER TABLE plans ADD COLUMN input TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE traces ADD COLUMN replay TEXT NOT NULL DEFAULT ''",
+};
 
 /// The application's database. Calls are serialised by `mutex`: one request runs its
 /// handler inside one SQLite transaction at a time.
@@ -40,6 +46,8 @@ pub const Store = struct {
         errdefer db.close();
         db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;") catch return error.StoreFailed;
         db.exec(schema) catch return error.StoreFailed;
+        // Columns added after v0.1.0; these fail harmlessly on databases that have them.
+        for (added_columns) |sql| db.exec(sql) catch {};
         return .{ .db = db };
     }
 
@@ -108,13 +116,21 @@ pub const Store = struct {
     /// How many traces are kept; older ones are dropped as new ones arrive.
     pub const trace_retention = 10_000;
 
-    pub fn saveTrace(s: *Store, id: []const u8, body: []const u8) Error!void {
-        s.db.run("INSERT OR REPLACE INTO traces (id, body) VALUES (?, ?)", .{ id, body }) catch return error.StoreFailed;
+    /// Which document of a trace: the contract's (`GET /_agent/trace/{id}`) or the
+    /// replay record (`GET /_agent/trace/{id}/replay`).
+    pub const TraceDoc = enum { contract, replay };
+
+    pub fn saveTrace(s: *Store, id: []const u8, body: []const u8, replay: []const u8) Error!void {
+        s.db.run("INSERT OR REPLACE INTO traces (id, body, replay) VALUES (?, ?, ?)", .{ id, body, replay }) catch return error.StoreFailed;
         s.db.run("DELETE FROM traces WHERE seq <= (SELECT max(seq) FROM traces) - ?", .{@as(i64, trace_retention)}) catch return error.StoreFailed;
     }
 
-    pub fn loadTrace(s: *Store, arena: std.mem.Allocator, id: []const u8) Error!?[]const u8 {
-        var st = s.db.prepare("SELECT body FROM traces WHERE id = ?") catch return error.StoreFailed;
+    pub fn loadTrace(s: *Store, arena: std.mem.Allocator, id: []const u8, doc: TraceDoc) Error!?[]const u8 {
+        const sql = switch (doc) {
+            .contract => "SELECT body FROM traces WHERE id = ?",
+            .replay => "SELECT replay FROM traces WHERE id = ? AND replay != ''",
+        };
+        var st = s.db.prepare(sql) catch return error.StoreFailed;
         defer st.deinit();
         st.bindAll(.{id}) catch return error.StoreFailed;
         if (!(st.step() catch return error.StoreFailed)) return null;
@@ -153,18 +169,20 @@ pub const Store = struct {
         data: []const u8,
         expires_ns: i64,
         used: bool,
+        /// The planned request body, for the commit's trace.
+        input: []const u8 = "",
     };
 
     pub fn savePlan(s: *Store, arena: std.mem.Allocator, token: []const u8, p: Plan) Error!void {
         const reads = try std.json.Stringify.valueAlloc(arena, p.reads, .{});
         const writes = try std.json.Stringify.valueAlloc(arena, p.writes, .{});
-        s.db.run("INSERT INTO plans (token, op, idem_key, input_hash, reads, writes, data, expires_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", .{
-            token, p.op, p.idem_key, p.input_hash, reads, writes, p.data, p.expires_ns,
+        s.db.run("INSERT INTO plans (token, op, idem_key, input_hash, reads, writes, data, expires_ns, input) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", .{
+            token, p.op, p.idem_key, p.input_hash, reads, writes, p.data, p.expires_ns, p.input,
         }) catch return error.StoreFailed;
     }
 
     pub fn loadPlan(s: *Store, arena: std.mem.Allocator, token: []const u8) Error!?Plan {
-        var st = s.db.prepare("SELECT op, idem_key, input_hash, reads, writes, data, expires_ns, used FROM plans WHERE token = ?") catch return error.StoreFailed;
+        var st = s.db.prepare("SELECT op, idem_key, input_hash, reads, writes, data, expires_ns, used, input FROM plans WHERE token = ?") catch return error.StoreFailed;
         defer st.deinit();
         st.bindAll(.{token}) catch return error.StoreFailed;
         if (!(st.step() catch return error.StoreFailed)) return null;
@@ -178,6 +196,7 @@ pub const Store = struct {
             .data = (try st.text(arena, 5)).?,
             .expires_ns = st.int(6),
             .used = st.int(7) != 0,
+            .input = (try st.text(arena, 8)) orelse "",
         };
     }
 

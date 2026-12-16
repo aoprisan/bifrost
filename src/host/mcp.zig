@@ -4,8 +4,9 @@
 //! answered with a single `application/json` JSON-RPC response (no SSE stream; `GET /mcp`
 //! is 405 as the transport allows). `tools/call` runs the operation through
 //! `App.run`, so it gets the same store transaction, idempotency and errors as
-//! `POST /op/{name}`; ops that need an Idempotency-Key take it as the
-//! `idempotency_key` argument.
+//! `POST /op/{name}`; ops that need an Idempotency-Key take it as
+//! `params._meta.idempotency_key` or as the `idempotency_key` argument. Tool names
+//! may use `_` for each `.` of the operation name.
 
 const std = @import("std");
 const root = @import("root.zig");
@@ -49,6 +50,22 @@ pub fn handle(app: *const root.App, arena: std.mem.Allocator, req: root.Request,
     return rpcError(arena, 200, id, -32601, "Method not found");
 }
 
+/// The operation a tool name refers to: tools are named after operations with each
+/// `.` replaced by `_` (contract section 2.3), e.g. `invoice_create` → `invoice.create`.
+/// Ambiguous only if an op name itself contains `_`; the dotted form is tried first.
+pub fn opName(arena: std.mem.Allocator, tool: []const u8) ![]const u8 {
+    const out = try arena.dupe(u8, tool);
+    std.mem.replaceScalar(u8, out, '_', '.');
+    return out;
+}
+
+/// The tool name for operation `op`.
+pub fn toolName(arena: std.mem.Allocator, op: []const u8) ![]const u8 {
+    const out = try arena.dupe(u8, op);
+    std.mem.replaceScalar(u8, out, '.', '_');
+    return out;
+}
+
 fn originAllowed(app: *const root.App, origin: []const u8) bool {
     for (app.allowed_origins) |o| if (std.mem.eql(u8, o, origin)) return true;
     const rest = if (std.mem.startsWith(u8, origin, "http://")) origin[7..] else if (std.mem.startsWith(u8, origin, "https://")) origin[8..] else return false;
@@ -71,7 +88,12 @@ fn initialize(app: *const root.App, arena: std.mem.Allocator, id: Value, params:
         .serverInfo = .{ .name = info.name, .version = info.version },
         .instructions = try std.fmt.allocPrint(arena, "{s}{s}Every tool is one operation; tools with side effects need a unique idempotency_key argument (reuse it to retry). Errors carry `next`: tools that help fix them.", .{ info.description, if (info.description.len > 0) "\n\n" else "" }),
     }, .{});
-    return rpcResult(arena, id, result);
+    var res = try rpcResult(arena, id, result);
+    // Sessions carry no server state; the id only lets clients follow the protocol.
+    var bytes: [16]u8 = undefined;
+    app.io.random(&bytes);
+    res.mcp_session = try std.fmt.allocPrint(arena, "{x}", .{&bytes});
+    return res;
 }
 
 fn callTool(app: *const root.App, arena: std.mem.Allocator, id: Value, params: std.json.ObjectMap, trace: []const u8) !root.Response {
@@ -79,7 +101,7 @@ fn callTool(app: *const root.App, arena: std.mem.Allocator, id: Value, params: s
         .string => |n| n,
         else => return rpcError(arena, 200, id, -32602, "tools/call needs a string name"),
     };
-    const r = app.find(name) orelse
+    const r = app.find(name) orelse app.find(try opName(arena, name)) orelse
         return rpcError(arena, 200, id, -32602, try std.fmt.allocPrint(arena, "Unknown tool: {s}", .{name}));
     var args: std.json.ObjectMap = switch (params.get("arguments") orelse Value{ .object = .empty }) {
         .object => |o| o,
@@ -88,8 +110,13 @@ fn callTool(app: *const root.App, arena: std.mem.Allocator, id: Value, params: s
 
     var key: ?[]const u8 = null;
     if (r.idempotency_key_required) {
+        // `params._meta.idempotency_key` keeps the tool's inputSchema equal to the op's
+        // input schema (contract section 2.3); the `idempotency_key` argument also works.
+        if (params.get("_meta")) |meta| if (meta == .object) if (meta.object.get(key_argument)) |k| {
+            if (k == .string and k.string.len > 0) key = k.string;
+        };
         if (args.fetchSwapRemove(key_argument)) |kv| {
-            if (kv.value == .string and kv.value.string.len > 0) key = kv.value.string;
+            if (key == null and kv.value == .string and kv.value.string.len > 0) key = kv.value.string;
         }
         if (key == null) {
             var p = root.Problem.framework(428, "idempotency_key_required", "idempotency_key argument required");
@@ -145,6 +172,15 @@ fn rpcError(arena: std.mem.Allocator, status: u16, id: ?Value, code: i32, messag
 }
 
 const testing = std.testing;
+
+test "tool names" {
+    const t = try toolName(testing.allocator, "invoice.create");
+    defer testing.allocator.free(t);
+    try testing.expectEqualStrings("invoice_create", t);
+    const o = try opName(testing.allocator, t);
+    defer testing.allocator.free(o);
+    try testing.expectEqualStrings("invoice.create", o);
+}
 
 test "originAllowed" {
     const app: root.App = .{ .io = testing.io, .routes = &.{}, .store = undefined, .allowed_origins = &.{"https://ok.example"} };

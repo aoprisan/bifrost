@@ -787,7 +787,9 @@ test "idempotency: replay with the same body, 422 with a different one" {
     try std.testing.expect(!first.replayed);
     const second = try h.post("/op/counter.create", "", "k1", "{}");
     try std.testing.expect(second.replayed);
-    try expectEqualStrings(first.env.get("trace").?.string, second.env.get("trace").?.string);
+    // Same stored response, but under the replay's own trace id (contract section 6).
+    try std.testing.expect(!std.mem.eql(u8, first.env.get("trace").?.string, second.env.get("trace").?.string));
+    try expectEqualStrings(first.env.get("data").?.object.get("id").?.string, second.env.get("data").?.object.get("id").?.string);
     const other = try h.post("/op/counter.create", "", "k1", "{ }");
     try expectEqual(@as(u16, 422), other.status);
     try expectEqualStrings("idempotency_key_reused", other.env.get("error").?.object.get("code").?.string);
@@ -997,7 +999,23 @@ test "traces: every op call is recorded with its reads, decision and effects" {
     h.advance(3 * std.time.ns_per_ms);
     const b = try h.call("counter.bump", .{ .id = id }, .{ .key = "b1" });
 
-    const t = (try h.trace(b)).?.envelope;
+    // The contract's document.
+    const ct = (try h.trace(b)).?.envelope;
+    try expectEqualStrings(b.envelope.get("trace").?.string, ct.get("id").?.string);
+    try expectEqualStrings("counter.bump", ct.get("op").?.string);
+    try expectEqualStrings("call", ct.get("mode").?.string);
+    try expectEqualStrings(id, ct.get("input").?.object.get("id").?.string);
+    const cread = ct.get("reads").?.array.items[0].object;
+    try expectEqualStrings("counter", cread.get("target").?.string);
+    try expectEqualStrings(id, cread.get("key").?.string);
+    try std.testing.expect(cread.get("version").? == .integer);
+    try expectEqualStrings("ok", ct.get("decision").?.object.get("outcome").?.string);
+    try expectEqual(@as(i64, 200), ct.get("decision").?.object.get("status").?.integer);
+    try expectEqualStrings("update", ct.get("effects").?.array.items[0].object.get("kind").?.string);
+    try expectEqual(@as(usize, 9), ct.count());
+
+    // The replay record.
+    const t = (try h.replayRecord(b)).?.envelope;
     try expectEqualStrings("counter.bump", t.get("op").?.string);
     try expectEqualStrings("live", t.get("mode").?.string);
     try expectEqualStrings(id, t.get("input").?.object.get("id").?.string);
@@ -1014,19 +1032,34 @@ test "traces: every op call is recorded with its reads, decision and effects" {
     try expectEqualStrings("2026-01-01T00:00:00Z", t.get("started_at").?.string);
     try expectEqual(@as(i64, 0), t.get("duration_ms").?.integer);
 
-    // Domain errors, plans and commits are recorded too; framework refusals before the
-    // op runs (here 428) are not.
+    // Domain errors, plans, commits and framework refusals are recorded too.
     const missing = try h.call("counter.bump", .{ .id = "ctr_nope" }, .{ .key = "b2" });
     const tm = (try h.trace(missing)).?.envelope.get("decision").?.object;
+    try expectEqualStrings("error", tm.get("outcome").?.string);
     try expectEqualStrings("counter_not_found", tm.get("code").?.string);
     const p = try h.call("counter.create", .{}, .{ .mode = .plan, .key = "k2" });
-    try expectEqualStrings("plan", (try h.trace(p)).?.envelope.get("mode").?.string);
+    const tp = (try h.trace(p)).?.envelope;
+    try expectEqualStrings("plan", tp.get("mode").?.string);
+    try expectEqual(@as(usize, 0), tp.get("effects").?.array.items.len);
     const cm = try h.commit("counter.create", p, "k2");
     const tc = (try h.trace(cm)).?.envelope;
     try expectEqualStrings("commit", tc.get("mode").?.string);
-    try std.testing.expect(!tc.get("replayable").?.bool);
+    try expectEqual(@as(usize, 0), tc.get("input").?.object.count());
+    try std.testing.expect(!(try h.replayRecord(cm)).?.envelope.get("replayable").?.bool);
     try expectEqualStrings("insert", tc.get("effects").?.array.items[0].object.get("kind").?.string);
-    try std.testing.expect(try h.trace(try h.call("counter.bump", .{ .id = id }, .{})) == null);
+    const refused = try h.call("counter.bump", .{ .id = id }, .{});
+    try expectEqual(@as(u16, 428), refused.status);
+    const tr = (try h.trace(refused)).?.envelope;
+    try expectEqualStrings("idempotency_key_required", tr.get("decision").?.object.get("code").?.string);
+    try std.testing.expect(!(try h.replayRecord(refused)).?.envelope.get("replayable").?.bool);
+
+    // An idempotent replay answers under its own trace id, traced as replayed.
+    const again = try h.call("counter.bump", .{ .id = id }, .{ .key = "b1" });
+    try std.testing.expect(again.replayed);
+    try std.testing.expect(!std.mem.eql(u8, b.envelope.get("trace").?.string, again.envelope.get("trace").?.string));
+    const ta = (try h.trace(again)).?.envelope;
+    try expectEqualStrings("replayed", ta.get("decision").?.object.get("outcome").?.string);
+    try expectEqual(@as(usize, 0), ta.get("effects").?.array.items.len);
 
     const unknown = try h.get("/_agent/trace/tr_0000000000000000");
     try expectEqual(@as(u16, 404), unknown.status);
@@ -1047,7 +1080,7 @@ test "traces replay to the same decision; a changed handler diverges" {
 
     // Each replays on a fresh harness: nothing but the trace carries state over.
     for ([_]testing.Reply{ c, b, missing, bad, planned, unkeyed }) |r| {
-        const t = (try h.trace(r)).?;
+        const t = (try h.replayRecord(r)).?;
         var fresh = try testing.Harness(counter_ops).init(std.testing.allocator);
         defer fresh.deinit();
         try fresh.replayTrace(t.body);
@@ -1066,12 +1099,12 @@ test "traces replay to the same decision; a changed handler diverges" {
     const changed_ops = .{ .{ counter_app.Create, counter_app.create }, .{ counter_app.Bump, Bump2.bump } };
     const changed_table = comptime routes(changed_ops);
     var sim: host.Sim = .init(0);
-    const r = try host.replay(sim.io(), &changed_table, h.arena(), (try h.trace(b)).?.body);
+    const r = try host.replay(sim.io(), &changed_table, h.arena(), (try h.replayRecord(b)).?.body);
     try std.testing.expect(!r.same);
     try expectEqualStrings("{\"status\":200,\"ok\":true,\"data\":{\"n\":2}}", r.recorded);
     try expectEqualStrings("{\"status\":200,\"ok\":true,\"data\":{\"n\":3}}", r.replayed);
 
     // Commits are recorded but not replayable.
     const cm = try h.commit("counter.create", planned, "k2");
-    try std.testing.expectError(error.NotReplayable, h.replayTrace((try h.trace(cm)).?.body));
+    try std.testing.expectError(error.NotReplayable, h.replayTrace((try h.replayRecord(cm)).?.body));
 }
