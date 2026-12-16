@@ -1,6 +1,6 @@
 # REST bindings: plain HTTP routes into ops
 
-Status: implemented in bifrost 0.6.0 (`bifrost_host` and the framework). galdr uses
+Status: implemented in bifrost 0.6.0; accounts, CORS, body modes and the live channel (section 9) in 0.7.0 (`bifrost_host` and the framework). galdr uses
 the same host code; its side is in galdr's `docs/rest-bindings.md`.
 
 ## 1. What it is
@@ -55,6 +55,8 @@ pub const Op = bf.op(.{
 | `location` | `Location` header template filled from top-level `Output` members (typically with 201). |
 | `idempotency` | `.required` (default) or `.optional`; section 5. Only matters for ops with `.idempotency = .key_required`. |
 | `errors` | Per error name, the status instead of 422, e.g. `.{ .InvoiceNotFound = 404, .AlreadyIssued = 409 }`. |
+| `body` | `.members` (default: the JSON body's members are input members), `.{ .value = "field" }` (the whole JSON body, any value, is that member) or `.{ .raw = "field" }` (the body's bytes, base64, into a string member). Section 9. |
+| `max_body` | Largest body this route takes, in bytes (413 `payload_too_large` past it); default `ServeOptions.max_body`. |
 
 An op has at most one route. `bifrost new op <name> --http "GET /things/{id}"`
 scaffolds an op with its route, path fields and a route test.
@@ -175,7 +177,35 @@ descriptor shape and galdr's own discovery code. Re-evaluated against them:
 - **Raw handlers** (`bf.raw`): request in, response out, for webhooks, HTML and
   uploads. They break "handlers never touch I/O", so they would live outside `ops/`,
   be flagged by the linter, never be MCP tools and record a reduced trace.
-- **Auth**: `caller_of` already decides who a caller is; a sibling `authorize` hook
-  could refuse with 401/403 before the op runs.
-- **CORS** for browser clients, `ETag`/conditional requests on read ops, content
-  negotiation beyond JSON, several routes per op.
+- `ETag`/conditional requests on read ops, content negotiation beyond JSON, several
+  routes per op, roles or scopes on top of `.auth` (section 9).
+
+## 9. Backends for apps (0.7.0)
+
+What an ordinary app backend needs besides routes, all declared on the op or in
+`ServeOptions`, all on both transports, and all proved by `examples/garden` (a port of a
+game's Rust/axum server, `docs/garden-port.md`).
+
+| Need | Declare | The handler sees |
+| --- | --- | --- |
+| Accounts | `ctx.issueCredential(subject)` returns a 64-hex bearer token (stored hashed); `ctx.revokeCredentials(subject)` | |
+| Signed-in callers | `.auth = .required` (401 without a valid `Authorization: Bearer`) or `.optional` | `ctx.caller()`: the subject |
+| Where a call came from | `.context = .{ .request = true }`, `ServeOptions.context_headers`, `trusted_proxies` | `ctx.request()`: peer, `client_ip` (from `X-Forwarded-For` behind a trusted proxy), `proxied`, the listed headers |
+| Who is around | `.context = .{ .presence = true }` | `ctx.request().online` (live connections), `active_day` |
+| The clock | | `ctx.now()`: recorded, the same on replay |
+| Codes nobody guesses | | `ctx.randomCode(len, alphabet)` (recorded) |
+| When someone was last here | | `ctx.lastSeen(subject)` |
+| Lookups by a member | | `ctx.find(T, "field", value, limit)`, `ctx.insertAs(T, id, value)` (client-chosen ids, `error.Conflict`) |
+| Errors with a message | `.http.errors` statuses | `return ctx.fail(error.Full, "three swaps are open")`: problem+json with `detail`, and `"error"` (detail, else title) for clients that read `{"error": msg}` |
+| Free-form JSON | `bf.Json` members (schema `{}`), `bf.Maybe(T)` (absent, null or a value, for PATCH) | |
+| Bodies that are one value or bytes | `.http.body = .{ .value = "doc" }` / `.{ .raw = "photo" }`, `.http.max_body` | the value / base64 text |
+| Browsers | `ServeOptions.cors = .{ .origins = &.{"https://app.example"} }` | preflights answered 204 before routing |
+| Push | `ServeOptions.live = .{ .path = "/v1/live", .presence = true, .auth = true }` | `ctx.notify(subject_or_null, message)`: sent after commit to that subject's sockets (null: everyone) |
+| Clients without keys | `.http.idempotency = .optional` on `key_required` ops | |
+| Operator commands | `bf.runWith(init, ops, admin_ops, options)` | `<app> call NAME @FILE [--as SUBJECT]` runs admin ops, never served |
+
+Everything above is recorded in traces and replays: issued tokens show as
+`<credential>`, notices as `live.notify` calls, random codes as `random.bytes`, the
+clock as the trace's time. The live channel speaks plain WebSocket text frames: with
+`presence` a new socket gets `{"type":"hello","online":n}` and every socket
+`{"type":"online","online":n}`; the server pings every `ping_ns` (25 s).

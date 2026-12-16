@@ -56,6 +56,31 @@ pub const Binding = struct {
     /// The op's top-level input members: how path and query strings convert, and what
     /// the rules check parameters against.
     fields: []const Field = &.{},
+    /// How the request body becomes input (`Body`); `.members` by default.
+    body: Body = .members,
+    /// The largest body this route takes, in bytes (413 `payload_too_large` past it);
+    /// null: `ServeOptions.max_body`. A limit above it raises what the transport reads.
+    max_body: ?usize = null,
+};
+
+/// How a REST request body becomes the op's input.
+pub const Body = union(enum) {
+    /// A JSON object whose members are input members (the default).
+    members,
+    /// Any JSON value, put whole into this input member (e.g. a document a client
+    /// stores as it is: `PUT /garden` with the garden as the body).
+    value: []const u8,
+    /// The bytes as they are, base64 (standard alphabet, padded) into this string
+    /// member, e.g. a photograph; `Content-Type` is not checked.
+    raw: []const u8,
+
+    /// The member a whole body goes into, or null for `.members`.
+    pub fn member(b: Body) ?[]const u8 {
+        return switch (b) {
+            .members => null,
+            .value, .raw => |m| m,
+        };
+    }
 };
 
 /// Query parameters the host keeps for itself on REST routes (`?mode=plan`,
@@ -85,7 +110,8 @@ pub const OpFacts = struct {
 /// Rules: http-path-syntax, http-reserved-path, http-param-unknown-field,
 /// http-param-type, http-get-read-only, http-body-method, http-reserved-field,
 /// http-status, http-location-unknown-field, http-idempotency-gated,
-/// http-error-unknown, http-error-status. (`duplicate` checks http-route-duplicate.)
+/// http-error-unknown, http-error-status, http-body-unknown-field, http-body-raw-string.
+/// (`duplicate` checks http-route-duplicate.)
 pub fn check(b: Binding, facts: OpFacts) ?Violation {
     if (syntax(b.path)) |v| return v;
     var segs = segments(b.path);
@@ -122,6 +148,12 @@ pub fn check(b: Binding, facts: OpFacts) ?Violation {
                 if (std.mem.eql(u8, o, name)) break;
             } else return .{ .rule = "http-location-unknown-field", .message = "a location parameter is not a member of the output", .subject = name };
         }
+    }
+    if (b.body.member()) |m| {
+        if (b.method == .GET or b.method == .DELETE) return .{ .rule = "http-body-method", .message = "GET and DELETE take no body, so the body cannot go into an input member", .subject = m };
+        const f = field(b.fields, m) orelse return .{ .rule = "http-body-unknown-field", .message = "the body's member is not a member of the input", .subject = m };
+        if (isParam(b.path, m)) return .{ .rule = "http-body-unknown-field", .message = "the body's member is also a path parameter", .subject = m };
+        if (b.body == .raw and f.kind != .string) return .{ .rule = "http-body-raw-string", .message = "a raw body goes into a string member (base64)", .subject = m };
     }
     if (b.key == .optional and facts.gated)
         return .{ .rule = "http-idempotency-gated", .message = "an op with money or irreversible effects always needs an Idempotency-Key", .subject = "" };
@@ -315,6 +347,25 @@ pub fn assemble(arena: std.mem.Allocator, b: Binding, args: []const Arg, query: 
         const v = convert(arena, b, name, raw) catch |e| return .{ .err = try badValue(arena, name, e) };
         if (try conflicts(arena, &obj, name, v)) |p| return .{ .err = p };
     }
+    if (b.max_body) |limit| if (body.len > limit) return .{ .err = try tooLarge(arena, limit) };
+    switch (b.body) {
+        .members => {},
+        .raw => |m| {
+            const enc = std.base64.standard.Encoder;
+            const out = try arena.alloc(u8, enc.calcSize(body.len));
+            if (try conflicts(arena, &obj, m, .{ .string = enc.encode(out, body) })) |p| return .{ .err = p };
+            return .{ .ok = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = obj }, .{}) };
+        },
+        .value => |m| {
+            const v = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch {
+                var p = host.Problem.framework(400, "invalid_input", "The body is not valid JSON");
+                p.path = try pointer(arena, m);
+                return .{ .err = p };
+            };
+            if (try conflicts(arena, &obj, m, v)) |p| return .{ .err = p };
+            return .{ .ok = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = obj }, .{}) };
+        },
+    }
     const trimmed = std.mem.trim(u8, body, " \t\r\n");
     if (trimmed.len > 0) {
         if (b.method == .GET or b.method == .DELETE) {
@@ -338,6 +389,13 @@ pub fn assemble(arena: std.mem.Allocator, b: Binding, args: []const Arg, query: 
         while (members.next()) |m| if (try conflicts(arena, &obj, m.key_ptr.*, m.value_ptr.*)) |p| return .{ .err = p };
     }
     return .{ .ok = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = obj }, .{}) };
+}
+
+/// 413 `payload_too_large`: the body is over `limit` bytes.
+pub fn tooLarge(arena: std.mem.Allocator, limit: usize) !host.Problem {
+    var p = host.Problem.framework(413, "payload_too_large", "The body is too large");
+    p.detail = try std.fmt.allocPrint(arena, "send at most {d} bytes", .{limit});
+    return p;
 }
 
 fn isReserved(name: []const u8) bool {
@@ -488,6 +546,8 @@ pub fn respond(arena: std.mem.Allocator, in: Incoming, res: host.Response) !host
             try o.put(arena, "title", err.get("title") orelse .{ .string = "" });
             try o.put(arena, "status", .{ .integer = out.status });
             for ([_][]const u8{ "detail", "code", "path", "retryable", "next", "retry_after" }) |k| if (err.get(k)) |v| try o.put(arena, k, v);
+            // `error`: one line for clients that show `{"error": "..."}` as it is.
+            try o.put(arena, "error", err.get("detail") orelse err.get("title") orelse .{ .string = "" });
             if (trace.len > 0) try o.put(arena, "trace", .{ .string = trace });
             if (err.get("retry_after")) |ra| if (ra == .integer) try headers.append(arena, .{ .name = "Retry-After", .value = try std.fmt.allocPrint(arena, "{d}", .{ra.integer}) });
             out.body = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = o }, .{});
@@ -625,12 +685,18 @@ fn operation(arena: std.mem.Allocator, op: OpDoc) !std.json.Value {
     var params: std.json.Array = .init(arena);
     var body_props: std.json.ObjectMap = .empty;
     var body_required: std.json.Array = .init(arena);
+    var whole_schema: std.json.Value = .null;
     if (props) |ps| {
         var it = ps.iterator();
         while (it.next()) |m| {
             const name = m.key_ptr.*;
             const in_path = isParam(b.path, name);
-            if (!in_path and b.method != .GET and b.method != .DELETE) {
+            if (b.body.member()) |whole| {
+                if (std.mem.eql(u8, whole, name)) {
+                    whole_schema = m.value_ptr.*;
+                    continue;
+                }
+            } else if (!in_path and b.method != .GET and b.method != .DELETE) {
                 try body_props.put(arena, name, m.value_ptr.*);
                 if (isRequired(required, name)) try body_required.append(.{ .string = name });
                 continue;
@@ -655,7 +721,18 @@ fn operation(arena: std.mem.Allocator, op: OpDoc) !std.json.Value {
     }
     try o.put(arena, "parameters", .{ .array = params });
 
-    if (b.method != .GET and b.method != .DELETE) {
+    if (b.body != .members) {
+        var media: std.json.ObjectMap = .empty;
+        if (b.body == .raw) {
+            try media.put(arena, "schema", try parseJson(arena, "{\"type\":\"string\",\"format\":\"binary\"}"));
+        } else try media.put(arena, "schema", whole_schema);
+        var content: std.json.ObjectMap = .empty;
+        try content.put(arena, if (b.body == .raw) "application/octet-stream" else "application/json", .{ .object = media });
+        var rb: std.json.ObjectMap = .empty;
+        try rb.put(arena, "required", .{ .bool = true });
+        try rb.put(arena, "content", .{ .object = content });
+        try o.put(arena, "requestBody", .{ .object = rb });
+    } else if (b.method != .GET and b.method != .DELETE) {
         var schema: std.json.ObjectMap = .empty;
         try schema.put(arena, "type", .{ .string = "object" });
         try schema.put(arena, "properties", .{ .object = body_props });
@@ -827,7 +904,7 @@ test "respond: success, list, plan, 202, problems" {
     const missing = try respond(arena, in, .{ .status = 422, .body = "{\"ok\":false,\"trace\":\"tr_5\",\"error\":{\"type\":\"urn:op:invoice.create:customer_not_found\",\"code\":\"customer_not_found\",\"title\":\"Customer not found\",\"path\":\"/customer_id\",\"retryable\":false,\"next\":[]}}" });
     try testing.expectEqual(@as(u16, 404), missing.status);
     try testing.expectEqualStrings("application/problem+json", missing.content_type);
-    try testing.expectEqualStrings("{\"type\":\"urn:op:invoice.create:customer_not_found\",\"title\":\"Customer not found\",\"status\":404,\"code\":\"customer_not_found\",\"path\":\"/customer_id\",\"retryable\":false,\"next\":[],\"trace\":\"tr_5\"}", missing.body);
+    try testing.expectEqualStrings("{\"type\":\"urn:op:invoice.create:customer_not_found\",\"title\":\"Customer not found\",\"status\":404,\"code\":\"customer_not_found\",\"path\":\"/customer_id\",\"retryable\":false,\"next\":[],\"error\":\"Customer not found\",\"trace\":\"tr_5\"}", missing.body);
 
     const busy = try respond(arena, in, .{ .status = 429, .body = "{\"ok\":false,\"trace\":\"tr_6\",\"error\":{\"type\":\"t\",\"code\":\"budget_exceeded\",\"title\":\"B\",\"retryable\":true,\"next\":[],\"retry_after\":30}}" });
     try testing.expectEqualStrings("Retry-After", busy.headers[1].name);
@@ -852,4 +929,23 @@ test "openapiPaths groups methods by path" {
     const empty = try openapiPaths(testing.allocator, &.{});
     defer testing.allocator.free(empty);
     try testing.expectEqualStrings("", empty);
+}
+
+test "body modes: a whole JSON value or raw bytes into one member; limits" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const fields = [_]Field{ .{ .name = "garden", .kind = .other }, .{ .name = "photo", .kind = .string }, .{ .name = "lang", .kind = .string } };
+    const write: OpFacts = .{ .read_only = false };
+    const put: Binding = .{ .method = .PUT, .path = "/garden", .fields = &fields, .body = .{ .value = "garden" } };
+    try testing.expect(check(put, write) == null);
+    try testing.expectEqualStrings("{\"lang\":\"en\",\"garden\":[1,{\"a\":2}]}", (try assemble(arena, put, &.{}, "lang=en", "[1,{\"a\":2}]")).ok);
+    try testing.expectEqualStrings("/garden", (try assemble(arena, put, &.{}, "", "{")).err.path.?);
+    const raw: Binding = .{ .method = .POST, .path = "/identify", .fields = &fields, .body = .{ .raw = "photo" }, .max_body = 4 };
+    try testing.expect(check(raw, write) == null);
+    try testing.expectEqualStrings("{\"photo\":\"AAH/\"}", (try assemble(arena, raw, &.{}, "", "\x00\x01\xff")).ok);
+    try testing.expectEqual(@as(u16, 413), (try assemble(arena, raw, &.{}, "", "12345")).err.status);
+    try testing.expectEqualStrings("http-body-raw-string", check(.{ .method = .POST, .path = "/x", .fields = &fields, .body = .{ .raw = "garden" } }, write).?.rule);
+    try testing.expectEqualStrings("http-body-unknown-field", check(.{ .method = .POST, .path = "/x", .fields = &fields, .body = .{ .value = "nope" } }, write).?.rule);
+    try testing.expectEqualStrings("http-body-method", check(.{ .method = .DELETE, .path = "/x", .fields = &.{}, .body = .{ .value = "garden" } }, write).?.rule);
 }

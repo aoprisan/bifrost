@@ -14,8 +14,10 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const host.App, options: 
     };
     var worker = try io.concurrent(runJobs, .{ io, gpa, app });
     defer worker.cancel(io);
+    var pinger = try io.concurrent(pingLive, .{ io, app });
+    defer pinger.cancel(io);
     var adapter: Adapter = .{ .app = app, .gpa = gpa };
-    var server = try httpz.Server(*Adapter).init(io, gpa, .{ .address = .{ .ip = ip } }, &adapter);
+    var server = try httpz.Server(*Adapter).init(io, gpa, .{ .address = .{ .ip = ip }, .request = .{ .max_body_size = app.readLimit() } }, &adapter);
     defer server.deinit();
     defer server.stop();
     std.log.info("bifrost: listening on http://{s}:{d}", .{ options.address, options.port });
@@ -30,13 +32,31 @@ fn runJobs(io: std.Io, gpa: std.mem.Allocator, app: *const host.App) void {
     }
 }
 
+/// Ping the live channel's sockets every `live.ping_ns`, until cancelled.
+fn pingLive(io: std.Io, app: *const host.App) void {
+    const hub = app.hub orelse return;
+    const ns = (app.live orelse host.live.Options{}).ping_ns;
+    while (true) {
+        io.sleep(.fromNanoseconds(ns), .awake) catch return;
+        hub.pingAll();
+    }
+}
+
 /// http.zig handler that takes over dispatch (no httpz routing) and defers to `App`.
 const Adapter = struct {
     app: *const host.App,
     gpa: std.mem.Allocator,
 
+    pub const WebsocketHandler = LiveClient;
+
     pub fn handle(self: *Adapter, req: *httpz.Request, res: *httpz.Response) void {
         const out = self.app.handle(req.arena, toHost(req));
+        if (out.live) |subject| {
+            // The live channel: upgrade, then the connection joins the hub.
+            const ctx: LiveClient.Context = .{ .hub = self.app.hub orelse return refuseUpgrade(res), .subject = subject };
+            if (!(httpz.upgradeWebsocket(LiveClient, req, res, &ctx) catch false)) refuseUpgrade(res);
+            return;
+        }
         res.status = out.status;
         if (out.job_stream) |id| {
             // Server-sent events, one chunk per job status change, until the job ends.
@@ -57,6 +77,49 @@ const Adapter = struct {
         if (out.mcp_session) |sid| res.header("Mcp-Session-Id", sid);
         for (out.headers) |h| res.header(h.name, h.value);
         res.body = out.body;
+    }
+};
+
+fn refuseUpgrade(res: *httpz.Response) void {
+    res.status = 400;
+    res.header("Content-Type", "application/json");
+    res.body = "{\"error\":\"not a WebSocket upgrade\"}";
+}
+
+/// One live-channel WebSocket: joins the hub after the handshake, leaves on close.
+/// The hub writes to it from any thread (`websocket.Conn.write` takes its own lock).
+const LiveClient = struct {
+    conn: *httpz.websocket.Conn,
+    hub: *host.live.Hub,
+    subject: []const u8,
+    member: ?*host.live.Hub.Conn = null,
+
+    const Context = struct { hub: *host.live.Hub, subject: []const u8 };
+
+    pub fn init(conn: *httpz.websocket.Conn, ctx: *const Context) !LiveClient {
+        return .{ .conn = conn, .hub = ctx.hub, .subject = ctx.subject };
+    }
+
+    pub fn afterInit(self: *LiveClient) !void {
+        self.member = try self.hub.join(self.subject, .{ .ctx = self.conn, .send = send, .ping = ping });
+    }
+
+    /// Clients say nothing on the live channel; whatever they send is ignored.
+    pub fn clientMessage(_: *LiveClient, _: []const u8) !void {}
+
+    pub fn close(self: *LiveClient) void {
+        if (self.member) |m| self.hub.leave(m);
+        self.member = null;
+    }
+
+    fn send(ctx: *anyopaque, message: []const u8) void {
+        const conn: *httpz.websocket.Conn = @ptrCast(@alignCast(ctx));
+        conn.write(message) catch {};
+    }
+
+    fn ping(ctx: *anyopaque) void {
+        const conn: *httpz.websocket.Conn = @ptrCast(@alignCast(ctx));
+        conn.writePing(@constCast("")) catch {};
     }
 };
 

@@ -74,6 +74,22 @@ conformance transport="httpz":
     hurl --test --variable base=http://localhost:8080 --variable run_id=$(date +%s%N) .contract/tests/*.hurl
     # REST bindings: an extension beyond the contract, on the same server.
     hurl --test --variable base=http://localhost:8080 --variable run_id=$(date +%s%N) tests/rest.hurl
+    # The Garden server port: auth, CORS, body modes and the live channel.
+    kill $pid; wait $pid 2>/dev/null || true; trap - EXIT; rm -rf "$dir"
+    just garden {{transport}}
+
+# The Garden server port (examples/garden) end to end on a fresh server on :8787:
+# routes, tokens, the live WebSocket (`just garden std_io` on the std.Io transport)
+garden transport="httpz":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    zig build
+    if curl -sf --noproxy '*' http://localhost:8787/v1/health >/dev/null; then echo "garden: something already answers on :8787; stop it first" >&2; exit 1; fi
+    dir=$(mktemp -d)
+    (cd "$dir" && exec "$OLDPWD/zig-out/bin/garden" serve --transport {{transport}}) & pid=$!
+    trap 'kill $pid 2>/dev/null; rm -rf "$dir"' EXIT
+    for _ in $(seq 50); do curl -sf --noproxy '*' http://localhost:8787/v1/health >/dev/null && break; sleep 0.1; done
+    python3 tests/garden_live.py http://localhost:8787
 
 # The REST bindings (tests/rest.hurl) against a fresh example app on :8080
 # (`just rest std_io` serves it on the std.Io transport)

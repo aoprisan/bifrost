@@ -13,6 +13,7 @@ src/contract.zig    op descriptors, OpenAPI, MCP tools, agent card, llms.txt (ge
 src/host/mcp.zig    MCP JSON-RPC over Streamable HTTP; tools/call runs through App.run
 src/host/root.zig   bifrost_host: App.handle (routing, envelope, plan/commit, idempotency, approvals, jobs)
 src/host/rest.zig   REST bindings: rules, route matching, input assembly, REST responses, OpenAPI
+src/host/live.zig   the live channel: WebSocket hub, presence, notices after commit
 src/host/store.zig  SQLite records, Tx (reads, writes, derived ids), plans, idempotency rows
 src/host/sqlite.zig hand-declared SQLite binding (amalgamation compiled by build.zig)
 src/host/http.zig   host.Transport on http.zig; the only file that imports httpz
@@ -21,6 +22,7 @@ src/host/sim.zig    host.Sim: simulated std.Io (no files/network, seeded entropy
 src/testing.zig     bf.testing.Harness: call/commit/replay ops and traces on host.Sim
 src/cli/            the `bifrost` CLI: check, test, new op, contract diff (std only)
 examples/invoicing  reference app from agent-contract/reference-app/invoicing.md
+examples/garden     the Garden game's Rust server, ported (docs/garden-port.md)
 sim/norn            separate package: a bifrost server and clients in a norn world
 ```
 
@@ -57,6 +59,7 @@ sim/norn            separate package: a bifrost server and clients in a norn wor
 | `just contract-diff` | `bifrost contract diff` against `examples/invoicing/contract.json`. |
 | `just example` | Runs the invoicing reference app on :8080. |
 | `just conformance` | Runs the agent-contract Hurl suite against the example (`just conformance std_io` on the std.Io transport), then `tests/rest.hurl`. |
+| `just garden` | `examples/garden` on :8787 and `tests/garden_live.py` (`just garden std_io`). |
 | `just rest` | `tests/rest.hurl` (the example's REST routes) on a fresh server (`just rest std_io`). |
 | `just test-norn` | `sim/norn`: a bifrost server and its clients under norn, through partitions and swarm faults. |
 
@@ -168,6 +171,15 @@ either failing.
       snapshot `route` and diff, `Harness.request`, `bifrost new op --http`. Example
       routes and `tests/rest.hurl` (`just rest`, and in `just conformance`) pass on
       both transports with the contract suite still 13/13 (checked 2026-12-16).
+
+- [x] **App backends (v0.7.0).** Bearer credentials (`ctx.issueCredential`,
+      `.auth`), request context (`.context`, `ctx.request`, `ctx.lastSeen`), CORS,
+      the live channel (`ServeOptions.live`, `ctx.notify`), `bf.Json` / `bf.Maybe`,
+      body modes and per-route limits, `ctx.fail`, `ctx.find`, `ctx.randomCode`,
+      admin ops (`bf.runWith`, `<app> call`). `examples/garden` replicates the Garden
+      game's Rust server (`docs/garden-port.md`); `just garden` and
+      `tests/garden_live.py` pass on both transports, the contract suite still 13/13
+      (checked 2026-12-16).
 
 ## Definition of done
 

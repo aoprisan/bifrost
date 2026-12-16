@@ -26,6 +26,8 @@ pub const CallOptions = struct {
     mode: host.Mode = .live,
     /// The Idempotency-Key header.
     key: ?[]const u8 = null,
+    /// A bearer credential (`ctx.issueCredential`), sent as `Authorization: Bearer`.
+    token: ?[]const u8 = null,
 };
 
 /// One response, parsed.
@@ -58,6 +60,29 @@ pub const RequestOptions = struct {
     body: []const u8 = "",
     /// The Idempotency-Key header.
     key: ?[]const u8 = null,
+    /// A bearer credential, sent as `Authorization: Bearer`.
+    token: ?[]const u8 = null,
+    /// More request headers, lowercase names: `&.{.{ "x-country", "RO" }}`.
+    headers: []const [2][]const u8 = &.{},
+};
+
+/// Request headers for `host.Request.headers`, from name/value pairs.
+const PairHeaders = struct {
+    pairs: []const [2][]const u8,
+    fn get(ctx: *const anyopaque, name: []const u8) ?[]const u8 {
+        const h: *const PairHeaders = @ptrCast(@alignCast(ctx));
+        for (h.pairs) |p| if (std.ascii.eqlIgnoreCase(p[0], name)) return p[1];
+        return null;
+    }
+    fn make(arena: std.mem.Allocator, token: ?[]const u8, more: []const [2][]const u8) !?host.Headers {
+        if (token == null and more.len == 0) return null;
+        var pairs: std.ArrayList([2][]const u8) = .empty;
+        if (token) |t| try pairs.append(arena, .{ "authorization", try std.fmt.allocPrint(arena, "Bearer {s}", .{t}) });
+        try pairs.appendSlice(arena, more);
+        const h = try arena.create(PairHeaders);
+        h.* = .{ .pairs = pairs.items };
+        return .{ .ctx = h, .get = get };
+    }
 };
 
 /// One answer of `Harness.request` (a REST route answers in plain HTTP, not the
@@ -104,6 +129,8 @@ pub fn Harness(comptime ops: anytype) type {
         /// `caller`.
         cost_budget: ?host.CostBudget = null,
         caller: ?[]const u8 = null,
+        /// `ServeOptions.context_headers` for ops with `.context`.
+        context_headers: []const []const u8 = &.{},
         stubs: std.ArrayList(Stub) = .empty,
         /// Every outside call that reached a stub, in order (plan mode calls none).
         external_calls: std.ArrayList(ExternalCall) = .empty,
@@ -144,6 +171,7 @@ pub fn Harness(comptime ops: anytype) type {
                 .store = &h.store,
                 .cost_budget = h.cost_budget,
                 .externals = .{ .ctx = h, .call = callStub },
+                .context_headers = h.context_headers,
             };
         }
 
@@ -183,7 +211,7 @@ pub fn Harness(comptime ops: anytype) type {
         pub fn callRaw(h: *Self, name: []const u8, body: []const u8, opts: CallOptions) !Reply {
             const path = try std.fmt.allocPrint(h.arena(), "/op/{s}", .{name});
             const query = if (opts.mode == .plan) "mode=plan" else "";
-            return h.send(path, query, body, opts.key);
+            return h.envelopeRequestAs(.POST, path, query, body, opts.key, opts.token);
         }
 
         /// Send a plain HTTP request to the app's REST routes (`.http` bindings) or any
@@ -199,6 +227,7 @@ pub fn Harness(comptime ops: anytype) type {
                 .body = opts.body,
                 .idempotency_key = opts.key,
                 .caller = h.caller,
+                .headers = try PairHeaders.make(h.arena(), opts.token, opts.headers),
             });
             return .{ .status = res.status, .body = res.body, .content_type = res.content_type, .headers = res.headers, .replayed = res.replayed, .arena = h.arena() };
         }
@@ -334,8 +363,12 @@ pub fn Harness(comptime ops: anytype) type {
         }
 
         fn envelopeRequest(h: *Self, method: @FieldType(host.Request, "method"), path: []const u8, query: []const u8, body: []const u8, key: ?[]const u8) !Reply {
+            return h.envelopeRequestAs(method, path, query, body, key, null);
+        }
+
+        fn envelopeRequestAs(h: *Self, method: @FieldType(host.Request, "method"), path: []const u8, query: []const u8, body: []const u8, key: ?[]const u8, token: ?[]const u8) !Reply {
             const app = h.hostApp();
-            const res = app.handle(h.arena(), .{ .method = method, .path = path, .query = query, .body = body, .idempotency_key = key, .caller = h.caller });
+            const res = app.handle(h.arena(), .{ .method = method, .path = path, .query = query, .body = body, .idempotency_key = key, .caller = h.caller, .headers = try PairHeaders.make(h.arena(), token, &.{}) });
             const v = try std.json.parseFromSliceLeaky(std.json.Value, h.arena(), res.body, .{});
             return .{ .status = res.status, .body = res.body, .envelope = v.object, .replayed = res.replayed };
         }

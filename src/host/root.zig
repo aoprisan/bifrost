@@ -27,10 +27,28 @@ pub const TransportKind = enum {
 
 /// Serve `app` on the transport `options.transport` names, until canceled or the
 /// server fails.
+/// `options.cors`, `options.live`, `options.max_body`, `options.trusted_proxies` and
+/// `options.context_headers` fill the app's fields it leaves unset, and the live
+/// channel's hub is made here when `live` is set and the app has none.
 pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const App, options: ServeOptions) !void {
+    var a = app.*;
+    if (a.cors == null) a.cors = options.cors;
+    if (a.live == null) a.live = options.live;
+    if (options.max_body != (ServeOptions{}).max_body) a.max_body = options.max_body;
+    if (a.context_headers.len == 0) a.context_headers = options.context_headers;
+    if (options.trusted_proxies.ptr != (ServeOptions{}).trusted_proxies.ptr) a.trusted_proxies = options.trusted_proxies;
+    var hub: live_mod.Hub = undefined;
+    const own_hub = a.hub == null and a.live != null;
+    if (own_hub) {
+        hub = live_mod.Hub.init(io, gpa, a.live.?);
+        a.hub = &hub;
+    }
+    defer if (own_hub) hub.deinit();
+    var o = options;
+    o.max_body = a.max_body;
     return switch (options.transport) {
-        .httpz => Transport.serve(io, gpa, app, options),
-        .std_io => IoTransport.serve(io, gpa, app, options),
+        .httpz => Transport.serve(io, gpa, &a, o),
+        .std_io => IoTransport.serve(io, gpa, &a, o),
     };
 }
 
@@ -99,6 +117,72 @@ pub const ServeOptions = struct {
     caller_of: ?CallerFn = null,
     /// How operations reach outside services (`Tx.external`); null: they cannot.
     externals: ?Externals = null,
+    /// Cross-origin calls from browsers and app WebViews (CORS); null: none allowed.
+    cors: ?Cors = null,
+    /// The live channel (a WebSocket per client, `Tx.notify`); null: not served.
+    live: ?live_mod.Options = null,
+    /// The largest request body accepted (413 `payload_too_large` above it). A REST
+    /// binding may set a smaller one (`rest.Binding.max_body`).
+    max_body: usize = 1 << 20,
+    /// Peers (IP literals) trusted to say who the client is in `X-Forwarded-For` (its
+    /// last hop), e.g. a reverse proxy on the same machine. Ops see the result as the
+    /// call context's `client_ip`.
+    trusted_proxies: []const []const u8 = &.{ "127.0.0.1", "::1" },
+    /// Request headers (lowercase) handed to ops that ask for the call context
+    /// (`Route.context.request`), e.g. a proxy's `cf-ipcountry`.
+    context_headers: []const []const u8 = &.{},
+};
+
+/// The live channel (`ServeOptions.live`, `Tx.notify`).
+pub const live = live_mod;
+const live_mod = @import("live.zig");
+
+/// Who may call a route: anyone (`none`, the default), anyone with the caller known
+/// when a credential comes with the call (`optional`), or only callers with a valid
+/// credential (`required`; others get 401 `unauthorized`). Credentials are bearer
+/// tokens issued by `Tx.issueCredential`, sent as `Authorization: Bearer <token>`.
+pub const Auth = enum { none, optional, required };
+
+/// What an op is told about the request besides its input (`Route.context`).
+pub const Context = struct {
+    /// The client's address and the configured headers (`ServeOptions.context_headers`).
+    request: bool = false,
+    /// Live connections open and subjects active in the last 24 hours.
+    presence: bool = false,
+};
+
+/// The member of an op's input JSON under which the host passes the caller's subject
+/// (a string, or null), for routes with `auth` other than `none`. Clients may not send it.
+pub const caller_member = "_caller";
+/// The member under which the host passes the request context (`Route.context`):
+/// `{"peer", "client_ip", "headers", "online", "active_day"}`. Clients may not send it.
+/// It is the input's last member and is left out of the idempotency hash, so a retry
+/// from another address still replays.
+pub const request_member = "_request";
+
+/// Which browser origins may call the app from another origin (CORS), e.g. a
+/// Capacitor app's `capacitor://localhost`. A request with an allowed `Origin` gets
+/// `Access-Control-Allow-Origin` on every answer; a preflight (`OPTIONS` with
+/// `Access-Control-Request-Method`) answers 204 with the methods and headers allowed.
+pub const Cors = struct {
+    /// Exact origins, or `"*"` for any (then the answer says `*`).
+    origins: []const []const u8 = &.{"*"},
+    methods: []const u8 = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",
+    /// Request headers a cross-origin call may send.
+    headers: []const u8 = "Authorization, Content-Type, Idempotency-Key, X-Agent-Budget, Accept",
+    /// Response headers its script may read.
+    expose: []const u8 = "X-Trace-Id, Location, Link, Idempotent-Replayed, Retry-After, X-Cost-Units, X-Cost-Remaining, X-Truncated",
+    /// Seconds a preflight answer may be cached.
+    max_age: u32 = 600,
+
+    /// The `Access-Control-Allow-Origin` value for `origin`, or null when not allowed.
+    pub fn allow(c: Cors, origin: []const u8) ?[]const u8 {
+        for (c.origins) |o| {
+            if (std.mem.eql(u8, o, "*")) return "*";
+            if (std.mem.eql(u8, o, origin)) return origin;
+        }
+        return null;
+    }
 };
 
 /// One call to an outside service, as `Externals.call` receives it.
@@ -161,6 +245,12 @@ pub const Request = struct {
     caller: ?[]const u8 = null,
     /// The request's headers, for `App.caller_of`; null when the transport offers none.
     headers: ?Headers = null,
+    /// Set by `App.handle`: the subject of the credential sent (`Authorization: Bearer`).
+    subject: ?[]const u8 = null,
+    /// Set by `App.handle`: a credential was sent but is unknown or revoked.
+    credential_refused: bool = false,
+    /// Set by `App.handle`: the transport's peer address (`caller` before `caller_of`).
+    peer: ?[]const u8 = null,
 
     pub const Method = enum { GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS, other };
 };
@@ -274,6 +364,10 @@ pub const Response = struct {
     /// More headers the transport sends verbatim (REST routes: `Location`, `Link`,
     /// `X-Trace-Id`, `Allow`, `Retry-After`, ...).
     headers: []const Header = &.{},
+    /// Set (status 101, empty body) when the request opens the live channel: the
+    /// transport upgrades it to a WebSocket and joins `App.hub` as this subject ("" for
+    /// an anonymous connection).
+    live: ?[]const u8 = null,
 };
 
 /// One response header.
@@ -352,6 +446,11 @@ pub const Route = struct {
     /// A plain HTTP route into the op besides `POST /op/{name}` (`rest.Binding`); null
     /// for none. Check it with `rest.check`, and the table with `rest.duplicate`.
     http: ?rest.Binding = null,
+    /// Who may call it (`Auth`). Not `none`: the caller's subject reaches the op as the
+    /// input's `_caller` member, and idempotency keys are per subject.
+    auth: Auth = .none,
+    /// The request context the op gets as the input's `_request` member.
+    context: Context = .{},
 };
 
 /// A cost budget (contract sections 3 and 4): each caller (`Request.caller`) may spend
@@ -389,13 +488,47 @@ pub const App = struct {
     caller_of: ?CallerFn = null,
     /// Outside services reachable through `Tx.external`.
     externals: ?Externals = null,
+    /// Cross-origin calls allowed (`Cors`); null: no CORS headers are sent.
+    cors: ?Cors = null,
+    /// The live channel's connections; null when it is not served.
+    hub: ?*live_mod.Hub = null,
+    /// The live channel's path and options; null when it is not served.
+    live: ?live_mod.Options = null,
+    /// The largest request body accepted (`ServeOptions.max_body`).
+    max_body: usize = 1 << 20,
+    /// See `ServeOptions.trusted_proxies`.
+    trusted_proxies: []const []const u8 = &.{ "127.0.0.1", "::1" },
+    /// See `ServeOptions.context_headers`.
+    context_headers: []const []const u8 = &.{},
+
+    /// The most a transport reads of a body: `max_body`, or more when a REST binding
+    /// takes more (`rest.Binding.max_body`); each route then checks its own limit.
+    pub fn readLimit(app: *const App) usize {
+        var n = app.max_body;
+        for (app.routes) |r| if (r.http) |b| if (b.max_body) |m| {
+            n = @max(n, m);
+        };
+        return n;
+    }
 
     /// Answer one request. Never fails: an internal failure becomes a 500 envelope.
     pub fn handle(app: *const App, arena: std.mem.Allocator, req: Request) Response {
+        const allowed: ?[]const u8 = if (app.cors) |c| (if (req.origin) |o| c.allow(o) else null) else null;
+        if (allowed) |origin| if (req.method == .OPTIONS and headerOf(req, "access-control-request-method") != null)
+            return preflight(arena, app.cors.?, origin) catch Response{ .status = 500, .body = oom_body };
+        const res = app.answer(arena, req);
+        const origin = allowed orelse return res;
+        return withCors(arena, res, app.cors.?, origin) catch res;
+    }
+
+    fn answer(app: *const App, arena: std.mem.Allocator, req: Request) Response {
         var trace_buf: [trace_len]u8 = undefined;
         const trace = app.newTraceId(&trace_buf);
         var who = req;
+        who.peer = req.caller;
         if (app.caller_of) |f| who.caller = f(.{ .arena = arena, .peer = req.caller, .headers = req.headers });
+        app.authenticate(arena, &who) catch |err| log.warn("credential lookup failed: {s}", .{@errorName(err)});
+        if (app.live) |l| if (std.mem.eql(u8, req.path, l.path)) return app.openLive(arena, who, l, trace) catch Response{ .status = 500, .body = oom_body };
         return app.route(arena, who, trace) catch |err| {
             var p = Problem.framework(500, "internal", "Internal error");
             p.detail = @errorName(err);
@@ -404,7 +537,129 @@ pub const App = struct {
         };
     }
 
+    /// Resolve the credential a request carries (`Authorization: Bearer <token>`, or
+    /// `?token=` on the live channel, where a browser cannot set headers).
+    fn authenticate(app: *const App, arena: std.mem.Allocator, req: *Request) !void {
+        var token: ?[]const u8 = null;
+        if (headerOf(req.*, "authorization")) |h| {
+            if (std.ascii.startsWithIgnoreCase(h, "bearer ")) token = std.mem.trim(u8, h["bearer ".len..], " ");
+        }
+        if (token == null) if (app.live) |l| if (std.mem.eql(u8, req.path, l.path)) {
+            token = try queryParam(arena, req.query, "token");
+        };
+        const t = token orelse return;
+        if (t.len == 0) return;
+        app.store.mutex.lockUncancelable(app.io);
+        defer app.store.mutex.unlock(app.io);
+        req.subject = try app.store.authenticate(arena, t, app.nowNs());
+        req.credential_refused = req.subject == null;
+    }
+
+    /// The live channel's handshake: 401 without a valid credential (when it needs
+    /// one), 426 for a request that is not a WebSocket upgrade, else 101 for the
+    /// transport to upgrade.
+    fn openLive(_: *const App, arena: std.mem.Allocator, req: Request, l: live_mod.Options, trace: []const u8) !Response {
+        if (l.auth and req.subject == null) return problemResponse(arena, trace, unauthorized(req));
+        const upgrade = headerOf(req, "upgrade") orelse "";
+        if (req.method != .GET or !std.ascii.eqlIgnoreCase(upgrade, "websocket")) {
+            var p = Problem.framework(426, "upgrade_required", "The live channel is a WebSocket");
+            p.detail = try std.fmt.allocPrint(arena, "open {s} as a WebSocket", .{l.path});
+            return problemResponse(arena, trace, p);
+        }
+        return .{ .status = 101, .body = "", .live = req.subject orelse "" };
+    }
+
+    /// Hand a committed call's messages to the live channel.
+    fn deliver(app: *const App, notices: []const store_mod.Notice) void {
+        const hub = app.hub orelse return;
+        for (notices) |n| hub.publish(n.to, n.message);
+    }
+
+    /// The client's address: the peer, or the last `X-Forwarded-For` hop when the peer
+    /// is a trusted proxy.
+    /// Whether the request came through a trusted proxy (`trusted_proxies`): only then
+    /// may headers a proxy sets (`X-Forwarded-For`, a country header) be believed.
+    pub fn fromProxy(app: *const App, req: Request) bool {
+        const p = req.peer orelse req.caller orelse return false;
+        for (app.trusted_proxies) |t| if (std.mem.eql(u8, t, p)) return true;
+        return false;
+    }
+
+    pub fn clientIp(app: *const App, req: Request) ?[]const u8 {
+        const peer = req.peer orelse req.caller;
+        const p = peer orelse return null;
+        for (app.trusted_proxies) |t| if (std.mem.eql(u8, t, p)) {
+            const xff = headerOf(req, "x-forwarded-for") orelse return p;
+            var it = std.mem.splitBackwardsScalar(u8, xff, ',');
+            const last = std.mem.trim(u8, it.first(), " ");
+            return if (last.len > 0) last else p;
+        };
+        return p;
+    }
+
+    /// Check `r.auth` and add the call context to `body` (`caller_member`,
+    /// `request_member`). Returns the body to run, or the problem to answer.
+    fn prepare(app: *const App, arena: std.mem.Allocator, r: Route, req: Request, body: []const u8) !union(enum) { body: []const u8, refused: Problem } {
+        if (r.auth == .required and req.subject == null) return .{ .refused = unauthorized(req) };
+        const wants_request = r.context.request or r.context.presence;
+        if (r.auth == .none and !wants_request) return .{ .body = body };
+        const trimmed = std.mem.trim(u8, body, " \t\r\n");
+        if (trimmed.len < 2 or trimmed[0] != '{') return .{ .body = body };
+        const v = std.json.parseFromSliceLeaky(std.json.Value, arena, trimmed, .{}) catch return .{ .body = body };
+        if (v != .object) return .{ .body = body };
+        for ([_][]const u8{ caller_member, request_member }) |m| if (v.object.get(m) != null) {
+            var p = Problem.framework(400, "invalid_input", "Reserved input member");
+            p.path = try std.fmt.allocPrint(arena, "/{s}", .{m});
+            p.detail = try std.fmt.allocPrint(arena, "{s} is set by the server", .{m});
+            return .{ .refused = p };
+        };
+        var parts: std.ArrayList([]const u8) = .empty;
+        if (r.auth != .none) try parts.append(arena, try std.fmt.allocPrint(arena, "\"{s}\":{s}", .{ caller_member, try std.json.Stringify.valueAlloc(arena, req.subject, .{}) }));
+        const inner = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n");
+        if (inner.len > 0) try parts.append(arena, inner);
+        if (wants_request) {
+            var headers: std.json.ObjectMap = .empty;
+            if (r.context.request) for (app.context_headers) |h| if (headerOf(req, h)) |val| try headers.put(arena, h, .{ .string = val });
+            const ctx_json = try std.json.Stringify.valueAlloc(arena, .{
+                .peer = if (r.context.request) req.peer orelse req.caller else null,
+                .client_ip = if (r.context.request) app.clientIp(req) else null,
+                .proxied = r.context.request and app.fromProxy(req),
+                .headers = std.json.Value{ .object = headers },
+                .online = if (r.context.presence) (if (app.hub) |h| h.online() else 0) else 0,
+                .active_day = if (r.context.presence) try app.activeDay() else 0,
+            }, .{});
+            try parts.append(arena, try std.fmt.allocPrint(arena, "\"{s}\":{s}", .{ request_member, ctx_json }));
+        }
+        return .{ .body = try std.fmt.allocPrint(arena, "{{{s}}}", .{try std.mem.join(arena, ",", parts.items)}) };
+    }
+
+    fn activeDay(app: *const App) !usize {
+        app.store.mutex.lockUncancelable(app.io);
+        defer app.store.mutex.unlock(app.io);
+        return app.store.activeSince(app.nowNs() - std.time.ns_per_day);
+    }
+
+    /// The Idempotency-Key as the host keeps it: per subject on routes with `auth`, so
+    /// one caller's key never replays another's call.
+    fn scopedKey(arena: std.mem.Allocator, r: Route, req: Request, key: ?[]const u8) !?[]const u8 {
+        const k = key orelse return null;
+        if (r.auth == .none) return k;
+        const s = req.subject orelse return k;
+        return try std.fmt.allocPrint(arena, "{s}/{s}", .{ s, k });
+    }
+
+    /// `runTraced` for a request: auth, context, per-subject key.
+    pub fn runFor(app: *const App, arena: std.mem.Allocator, r: Route, mode: Mode, body: []const u8, key: ?[]const u8, trace: []const u8, req: Request, http: ?HttpCall) !Response {
+        const input = switch (try app.prepare(arena, r, req, body)) {
+            .refused => |p| return app.refuseAs(arena, trace, r.name, @tagName(mode), body, p, http),
+            .body => |b| b,
+        };
+        return app.runTraced(arena, r, mode, input, try scopedKey(arena, r, req, key), trace, req.caller, http);
+    }
+
     fn route(app: *const App, arena: std.mem.Allocator, req: Request, trace: []const u8) !Response {
+        if (req.body.len > app.max_body and (std.mem.eql(u8, req.path, "/mcp") or std.mem.startsWith(u8, req.path, "/op/")))
+            return problemResponse(arena, trace, try rest.tooLarge(arena, app.max_body));
         if (std.mem.eql(u8, req.path, "/mcp")) return mcp.handle(app, arena, req, trace);
         if (req.method == .GET) {
             if (try app.document(arena, req, trace)) |res| return res;
@@ -439,14 +694,17 @@ pub const App = struct {
             p.detail = try std.fmt.allocPrint(arena, "\"{s}\" has side effects; send a unique Idempotency-Key header and reuse it on retries", .{r.name});
             return app.refuse(arena, trace, name, is_commit, req.body, p);
         }
-        if (is_commit) return shape(arena, req, try app.commitPlan(arena, req.body, key, trace, r, req.caller));
+        if (is_commit) {
+            if (r.auth == .required and req.subject == null) return app.refuse(arena, trace, name, true, req.body, unauthorized(req));
+            return shape(arena, req, try app.commitPlan(arena, req.body, try scopedKey(arena, r, req, key), trace, r, req.caller));
+        }
 
         const mode = parseMode(req.query) orelse {
             var p = Problem.framework(400, "invalid_input", "mode must be live or plan");
             p.path = "?mode";
             return app.refuse(arena, trace, name, is_commit, req.body, p);
         };
-        return shape(arena, req, try app.runAs(arena, r, mode, req.body, key, trace, req.caller));
+        return shape(arena, req, try app.runFor(arena, r, mode, req.body, key, trace, req, null));
     }
 
     /// A request on a REST binding (`Route.http`), or null when no binding has its path.
@@ -470,7 +728,9 @@ pub const App = struct {
         const b = r.http.?;
         const in: rest.Incoming = .{ .op = r.name, .binding = b, .path = req.path, .query = req.query, .head = head };
         const call: HttpCall = .{ .method = if (head) "HEAD" else @tagName(req.method), .path = req.path };
-        const input = switch (try rest.assemble(arena, b, found.args, req.query, req.body)) {
+        var limited = b;
+        if (limited.max_body == null) limited.max_body = app.max_body;
+        const input = switch (try rest.assemble(arena, limited, found.args, req.query, req.body)) {
             .ok => |text| text,
             .err => |p| return try rest.respond(arena, in, try app.refuseHttp(arena, trace, r.name, req.body, p, call)),
         };
@@ -490,7 +750,7 @@ pub const App = struct {
             p.path = "?mode";
             return try rest.respond(arena, in, try app.refuseHttp(arena, trace, r.name, input, p, call));
         };
-        const res = try app.runTraced(arena, r, mode, input, key, trace, req.caller, call);
+        const res = try app.runFor(arena, r, mode, input, key, trace, req, call);
         return try rest.respond(arena, in, try shape(arena, req, res));
     }
 
@@ -546,7 +806,7 @@ pub const App = struct {
     /// start, or the call itself.
     fn dispatch(app: *const App, arena: std.mem.Allocator, r: Route, mode: Mode, body: []const u8, key: ?[]const u8, trace: []const u8, rec: *Recording) !Response {
         if (mode == .live and r.job) if (key) |k| if (try store_mod.jobFor(app.store, arena, r.name, k)) |j| {
-            if (try jobReplay(arena, j, try store_mod.hashHex(arena, body), trace)) |res| return res;
+            if (try jobReplay(arena, j, try inputHash(arena, body), trace)) |res| return res;
         };
         if (mode == .live and app.gates(r)) return app.gate(arena, r, body, key.?, trace, rec);
         if (mode == .live and r.job) return app.startJob(arena, r, body, key, trace);
@@ -577,7 +837,7 @@ pub const App = struct {
             .op = op,
             .idem_key = key,
             .input = input,
-            .input_hash = try store_mod.hashHex(arena, input),
+            .input_hash = try inputHash(arena, input),
             .commit_token = token,
             .status = "queued",
             .created_ns = now,
@@ -598,14 +858,14 @@ pub const App = struct {
     /// or its approval again; otherwise the handler runs as a plan (nothing applied)
     /// and a pending approval for the call is stored. Answers 202 `approval_required`.
     fn gate(app: *const App, arena: std.mem.Allocator, r: Route, body: []const u8, key: []const u8, trace: []const u8, rec: *Recording) !Response {
-        const input_hash = try store_mod.hashHex(arena, body);
+        const input_hash = try inputHash(arena, body);
         if (try app.store.recall(arena, r.name, key)) |m| {
             if (!std.mem.eql(u8, m.input_hash, input_hash)) return problemResponse(arena, trace, keyReused(r.name));
             return .{ .status = m.status, .body = try retrace(arena, m.response, trace), .replayed = true };
         }
         const now = app.nowNs();
         if (try store_mod.approvalFor(app.store, arena, r.name, key)) |a| {
-            if (!std.mem.eql(u8, try store_mod.hashHex(arena, a.input), input_hash)) return problemResponse(arena, trace, keyReused(r.name));
+            if (!std.mem.eql(u8, try inputHash(arena, a.input), input_hash)) return problemResponse(arena, trace, keyReused(r.name));
             if (!std.mem.eql(u8, approvalStatus(a, now), "expired")) return approvalResponse(arena, trace, a.id);
         }
 
@@ -906,6 +1166,8 @@ pub const App = struct {
         /// Set by the caller before a job's run: the job the handler's `Tx.progress`
         /// reports to. An input, kept when the rest is filled in.
         job_id: ?[]const u8 = null,
+        /// Credentials the call issued: the trace holds "<credential>" in their place.
+        issued: []const []const u8 = &.{},
     };
 
     /// `run` without the lock and the trace. `id_seed` overrides the seed for new
@@ -913,7 +1175,7 @@ pub const App = struct {
     /// `now_ns` likewise overrides the call's clock, and `recorded_externals` the
     /// responses of outside calls (trace replay).
     fn execute(app: *const App, arena: std.mem.Allocator, r: Route, mode: Mode, body: []const u8, key: ?[]const u8, trace: []const u8, id_seed: ?[]const u8, now_ns: ?i64, recorded_externals: ?[]const store_mod.ExternalCall, rec: *Recording) !Response {
-        const input_hash = try store_mod.hashHex(arena, body);
+        const input_hash = try inputHash(arena, body);
         if (r.idempotency_key_required and id_seed == null) {
             if (try app.store.recall(arena, r.name, key.?)) |m| {
                 if (!std.mem.eql(u8, m.input_hash, input_hash)) return problemResponse(arena, trace, keyReused(r.name));
@@ -938,9 +1200,10 @@ pub const App = struct {
             .job_id = rec.job_id,
         };
         const now: i64 = now_ns orelse @intCast(std.Io.Clock.real.now(app.io).nanoseconds);
+        tx.now_ns = now;
         const call: Call = .{ .arena = arena, .mode = mode, .body = body, .idempotency_key = key, .now_ns = now, .tx = &tx };
         const outcome = r.call(&call);
-        rec.* = .{ .id_seed = tx.id_seed, .now_ns = now, .reads = tx.observed.items, .executed = true, .externals = tx.calls.items, .job_id = rec.job_id };
+        rec.* = .{ .id_seed = tx.id_seed, .now_ns = now, .reads = tx.observed.items, .executed = true, .externals = tx.calls.items, .job_id = rec.job_id, .issued = tx.issued.items };
         const data, const next_cursor = switch (outcome) {
             .err => |p| return problemResponse(arena, trace, p),
             .ok => |ok| .{ ok.data, ok.next_cursor },
@@ -955,6 +1218,7 @@ pub const App = struct {
                     try app.store.remember(r.name, key.?, .{ .input_hash = input_hash, .status = 200, .response = envelope });
                 try app.store.commit();
                 done = true;
+                app.deliver(tx.notices.items);
                 return .{ .status = 200, .body = envelope };
             },
             .plan => {
@@ -1091,7 +1355,20 @@ pub const App = struct {
     /// Store the trace of one operation call. Called with the store lock held, after
     /// the call's own transaction ended; a failure here is logged, never surfaced,
     /// because the call's outcome already stands.
-    fn record(app: *const App, arena: std.mem.Allocator, trace: []const u8, op: []const u8, mode: []const u8, body: []const u8, key: ?[]const u8, started: i96, res: Response, rec: Recording, http: ?HttpCall) void {
+    fn record(app: *const App, arena: std.mem.Allocator, trace: []const u8, op: []const u8, mode: []const u8, body_in: []const u8, key: ?[]const u8, started: i96, res_in: Response, rec_in: Recording, http: ?HttpCall) void {
+        // Issued tokens never reach a trace; big inputs (uploads) are kept as a hash.
+        var res = res_in;
+        var rec = rec_in;
+        const body = traceable(arena, body_in) catch body_in;
+        if (rec.input) |in| rec.input = traceable(arena, in) catch in;
+        if (rec.issued.len > 0) {
+            res.body = redact(arena, res.body, rec.issued) catch res.body;
+            const ext = arena.dupe(store_mod.ExternalCall, rec.externals) catch rec.externals;
+            for (@constCast(ext)) |*e| if (std.mem.eql(u8, e.service, store_mod.credential_service)) {
+                e.response = "\"<credential>\"";
+            };
+            rec.externals = ext;
+        }
         const t: TraceInput = .{
             .http = http,
             .trace = trace,
@@ -1107,6 +1384,21 @@ pub const App = struct {
         const doc = contractTraceJson(arena, t) catch |e| return log.warn("trace {s} not recorded: {s}", .{ trace, @errorName(e) });
         const replay_doc = traceJson(arena, t) catch |e| return log.warn("trace {s} not recorded: {s}", .{ trace, @errorName(e) });
         app.store.saveTrace(trace, doc, replay_doc) catch |e| log.warn("trace {s} not stored: {s}", .{ trace, @errorName(e) });
+    }
+
+    /// Inputs larger than this are traced as `{"_elided": {"bytes", "sha256"}}` (an
+    /// upload need not be kept once per call); such a call is not replayable.
+    pub const trace_input_max = 64 << 10;
+
+    fn traceable(arena: std.mem.Allocator, body: []const u8) ![]const u8 {
+        if (body.len <= trace_input_max) return body;
+        return std.fmt.allocPrint(arena, "{{\"_elided\":{{\"bytes\":{d},\"sha256\":\"{s}\"}}}}", .{ body.len, try store_mod.hashHex(arena, body) });
+    }
+
+    fn redact(arena: std.mem.Allocator, text: []const u8, tokens: []const []const u8) ![]const u8 {
+        var out = text;
+        for (tokens) |t| out = try std.mem.replaceOwned(u8, arena, out, t, "<credential>");
+        return out;
     }
 
     fn randomHex(app: *const App, arena: std.mem.Allocator, comptime n: usize) ![]const u8 {
@@ -1601,6 +1893,53 @@ fn trimToBudget(arena: std.mem.Allocator, env: *std.json.Value, data: *std.json.
     return cut;
 }
 
+/// 401 `unauthorized`, saying whether a credential came and was refused.
+fn unauthorized(req: Request) Problem {
+    var p = Problem.framework(401, "unauthorized", "Authentication required");
+    p.detail = if (req.credential_refused) "the credential is unknown or revoked" else "send Authorization: Bearer <token>";
+    return p;
+}
+
+/// The idempotency hash of an input: its JSON text without the host's `_request`
+/// member (always the last), so the client's address does not count.
+pub fn inputHash(arena: std.mem.Allocator, body: []const u8) ![]const u8 {
+    const marker = "\"" ++ request_member ++ "\":";
+    const i = std.mem.lastIndexOf(u8, body, marker) orelse return store_mod.hashHex(arena, body);
+    var start = i;
+    while (start > 0 and (body[start - 1] == ' ' or body[start - 1] == ',')) start -= 1;
+    return store_mod.hashHex(arena, try std.mem.concat(arena, u8, &.{ body[0..start], "}" }));
+}
+
+/// Header `name` (lowercase) of `req`, trimmed; null when absent, empty or when the
+/// transport offers no headers.
+pub fn headerOf(req: Request, name: []const u8) ?[]const u8 {
+    const h = req.headers orelse return null;
+    const v = std.mem.trim(u8, h.get(h.ctx, name) orelse return null, " \t");
+    return if (v.len == 0) null else v;
+}
+
+fn preflight(arena: std.mem.Allocator, c: Cors, origin: []const u8) !Response {
+    const hs = try arena.dupe(Header, &.{
+        .{ .name = "Access-Control-Allow-Origin", .value = origin },
+        .{ .name = "Access-Control-Allow-Methods", .value = c.methods },
+        .{ .name = "Access-Control-Allow-Headers", .value = c.headers },
+        .{ .name = "Access-Control-Max-Age", .value = try std.fmt.allocPrint(arena, "{d}", .{c.max_age}) },
+        .{ .name = "Vary", .value = "Origin" },
+    });
+    return .{ .status = 204, .body = "", .headers = hs };
+}
+
+fn withCors(arena: std.mem.Allocator, res: Response, c: Cors, origin: []const u8) !Response {
+    var out = res;
+    const hs = try arena.alloc(Header, res.headers.len + 3);
+    @memcpy(hs[0..res.headers.len], res.headers);
+    hs[res.headers.len] = .{ .name = "Access-Control-Allow-Origin", .value = origin };
+    hs[res.headers.len + 1] = .{ .name = "Access-Control-Expose-Headers", .value = c.expose };
+    hs[res.headers.len + 2] = .{ .name = "Vary", .value = "Origin" };
+    out.headers = hs;
+    return out;
+}
+
 fn parseMode(query: []const u8) ?Mode {
     var it = std.mem.splitScalar(u8, query, '&');
     var mode: Mode = .live;
@@ -2053,6 +2392,7 @@ test "App.handle: wrong method, bad mode, other paths" {
 test {
     _ = Transport;
     _ = rest;
+    _ = live_mod;
     _ = IoTransport;
     _ = sqlite;
     _ = store_mod;
@@ -2548,8 +2888,8 @@ test "budgets: cost in the envelope, 429 budget_exceeded, per caller, per window
 
     // Replays are free; plans and commits are charged.
     const w: Request = .{ .method = .POST, .path = "/op/test.priced_write", .body = "{}", .idempotency_key = "k", .caller = "10.0.0.3" };
-    _, const live = try budgetCall(&app, arena, w);
-    try testing.expectEqual([2]?i64{ 2, 3 }, try costOf(live));
+    _, const live_res = try budgetCall(&app, arena, w);
+    try testing.expectEqual([2]?i64{ 2, 3 }, try costOf(live_res));
     const again, const replayed = try budgetCall(&app, arena, w);
     try testing.expect(again.replayed);
     try testing.expectEqual([2]?i64{ 0, 3 }, try costOf(replayed));
@@ -2873,4 +3213,123 @@ test "REST: optional keys, body conflicts, the approval gate" {
 
     const with_body = app.handle(arena, .{ .method = .DELETE, .path = "/things/t1", .body = "{}", .idempotency_key = "d2" });
     try testing.expectEqual(@as(u16, 400), with_body.status);
+}
+
+const auth_test = struct {
+    /// Registers `{"name"}`: issues a credential for it and tells everyone.
+    fn register(c: *const Call) Outcome {
+        const v = std.json.parseFromSliceLeaky(std.json.Value, c.arena, c.body, .{}) catch return .{ .err = Problem.framework(400, "invalid_input", "json") };
+        const name = v.object.get("name").?.string;
+        const token = c.tx.issueCredential(name) catch return .{ .err = Problem.framework(500, "internal", "issue") };
+        c.tx.notify(null, "{\"type\":\"market\"}") catch return .{ .err = Problem.framework(500, "internal", "notify") };
+        c.tx.notify(name, "{\"type\":\"inbox\"}") catch return .{ .err = Problem.framework(500, "internal", "notify") };
+        return .{ .ok = .{ .data = std.fmt.allocPrint(c.arena, "{{\"token\":\"{s}\"}}", .{token}) catch return .{ .err = Problem.framework(500, "internal", "oom") } } };
+    }
+    fn echo(c: *const Call) Outcome {
+        return .{ .ok = .{ .data = c.body } };
+    }
+    const routes = [_]Route{
+        .{ .name = "test.register", .call = register, .idempotency_key_required = true },
+        .{ .name = "test.me", .call = echo, .auth = .required, .context = .{ .request = true, .presence = true } },
+        .{ .name = "test.maybe", .call = echo, .auth = .optional },
+    };
+};
+
+test "CORS: preflight answers 204; other answers carry the allowed origin" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try Store.open(":memory:");
+    defer store.close();
+    const app: App = .{ .io = testing.io, .routes = &test_routes.all, .store = &store, .cors = .{ .origins = &.{"https://app.example"} } };
+    const pre: TestHeaders = .{ .pairs = &.{.{ "access-control-request-method", "POST" }} };
+    const res = app.handle(arena, .{ .method = .OPTIONS, .path = "/op/test.echo", .origin = "https://app.example", .headers = pre.headers() });
+    try testing.expectEqual(@as(u16, 204), res.status);
+    try testing.expectEqualStrings("https://app.example", headerValue(res, "Access-Control-Allow-Origin").?);
+    try testing.expect(headerValue(res, "Access-Control-Allow-Methods") != null);
+
+    const ok = app.handle(arena, .{ .method = .POST, .path = "/op/test.echo", .body = "{}", .origin = "https://app.example" });
+    try testing.expectEqual(@as(u16, 200), ok.status);
+    try testing.expectEqualStrings("https://app.example", headerValue(ok, "Access-Control-Allow-Origin").?);
+    const other = app.handle(arena, .{ .method = .POST, .path = "/op/test.echo", .body = "{}", .origin = "https://evil.example" });
+    try testing.expect(headerValue(other, "Access-Control-Allow-Origin") == null);
+}
+
+fn headerValue(res: Response, name: []const u8) ?[]const u8 {
+    for (res.headers) |h| if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
+    return null;
+}
+
+test "credentials: issued, required, injected as _caller, redacted in traces; notices reach the hub" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try Store.open(":memory:");
+    defer store.close();
+    var hub: live_mod.Hub = .init(testing.io, testing.allocator, .{});
+    defer hub.deinit();
+    var all: live_mod.Outbox = .{ .io = testing.io, .gpa = testing.allocator };
+    defer all.deinit();
+    var bob: live_mod.Outbox = .{ .io = testing.io, .gpa = testing.allocator };
+    defer bob.deinit();
+    const c1 = try hub.join("", all.sink());
+    const c2 = try hub.join("other", bob.sink());
+    const app: App = .{ .io = testing.io, .routes = &auth_test.routes, .store = &store, .hub = &hub, .live = .{} };
+
+    // A plan issues nothing.
+    const plan = app.handle(arena, .{ .method = .POST, .path = "/op/test.register", .query = "mode=plan", .body = "{\"name\":\"ann\"}", .idempotency_key = "r1" });
+    try testing.expectEqual(@as(u16, 200), plan.status);
+    try testing.expect(std.mem.indexOf(u8, plan.body, "call credential.issue") != null);
+
+    const reg = app.handle(arena, .{ .method = .POST, .path = "/op/test.register", .body = "{\"name\":\"ann\"}", .idempotency_key = "r1" });
+    try testing.expectEqual(@as(u16, 200), reg.status);
+    const env = (try std.json.parseFromSliceLeaky(std.json.Value, arena, reg.body, .{})).object;
+    const token = env.get("data").?.object.get("token").?.string;
+    try testing.expectEqual(@as(usize, 64), token.len);
+
+    // The trace shows no token.
+    const doc = app.handle(arena, .{ .method = .GET, .path = try std.fmt.allocPrint(arena, "/_agent/trace/{s}", .{env.get("trace").?.string}) }).body;
+    try testing.expect(std.mem.indexOf(u8, doc, token) == null);
+    try testing.expect(std.mem.indexOf(u8, doc, "call credential.issue") != null);
+    const record = app.handle(arena, .{ .method = .GET, .path = try std.fmt.allocPrint(arena, "/_agent/trace/{s}/replay", .{env.get("trace").?.string}) }).body;
+    try testing.expect(std.mem.indexOf(u8, record, token) == null);
+    try testing.expect(std.mem.indexOf(u8, record, "<credential>") != null);
+
+    // Notices: hello + online on join, then the broadcast; "inbox" went to ann only.
+    const got = all.take();
+    defer {
+        for (got) |m| testing.allocator.free(m);
+        testing.allocator.free(got);
+    }
+    try testing.expectEqualStrings("{\"type\":\"market\"}", got[got.len - 1]);
+    const got_b = bob.take();
+    defer {
+        for (got_b) |m| testing.allocator.free(m);
+        testing.allocator.free(got_b);
+    }
+    try testing.expectEqualStrings("{\"type\":\"market\"}", got_b[got_b.len - 1]);
+
+    // Required auth: 401 without a credential, and with an unknown one.
+    try testing.expectEqual(@as(u16, 401), app.handle(arena, .{ .method = .POST, .path = "/op/test.me", .body = "{}" }).status);
+    const bad: TestHeaders = .{ .pairs = &.{.{ "authorization", "Bearer nope" }} };
+    try testing.expectEqual(@as(u16, 401), app.handle(arena, .{ .method = .POST, .path = "/op/test.me", .body = "{}", .headers = bad.headers() }).status);
+
+    // With it, the op sees `_caller` and `_request`.
+    const good: TestHeaders = .{ .pairs = &.{.{ "authorization", try std.fmt.allocPrint(arena, "Bearer {s}", .{token}) }} };
+    const me = app.handle(arena, .{ .method = .POST, .path = "/op/test.me", .body = "{\"x\":1}", .headers = good.headers(), .caller = "203.0.113.4" });
+    try testing.expectEqual(@as(u16, 200), me.status);
+    const data = (try std.json.parseFromSliceLeaky(std.json.Value, arena, me.body, .{})).object.get("data").?.object;
+    try testing.expectEqualStrings("ann", data.get("_caller").?.string);
+    try testing.expectEqual(@as(i64, 1), data.get("x").?.integer);
+    const rq = data.get("_request").?.object;
+    try testing.expectEqualStrings("203.0.113.4", rq.get("client_ip").?.string);
+    try testing.expectEqual(@as(i64, 2), rq.get("online").?.integer);
+
+    // Optional auth: null caller without a credential; a client may not send `_caller`.
+    const anon = app.handle(arena, .{ .method = .POST, .path = "/op/test.maybe", .body = "{}" });
+    try testing.expect(std.mem.indexOf(u8, anon.body, "\"_caller\":null") != null);
+    try testing.expectEqual(@as(u16, 400), app.handle(arena, .{ .method = .POST, .path = "/op/test.maybe", .body = "{\"_caller\":\"ann\"}" }).status);
+
+    hub.leave(c1);
+    hub.leave(c2);
 }
