@@ -292,6 +292,15 @@ pub const Ctx = struct {
         try ctx.tx.delete(comptime tableOf(T), id);
     }
 
+    /// Report how far a job op got: `done` of `total` (null when unknown) units of
+    /// work, with a short `message` for the caller. Callers polling the job's URL, or
+    /// following its event stream, see it at once as the job document's `progress`
+    /// (contract 2.1). Outside a job run (plan mode, a test call, a replay) it does
+    /// nothing, so handlers call it unconditionally. Needs no effect.
+    pub fn progress(ctx: *Ctx, done: u64, total: ?u64, message: []const u8) void {
+        ctx.tx.progress(.{ .done = done, .total = total, .message = message });
+    }
+
     /// Call outside service `E` (declared with `bf.external`). Needs `.external`. In
     /// `.plan` mode nothing is called and `E.planned(request)` comes back; on trace
     /// replay, the recorded response. The call and its response are recorded in the
@@ -361,7 +370,7 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, comptime ops: anytype, options:
     if (info.public_url == null) info.public_url = std.fmt.bufPrint(&url_buf, "http://{s}:{d}", .{ options.address, options.port }) catch null;
     const docs = try contract.build(gpa, ops, info, &descs);
     defer contract.free(gpa, docs);
-    const app: host.App = .{ .io = io, .routes = &table, .store = &store, .docs = docs, .allowed_origins = options.allowed_origins, .auto_approve = options.auto_approve, .auto_approve_except = options.auto_approve_except, .cost_budget = options.cost_budget, .externals = options.externals };
+    const app: host.App = .{ .io = io, .routes = &table, .store = &store, .docs = docs, .allowed_origins = options.allowed_origins, .auto_approve = options.auto_approve, .auto_approve_except = options.auto_approve_except, .cost_budget = options.cost_budget, .caller_of = options.caller_of, .externals = options.externals };
     if (options.auto_approve) std.log.warn("AUTO-APPROVE is on: money/irreversible operations run without a human (conformance testing only)", .{});
     return host.Transport.serve(io, gpa, &app, options);
 }
@@ -377,7 +386,9 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, comptime ops: anytype, options:
 ///   This is how a human decides: it works on the app's database directly and is not
 ///   reachable over HTTP, so an agent cannot approve its own request.
 /// - `jobs [list [--all]]`: print queued and running (or all) job documents, one JSON
-///   per line. `jobs cancel ID` cancels a queued job. Jobs themselves run in `serve`.
+///   per line, from the database (a running job's `progress` is only served over HTTP,
+///   by the process running it). `jobs cancel ID` cancels a queued job. Jobs themselves
+///   run in `serve`.
 /// - `agents-md [--write FILE]`: print the generated AGENTS.md section, or splice it into
 ///   FILE between the `bifrost:begin`/`bifrost:end` markers (appending if absent).
 pub fn run(init: std.process.Init, comptime ops: anytype, options: host.ServeOptions) !void {
@@ -1522,5 +1533,9 @@ test "external: bf.externals dispatches by service name" {
     try expectEqualStrings("{\"charge_id\":\"ch_3_ext_0123\"}", try ext.call(ext.ctx, req));
     var other = req;
     other.service = "mail.send";
+    // The unknown service logs a warning by design; keep it out of the test output.
+    const level = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = level;
     try std.testing.expectError(error.UnknownService, ext.call(ext.ctx, other));
 }

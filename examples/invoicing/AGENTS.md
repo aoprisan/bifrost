@@ -42,11 +42,14 @@ Reference invoicing app for the agent contract: customers and draft invoices, am
   `approval_required`, and `<app> approvals [list | approve ID | reject ID]`
   decides. Test them with `Harness.approve` / `Harness.decide`.
 - Ops declared `.job = true` run in the background: callers get 202 `job_started`
-  with a `job` URL. Test them with `Harness.runJobs` and `Harness.job`;
+  with a `job` URL. A long job reports `ctx.progress(done, total, message)`, which
+  callers see in the job document. Test them with `Harness.runJobs` and `Harness.job`;
   `<app> jobs [list [--all] | cancel ID]` shows and cancels them.
 - `.cost = N` makes each call spend N units of the caller's budget
-  (`ServeOptions.cost_budget`, per peer IP address and window); callers get 429
-  `budget_exceeded` with `retry_after` once it is spent. Test with `Harness.cost_budget`.
+  (`ServeOptions.cost_budget`, per caller and window; the caller is the peer IP
+  address unless `ServeOptions.caller_of` says otherwise, e.g.
+  `bf.host.callers.credential`); callers get 429 `budget_exceeded` with
+  `retry_after` once it is spent. Test with `Harness.cost_budget`.
 - Output and record fields holding text from users or third parties are
   `bf.Untrusted([]const u8)`, sent as `{"untrusted": ...}`; set them with
   `bf.untrusted(text)` and read `.value`. Not allowed in `Input`

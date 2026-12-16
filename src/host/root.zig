@@ -67,8 +67,11 @@ pub const ServeOptions = struct {
     /// Browser origins allowed to call `/mcp` besides localhost ones (MCP requires
     /// Origin validation against DNS rebinding), e.g. "https://app.example.com".
     allowed_origins: []const []const u8 = &.{},
-    /// Cost units each caller (peer IP address) may spend per window; null: unlimited.
+    /// Cost units each caller may spend per window; null: unlimited.
     cost_budget: ?CostBudget = null,
+    /// Who a caller is for `cost_budget`; null: the peer's IP address. Set it behind a
+    /// reverse proxy or when callers authenticate (see `callers`).
+    caller_of: ?CallerFn = null,
     /// How operations reach outside services (`Tx.external`); null: they cannot.
     externals: ?Externals = null,
 };
@@ -126,10 +129,106 @@ pub const Request = struct {
     /// events, contract 2.1).
     event_stream: bool = false,
     /// Who is calling, for cost budgets (`App.cost_budget`): the transport sets the peer's
-    /// IP address. Calls without one share the budget of caller "-".
+    /// IP address, and `App.caller_of`, when set, replaces it. Calls without one share
+    /// the budget of caller "-".
     caller: ?[]const u8 = null,
+    /// The request's headers, for `App.caller_of`; null when the transport offers none.
+    headers: ?Headers = null,
 
     pub const Method = enum { GET, POST, other };
+};
+
+/// Header lookup a transport hands to `App.caller_of`: `get(ctx, name)` returns the
+/// value of header `name` (lowercase, e.g. "authorization"), or null.
+pub const Headers = struct {
+    ctx: *const anyopaque,
+    get: *const fn (ctx: *const anyopaque, name: []const u8) ?[]const u8,
+};
+
+/// What `App.caller_of` sees of one request.
+pub const CallerSource = struct {
+    /// For text the answer allocates; it lives as long as the request.
+    arena: std.mem.Allocator,
+    /// The peer's IP address without its port, as the transport saw it.
+    peer: ?[]const u8,
+    headers: ?Headers = null,
+
+    /// The value of header `name` (lowercase), trimmed; null when absent or empty.
+    pub fn header(s: CallerSource, name: []const u8) ?[]const u8 {
+        const h = s.headers orelse return null;
+        const v = std.mem.trim(u8, h.get(h.ctx, name) orelse return null, " \t");
+        return if (v.len == 0) null else v;
+    }
+};
+
+/// Decides who a request is for cost budgets (contract 3.1 leaves that to the server).
+/// The answer names the budget the call spends from; null puts the call in the shared
+/// budget "-". Ready-made ones are in `callers`.
+pub const CallerFn = *const fn (CallerSource) ?[]const u8;
+
+/// Ready-made `CallerFn`s for `ServeOptions.caller_of`. Each answer carries a prefix
+/// (`ip:`, `id:`, `cred:`) so one kind of identity cannot spend another's budget.
+pub const callers = struct {
+    /// The peer's IP address: the default when `caller_of` is null (then without the
+    /// `ip:` prefix). Wrong behind a reverse proxy, where every call has the proxy's
+    /// address; see `forwardedFor`.
+    pub fn peer(s: CallerSource) ?[]const u8 {
+        return prefixed(s.arena, "ip:", s.peer orelse return null);
+    }
+
+    /// The value of header `name` (lowercase, e.g. "x-agent-id"), or the peer address
+    /// when absent. Any client can send any value, so use it only behind a gateway that
+    /// authenticates callers and sets the header itself.
+    pub fn header(comptime name: []const u8) CallerFn {
+        return struct {
+            fn f(s: CallerSource) ?[]const u8 {
+                const v = s.header(name) orelse return peer(s);
+                return prefixed(s.arena, "id:", v);
+            }
+        }.f;
+    }
+
+    /// A hash of the `Authorization` header (16 hex digits of its SHA-256), or the peer
+    /// address when absent: each credential gets its own budget, and the credential
+    /// itself is never stored.
+    pub fn credential(s: CallerSource) ?[]const u8 {
+        const v = s.header("authorization") orelse return peer(s);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(v, &digest, .{});
+        const hex = std.fmt.bytesToHex(digest[0..8], .lower);
+        return prefixed(s.arena, "cred:", &hex);
+    }
+
+    /// Behind reverse proxies at the addresses in `trusted`: the client address from
+    /// `X-Forwarded-For`, read right to left past trusted entries. A request that did
+    /// not come from a trusted proxy is charged to its peer address, so clients cannot
+    /// pick a budget by sending the header themselves.
+    pub fn forwardedFor(comptime trusted: []const []const u8) CallerFn {
+        return struct {
+            fn isTrusted(addr: []const u8) bool {
+                for (trusted) |t| if (std.mem.eql(u8, t, addr)) return true;
+                return false;
+            }
+            fn f(s: CallerSource) ?[]const u8 {
+                const p = s.peer orelse return null;
+                if (!isTrusted(p)) return peer(s);
+                const xff = s.header("x-forwarded-for") orelse return peer(s);
+                var it = std.mem.splitBackwardsScalar(u8, xff, ',');
+                var last: ?[]const u8 = null;
+                while (it.next()) |raw| {
+                    const addr = std.mem.trim(u8, raw, " \t");
+                    if (addr.len == 0) continue;
+                    last = addr;
+                    if (!isTrusted(addr)) break;
+                }
+                return prefixed(s.arena, "ip:", last orelse p);
+            }
+        }.f;
+    }
+
+    fn prefixed(arena: std.mem.Allocator, prefix: []const u8, v: []const u8) ?[]const u8 {
+        return std.mem.concat(arena, u8, &.{ prefix, v }) catch null;
+    }
 };
 
 /// A transport-neutral HTTP response; `body` is JSON allocated from the request arena.
@@ -250,6 +349,8 @@ pub const App = struct {
     /// Cost budget per caller; null means calls are not limited (the envelope still
     /// reports the `units` of ops with a cost).
     cost_budget: ?CostBudget = null,
+    /// Who a caller is for `cost_budget` (`Request.caller` when null).
+    caller_of: ?CallerFn = null,
     /// Outside services reachable through `Tx.external`.
     externals: ?Externals = null,
 
@@ -257,7 +358,9 @@ pub const App = struct {
     pub fn handle(app: *const App, arena: std.mem.Allocator, req: Request) Response {
         var trace_buf: [trace_len]u8 = undefined;
         const trace = app.newTraceId(&trace_buf);
-        return app.route(arena, req, trace) catch |err| {
+        var who = req;
+        if (app.caller_of) |f| who.caller = f(.{ .arena = arena, .peer = req.caller, .headers = req.headers });
+        return app.route(arena, who, trace) catch |err| {
             var p = Problem.framework(500, "internal", "Internal error");
             p.detail = @errorName(err);
             p.retryable = true;
@@ -535,10 +638,14 @@ pub const App = struct {
         defer app.store.mutex.unlock(app.io);
         var j = (try store_mod.loadJob(app.store, arena, id)) orelse return true;
         if (!std.mem.eql(u8, j.status, "running")) return true;
+        // Listed while it runs, so GETs and event streams see it (and its progress)
+        // without waiting for the store lock this run holds.
+        app.store.running.start(app.io, j);
+        defer app.store.running.finish(app.io, id);
         const key: ?[]const u8 = if (j.idem_key.len > 0) j.idem_key else null;
         const body = if (j.commit_token) |token| try std.json.Stringify.valueAlloc(arena, .{ .commit_token = token }, .{}) else j.input;
         const started = std.Io.Clock.real.now(app.io).nanoseconds;
-        var rec: Recording = .{};
+        var rec: Recording = .{ .job_id = id };
         const res: Response = if (app.find(j.op)) |r| blk: {
             const out = if (j.commit_token != null)
                 app.commitLocked(arena, body, key, trace, r, &rec, true)
@@ -574,6 +681,7 @@ pub const App = struct {
 
     /// The job document served at `/_agent/jobs/{id}`, or null.
     pub fn job(app: *const App, arena: std.mem.Allocator, id: []const u8) !?[]const u8 {
+        if (try app.store.running.snapshot(app.io, arena, id)) |rj| return try runningJson(arena, rj);
         app.store.mutex.lockUncancelable(app.io);
         defer app.store.mutex.unlock(app.io);
         const j = (try store_mod.loadJob(app.store, arena, id)) orelse return null;
@@ -607,27 +715,32 @@ pub const App = struct {
     }
 
     /// Send job `id` as server-sent events until it ends (contract 2.1): one event per
-    /// status change, named after the status, whose `data` is the job document, then
-    /// return. Returns at once for an unknown job. `sink.send(bytes)` writes one event;
-    /// `gpa` backs the scratch memory of each look at the job.
+    /// change (of status, or of a running job's progress), named after the status, whose
+    /// `data` is the job document, then return. Returns at once for an unknown job.
+    /// `sink.send(bytes)` writes one event; `gpa` backs the scratch memory of each look.
     pub fn streamJob(app: *const App, gpa: std.mem.Allocator, id: []const u8, sink: anytype) !void {
-        var last_buf: [16]u8 = undefined;
-        var last: []const u8 = "";
+        var last: std.ArrayList(u8) = .empty;
+        defer last.deinit(gpa);
         while (true) {
             var state: std.heap.ArenaAllocator = .init(gpa);
             defer state.deinit();
             const arena = state.allocator();
-            const j = blk: {
+            const status: []const u8, const doc: []const u8 = if (try app.store.running.snapshot(app.io, arena, id)) |rj|
+                .{ "running", try runningJson(arena, rj) }
+            else blk: {
                 app.store.mutex.lockUncancelable(app.io);
                 defer app.store.mutex.unlock(app.io);
-                break :blk try store_mod.loadJob(app.store, arena, id);
-            } orelse return;
-            if (!std.mem.eql(u8, j.status, last)) {
-                try sink.send(try std.fmt.allocPrint(arena, "event: {s}\ndata: {s}\n\n", .{ j.status, try jobJson(arena, j) }));
-                @memcpy(last_buf[0..j.status.len], j.status);
-                last = last_buf[0..j.status.len];
+                const j = (try store_mod.loadJob(app.store, arena, id)) orelse return;
+                break :blk .{ j.status, try jobJson(arena, j) };
+            };
+            // `updated_at` moves with each progress report, so the document says when
+            // something changed.
+            if (!std.mem.eql(u8, doc, last.items)) {
+                try sink.send(try std.fmt.allocPrint(arena, "event: {s}\ndata: {s}\n\n", .{ status, doc }));
+                last.clearRetainingCapacity();
+                try last.appendSlice(gpa, doc);
             }
-            if (jobEnded(j.status)) return;
+            if (jobEnded(status)) return;
             try app.io.sleep(.fromNanoseconds(job_poll_ns), .awake);
         }
     }
@@ -691,6 +804,9 @@ pub const App = struct {
         plan_reads: []const store_mod.Read = &.{},
         /// Outside calls the handler made, with their responses (replay hands them back).
         externals: []const store_mod.ExternalCall = &.{},
+        /// Set by the caller before a job's run: the job the handler's `Tx.progress`
+        /// reports to. An input, kept when the rest is filled in.
+        job_id: ?[]const u8 = null,
     };
 
     /// `run` without the lock and the trace. `id_seed` overrides the seed for new
@@ -720,11 +836,12 @@ pub const App = struct {
             .externals = app.externals,
             .io = app.io,
             .recorded_externals = recorded_externals,
+            .job_id = rec.job_id,
         };
         const now: i64 = now_ns orelse @intCast(std.Io.Clock.real.now(app.io).nanoseconds);
         const call: Call = .{ .arena = arena, .mode = mode, .body = body, .idempotency_key = key, .now_ns = now, .tx = &tx };
         const outcome = r.call(&call);
-        rec.* = .{ .id_seed = tx.id_seed, .now_ns = now, .reads = tx.observed.items, .executed = true, .externals = tx.calls.items };
+        rec.* = .{ .id_seed = tx.id_seed, .now_ns = now, .reads = tx.observed.items, .executed = true, .externals = tx.calls.items, .job_id = rec.job_id };
         const data, const next_cursor = switch (outcome) {
             .err => |p| return problemResponse(arena, trace, p),
             .ok => |ok| .{ ok.data, ok.next_cursor },
@@ -1484,6 +1601,33 @@ fn jobJson(arena: std.mem.Allocator, j: store_mod.Job) ![]const u8 {
     return aw.written();
 }
 
+/// The document of a job being run, from `Store.running`, with its progress if any.
+fn runningJson(arena: std.mem.Allocator, j: store_mod.RunningJob) ![]const u8 {
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    const w = &aw.writer;
+    try w.writeAll("{\"id\":");
+    try std.json.Stringify.value(j.id, .{}, w);
+    try w.writeAll(",\"op\":");
+    try std.json.Stringify.value(j.op, .{}, w);
+    try w.writeAll(",\"status\":\"running\",\"created_at\":");
+    try std.json.Stringify.value(try rfc3339(arena, j.created_ns), .{}, w);
+    try w.writeAll(",\"updated_at\":");
+    try std.json.Stringify.value(try rfc3339(arena, j.updated_ns), .{}, w);
+    try w.writeAll(",\"trace\":");
+    try std.json.Stringify.value(j.trace, .{}, w);
+    if (j.progress) |p| {
+        try w.print(",\"progress\":{{\"done\":{d}", .{p.done});
+        if (p.total) |t| try w.print(",\"total\":{d}", .{t});
+        if (p.message.len > 0) {
+            try w.writeAll(",\"message\":");
+            try std.json.Stringify.value(p.message, .{}, w);
+        }
+        try w.writeAll("}");
+    }
+    try w.writeAll("}");
+    return aw.written();
+}
+
 /// The approval document (contract schema approval.schema.json).
 fn approvalJson(arena: std.mem.Allocator, a: store_mod.Approval, now: i64) ![]const u8 {
     var aw: std.Io.Writer.Allocating = .init(arena);
@@ -2041,6 +2185,86 @@ test "jobs: a gated job op starts its job once approved" {
     try testing.expectEqual(@as(u16, 200), done.status);
 }
 
+/// The progress test's view of its own job, taken from inside the handler mid-run.
+const progress_probe = struct {
+    var app: ?*const App = null;
+    var job_id: []const u8 = "";
+    var seen: [512]u8 = undefined;
+    var seen_len: usize = 0;
+    var events: [2048]u8 = undefined;
+    var events_len: usize = 0;
+
+    fn call(c: *const Call) Outcome {
+        if (c.validate_only) return .{ .ok = .{ .data = "null" } };
+        c.tx.progress(.{ .done = 1, .total = 4, .message = "first of four" });
+        c.tx.progress(.{ .done = 2, .total = 4, .message = "halfway" });
+        // What a GET of the job answers right now, while this run holds the store lock.
+        var buf: [4096]u8 = undefined;
+        var fba: std.heap.FixedBufferAllocator = .init(&buf);
+        if (app) |a| if (a.job(fba.allocator(), job_id) catch null) |doc| {
+            @memcpy(seen[0..doc.len], doc);
+            seen_len = doc.len;
+        };
+        return .{ .ok = .{ .data = "{\"counted\":4}" } };
+    }
+};
+
+test "jobs: progress is visible while the job runs, and gone once it ends" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try Store.open(":memory:");
+    defer store.close();
+    const routes = [_]Route{.{ .name = "test.slow", .call = progress_probe.call, .idempotency_key_required = true, .job = true }};
+    const app: App = .{ .io = testing.io, .routes = &routes, .store = &store };
+    progress_probe.app = &app;
+
+    const started = app.handle(arena, .{ .method = .POST, .path = "/op/test.slow", .body = "{}", .idempotency_key = "p" });
+    try testing.expectEqual(@as(u16, 202), started.status);
+    const env = (try std.json.parseFromSliceLeaky(std.json.Value, arena, started.body, .{})).object;
+    const url = env.get("job").?.string;
+    progress_probe.job_id = url["/_agent/jobs/".len..];
+
+    try testing.expectEqual(@as(usize, 1), try app.runJobs(testing.allocator));
+    const mid = (try std.json.parseFromSliceLeaky(std.json.Value, arena, progress_probe.seen[0..progress_probe.seen_len], .{})).object;
+    try testing.expectEqualStrings("running", mid.get("status").?.string);
+    const p = mid.get("progress").?.object;
+    try testing.expectEqual(@as(i64, 2), p.get("done").?.integer);
+    try testing.expectEqual(@as(i64, 4), p.get("total").?.integer);
+    try testing.expectEqualStrings("halfway", p.get("message").?.string);
+
+    // Once it ended the store answers, without progress.
+    const done = (try std.json.parseFromSliceLeaky(std.json.Value, arena, (try app.job(arena, progress_probe.job_id)).?, .{})).object;
+    try testing.expectEqualStrings("succeeded", done.get("status").?.string);
+    try testing.expect(done.get("progress") == null);
+
+    // Outside a job run, progress reports go nowhere.
+    var tx: Tx = .{ .store = &store, .arena = arena, .mode = .live, .op = "x", .id_seed = "s", .io = testing.io };
+    tx.progress(.{ .done = 1 });
+}
+
+test "Running: start, report, snapshot, finish; long messages are cut" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var r: store_mod.Running = .{};
+    const j: store_mod.Job = .{ .id = "job_1", .op = "a.b", .idem_key = "", .input = "{}", .input_hash = "", .status = "running", .created_ns = 1, .updated_ns = 2, .trace = "tr_1" };
+    try testing.expect((try r.snapshot(testing.io, arena, "job_1")) == null);
+    r.start(testing.io, j);
+    const plain = (try r.snapshot(testing.io, arena, "job_1")).?;
+    try testing.expect(plain.progress == null);
+    try testing.expectEqualStrings("a.b", plain.op);
+    r.report(testing.io, "job_1", 9, .{ .done = 3, .message = &@as([300]u8, @splat('x')) });
+    const reported = (try r.snapshot(testing.io, arena, "job_1")).?;
+    try testing.expectEqual(@as(i64, 9), reported.updated_ns);
+    try testing.expectEqual(@as(u64, 3), reported.progress.?.done);
+    try testing.expect(reported.progress.?.total == null);
+    try testing.expectEqual(@as(usize, 256), reported.progress.?.message.len);
+    r.report(testing.io, "job_2", 9, .{ .done = 1 });
+    r.finish(testing.io, "job_1");
+    try testing.expect((try r.snapshot(testing.io, arena, "job_1")) == null);
+}
+
 test "auto_approve runs gated ops at once, except those in auto_approve_except" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -2077,6 +2301,94 @@ fn budgetCall(app: *const App, arena: std.mem.Allocator, req: Request) !struct {
 fn costOf(env: std.json.ObjectMap) ![2]?i64 {
     const c = (env.get("cost") orelse return error.NoCost).object;
     return .{ c.get("units").?.integer, if (c.get("remaining")) |r| r.integer else null };
+}
+
+/// Headers for tests: a list of lowercase name/value pairs.
+const TestHeaders = struct {
+    pairs: []const [2][]const u8,
+    fn get(ctx: *const anyopaque, name: []const u8) ?[]const u8 {
+        const h: *const TestHeaders = @ptrCast(@alignCast(ctx));
+        for (h.pairs) |p| if (std.mem.eql(u8, p[0], name)) return p[1];
+        return null;
+    }
+    fn headers(h: *const TestHeaders) Headers {
+        return .{ .ctx = h, .get = get };
+    }
+};
+
+test "callers: peer, header, credential and forwardedFor" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const none: TestHeaders = .{ .pairs = &.{} };
+    const bare: CallerSource = .{ .arena = arena, .peer = "10.0.0.1", .headers = none.headers() };
+
+    try testing.expectEqualStrings("ip:10.0.0.1", callers.peer(bare).?);
+    try testing.expect(callers.peer(.{ .arena = arena, .peer = null }) == null);
+
+    const by_id = callers.header("x-agent-id");
+    const with_id: TestHeaders = .{ .pairs = &.{.{ "x-agent-id", " agent-7 " }} };
+    try testing.expectEqualStrings("id:agent-7", by_id(.{ .arena = arena, .peer = "10.0.0.1", .headers = with_id.headers() }).?);
+    try testing.expectEqualStrings("ip:10.0.0.1", by_id(bare).?);
+
+    const tok_a: TestHeaders = .{ .pairs = &.{.{ "authorization", "Bearer a" }} };
+    const tok_b: TestHeaders = .{ .pairs = &.{.{ "authorization", "Bearer b" }} };
+    const ca = callers.credential(.{ .arena = arena, .peer = "10.0.0.1", .headers = tok_a.headers() }).?;
+    const cb = callers.credential(.{ .arena = arena, .peer = "10.0.0.1", .headers = tok_b.headers() }).?;
+    try testing.expect(std.mem.startsWith(u8, ca, "cred:") and ca.len == "cred:".len + 16);
+    try testing.expect(!std.mem.eql(u8, ca, cb));
+    try testing.expect(std.mem.indexOf(u8, ca, "Bearer") == null);
+    try testing.expectEqualStrings(ca, callers.credential(.{ .arena = arena, .peer = "10.9.9.9", .headers = tok_a.headers() }).?);
+    try testing.expectEqualStrings("ip:10.0.0.1", callers.credential(bare).?);
+
+    const xff = callers.forwardedFor(&.{ "10.0.0.1", "10.0.0.2" });
+    const chain: TestHeaders = .{ .pairs = &.{.{ "x-forwarded-for", "6.6.6.6, 203.0.113.9, 10.0.0.2" }} };
+    // From a trusted proxy: the rightmost untrusted address, not the spoofable leftmost.
+    try testing.expectEqualStrings("ip:203.0.113.9", xff(.{ .arena = arena, .peer = "10.0.0.1", .headers = chain.headers() }).?);
+    // From anyone else the header is ignored.
+    try testing.expectEqualStrings("ip:198.51.100.4", xff(.{ .arena = arena, .peer = "198.51.100.4", .headers = chain.headers() }).?);
+    // A trusted proxy without the header, or with only trusted entries.
+    try testing.expectEqualStrings("ip:10.0.0.1", xff(bare).?);
+    const only: TestHeaders = .{ .pairs = &.{.{ "x-forwarded-for", "10.0.0.2" }} };
+    try testing.expectEqualStrings("ip:10.0.0.2", xff(.{ .arena = arena, .peer = "10.0.0.1", .headers = only.headers() }).?);
+}
+
+test "budgets: App.caller_of decides whose budget a call spends, for /op and /mcp" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try Store.open(":memory:");
+    defer store.close();
+    var sim: Sim = .init(1);
+    const app: App = .{
+        .io = sim.io(),
+        .routes = &budget_routes,
+        .store = &store,
+        .cost_budget = .{ .units = 4 },
+        .caller_of = callers.header("x-agent-id"),
+    };
+    const agent_a: TestHeaders = .{ .pairs = &.{.{ "x-agent-id", "a" }} };
+    const agent_b: TestHeaders = .{ .pairs = &.{.{ "x-agent-id", "b" }} };
+    // Same address, different agents: separate budgets.
+    const req_a: Request = .{ .method = .POST, .path = "/op/test.priced", .body = "{}", .caller = "10.0.0.1", .headers = agent_a.headers() };
+    const req_b: Request = .{ .method = .POST, .path = "/op/test.priced", .body = "{}", .caller = "10.0.0.1", .headers = agent_b.headers() };
+    _, const a1 = try budgetCall(&app, arena, req_a);
+    try testing.expectEqual([2]?i64{ 2, 2 }, try costOf(a1));
+    _, const b1 = try budgetCall(&app, arena, req_b);
+    try testing.expectEqual([2]?i64{ 2, 2 }, try costOf(b1));
+    _, const a2 = try budgetCall(&app, arena, req_a);
+    try testing.expectEqual([2]?i64{ 2, 0 }, try costOf(a2));
+    const refused, _ = try budgetCall(&app, arena, req_a);
+    try testing.expectEqual(@as(u16, 429), refused.status);
+
+    // MCP tools/call spends from the same budget as /op.
+    const call_body =
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"test_priced","arguments":{}}}
+    ;
+    const called = app.handle(arena, .{ .method = .POST, .path = "/mcp", .headers = agent_b.headers(), .caller = "10.0.0.1", .body = call_body });
+    try testing.expect(std.mem.indexOf(u8, called.body, "\"isError\":false") != null);
+    const b_after, _ = try budgetCall(&app, arena, req_b);
+    try testing.expectEqual(@as(u16, 429), b_after.status);
 }
 
 test "budgets: cost in the envelope, 429 budget_exceeded, per caller, per window" {

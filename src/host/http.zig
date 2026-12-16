@@ -72,9 +72,16 @@ fn toHost(req: *httpz.Request) host.Request {
         .idempotency_key = req.header("idempotency-key"),
         .origin = req.header("origin"),
         .caller = callerOf(req.arena, req.address),
+        .headers = .{ .ctx = req, .get = headerOf },
         .event_stream = if (req.header("accept")) |a| std.mem.indexOf(u8, a, "text/event-stream") != null else false,
         .budget = if (req.header("x-agent-budget")) |b| std.fmt.parseInt(usize, std.mem.trim(u8, b, " "), 10) catch null else null,
     };
+}
+
+/// `host.Headers.get` over an http.zig request (names are lowercase there too).
+fn headerOf(ctx: *const anyopaque, name: []const u8) ?[]const u8 {
+    const req: *httpz.Request = @ptrCast(@alignCast(@constCast(ctx)));
+    return req.header(name);
 }
 
 /// The peer's IP address without its port: who a cost budget charges.
@@ -118,4 +125,43 @@ test "adapter maps an http.zig request through App.handle" {
     const v = try ht.getJson();
     try testing.expect(v.object.get("ok").?.bool);
     try testing.expectEqualStrings("k1", v.object.get("data").?.string);
+}
+
+test "adapter hands the request's headers to App.caller_of" {
+    const testing = std.testing;
+    const routes = [_]host.Route{.{ .name = "test.priced", .cost = 1, .call = struct {
+        fn call(_: *const host.Call) host.Outcome {
+            return .{ .ok = .{ .data = "null" } };
+        }
+    }.call }};
+    var store = try host.Store.open(":memory:");
+    defer store.close();
+    const app: host.App = .{
+        .io = testing.io,
+        .routes = &routes,
+        .store = &store,
+        .cost_budget = .{ .units = 1 },
+        .caller_of = host.callers.header("x-agent-id"),
+    };
+    var adapter: Adapter = .{ .app = &app, .gpa = testing.allocator };
+
+    // Each agent gets its own one-unit budget, whatever the address.
+    for ([_][]const u8{ "a", "b" }) |agent| {
+        var ht = httpz.testing.init(.{});
+        defer ht.deinit();
+        ht.req.method = .POST;
+        ht.url("/op/test.priced");
+        ht.header("x-agent-id", agent);
+        ht.body("{}");
+        adapter.handle(ht.req, ht.res);
+        try ht.expectStatus(200);
+    }
+    var again = httpz.testing.init(.{});
+    defer again.deinit();
+    again.req.method = .POST;
+    again.url("/op/test.priced");
+    again.header("x-agent-id", "a");
+    again.body("{}");
+    adapter.handle(again.req, again.res);
+    try again.expectStatus(429);
 }

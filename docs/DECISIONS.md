@@ -3,6 +3,29 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-16: Job progress (contract 2.1, optional `progress`): `ctx.progress(done,
+  total, message)` / `Tx.progress`. A job's run holds the store lock from start to end,
+  so progress cannot go through SQLite: GETs and event streams would wait for the run.
+  Running jobs are listed on `Store.running`, a fixed-size board with its own lock
+  (16 jobs; id, op and trace that fit its buffers; messages cut at 256 bytes), and
+  `App.job` / `App.streamJob` read a running job from it. Side effect: polling or
+  streaming a running job no longer stalls until it ends. Progress is not stored, so a
+  finished job's document has none, and a stream sends one `running` event per
+  report. `<app> jobs list` runs in its own process on its own connection and does not
+  wait either (in WAL mode a reader never waits for another connection's write
+  transaction; it sees the last committed state, where the job is already `running`),
+  but it cannot show progress, which lives in the server's memory.
+- 2026-12-16: Who a caller is for cost budgets is the server's choice (contract 3.1), so
+  it is a hook: `ServeOptions.caller_of` / `App.caller_of`, a `CallerFn` that sees the
+  peer address and the request headers (`Request.headers`, filled by the transport)
+  and names the budget to spend. `App.handle` resolves it once, so `/op` and `/mcp`
+  agree. Null keeps the peer IP. Ready-made: `host.callers.peer`, `.header(name)`
+  (only behind an authenticating gateway: clients can send any value),
+  `.credential` (16 hex digits of the SHA-256 of `Authorization`, so no secret is
+  stored in the `budgets` table) and `.forwardedFor(trusted)` (the rightmost
+  untrusted `X-Forwarded-For` entry, and only when the peer is a trusted proxy). Their
+  answers carry `ip:`/`id:`/`cred:` prefixes so an identity of one kind cannot spend
+  another kind's budget; the default (no hook) stays the bare address, as before.
 - 2026-12-16: bifrost v0.3.0 was first tagged on e716b97, with version strings at 0.2.0
   and the conformance pin on the contract PR head f0e0f46. Nobody had fetched it, so the
   tag moves to the commit that sets version 0.3.0 and pins the contract's v0.3.0 tag
@@ -53,8 +76,7 @@ here, newest first, one short entry each: date, decision, why.
   renews, so:
   - **Who:** the caller is the peer's IP address (`Request.caller`, set by the
     transport), shared by HTTP and MCP. The contract has no caller identity, and an
-    address needs no auth. Behind a proxy all calls share one budget until there is an
-    identity to use; galdr or another transport can set `caller` differently.
+    address needs no auth. `ServeOptions.caller_of` (below, added later) changes it.
   - **Window:** fixed, starting at the caller's first charged call. A call that costs
     more than what is left answers 429 `budget_exceeded`, `retryable`, with
     `retry_after` = seconds until the window ends; the refusal itself is free.
