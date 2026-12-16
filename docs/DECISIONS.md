@@ -3,6 +3,16 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-16: Traces follow the pinned agent-contract (7b3e004) trace schema.
+  `GET /_agent/trace/{id}` serves `{id, op, mode (call|plan|commit), input, reads
+  [{target, key, version}], decision {outcome, status, code?}, effects, started_at,
+  duration_ms}`; the earlier document, which replay needs (records read, id seed), moves
+  to `GET /_agent/trace/{id}/replay` unchanged. A list read becomes one read per record
+  returned (`key` "*", version null, when none). A commit's trace shows the planned
+  input and the plan's reads. Refusals of an `/op` request before the handler runs (404
+  unknown_op, 405, 428, bad mode) are traced too, so every trace id resolves. An
+  idempotent replay returns the stored envelope under its own new trace id, traced with
+  outcome `replayed` and no effects (contract section 6).
 - 2026-12-15: `minimum_zig_version` lowered to 0.17.0, and CI runs on both 0.17.0 and
   0.17.1. galdr follows roc-platform-template-zig, which pins 0.17.0; bifrost builds and
   its tests pass unchanged there, so 0.17.1 was a stricter floor than needed.
