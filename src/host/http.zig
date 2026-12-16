@@ -5,14 +5,16 @@ const std = @import("std");
 const httpz = @import("httpz");
 const host = @import("root.zig");
 
-/// Listen on `options.address:options.port` and answer every request with `app.handle`.
-/// Blocks until the server stops.
+/// Listen on `options.address:options.port` and answer every request with `app.handle`,
+/// while a worker runs queued jobs (`App.runJobs`). Blocks until the server stops.
 pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const host.App, options: host.ServeOptions) !void {
     const ip = std.Io.net.IpAddress.parse(options.address, options.port) catch {
         std.log.err("bifrost: invalid listen address \"{s}\"", .{options.address});
         return error.InvalidAddress;
     };
-    var adapter: Adapter = .{ .app = app };
+    var worker = try io.concurrent(runJobs, .{ io, gpa, app });
+    defer worker.cancel(io);
+    var adapter: Adapter = .{ .app = app, .gpa = gpa };
     var server = try httpz.Server(*Adapter).init(io, gpa, .{ .address = .{ .ip = ip } }, &adapter);
     defer server.deinit();
     defer server.stop();
@@ -20,13 +22,36 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const host.App, options: 
     try server.listen();
 }
 
+/// The job worker: run queued jobs, then wait `job_poll_ns`, until cancelled.
+fn runJobs(io: std.Io, gpa: std.mem.Allocator, app: *const host.App) void {
+    while (true) {
+        _ = app.runJobs(gpa) catch |err| std.log.err("bifrost: running jobs failed: {s}", .{@errorName(err)});
+        io.sleep(.fromNanoseconds(host.job_poll_ns), .awake) catch return;
+    }
+}
+
 /// http.zig handler that takes over dispatch (no httpz routing) and defers to `App`.
 const Adapter = struct {
     app: *const host.App,
+    gpa: std.mem.Allocator,
 
     pub fn handle(self: *Adapter, req: *httpz.Request, res: *httpz.Response) void {
         const out = self.app.handle(req.arena, toHost(req));
         res.status = out.status;
+        if (out.job_stream) |id| {
+            // Server-sent events, one chunk per job status change, until the job ends.
+            res.header("Content-Type", "text/event-stream");
+            res.header("Cache-Control", "no-cache");
+            const Sink = struct {
+                res: *httpz.Response,
+                pub fn send(sink: @This(), bytes: []const u8) !void {
+                    try sink.res.chunk(bytes);
+                }
+            };
+            self.app.streamJob(self.gpa, id, Sink{ .res = res }) catch |err|
+                std.log.debug("bifrost: job event stream ended: {s}", .{@errorName(err)});
+            return;
+        }
         res.header("Content-Type", out.content_type);
         if (out.replayed) res.header("Idempotent-Replayed", "true");
         if (out.mcp_session) |sid| res.header("Mcp-Session-Id", sid);
@@ -46,6 +71,7 @@ fn toHost(req: *httpz.Request) host.Request {
         .body = req.body() orelse "",
         .idempotency_key = req.header("idempotency-key"),
         .origin = req.header("origin"),
+        .event_stream = if (req.header("accept")) |a| std.mem.indexOf(u8, a, "text/event-stream") != null else false,
         .budget = if (req.header("x-agent-budget")) |b| std.fmt.parseInt(usize, std.mem.trim(u8, b, " "), 10) catch null else null,
     };
 }
@@ -60,7 +86,7 @@ test "adapter maps an http.zig request through App.handle" {
     var store = try host.Store.open(":memory:");
     defer store.close();
     const app: host.App = .{ .io = testing.io, .routes = &routes, .store = &store };
-    var adapter: Adapter = .{ .app = &app };
+    var adapter: Adapter = .{ .app = &app, .gpa = testing.allocator };
 
     var ht = httpz.testing.init(.{});
     defer ht.deinit();

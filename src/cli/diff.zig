@@ -4,7 +4,9 @@
 //! Breaking: an op removed; input gains a required field, loses a field, a field
 //! becomes required, accepts fewer enum values or stops accepting null; output loses
 //! a field, a field stops being required, gains enum values or may now be null; any
-//! type change; new effect kinds; idempotency `none` → `key_required`.
+//! type change; new effect kinds; idempotency `none` → `key_required`; an op that
+//! becomes a job or stops being one (callers get 202 `job_started` instead of the
+//! result, or the reverse).
 //! A breaking change to an op is acknowledged when the new descriptor's `breaking`
 //! text is set and differs from the old one. Removals have no declaration left to
 //! carry that text, so they are acknowledged with `--allow-removal`.
@@ -85,6 +87,10 @@ fn compareOp(c: Ctx, o: std.json.ObjectMap, n: std.json.ObjectMap) !void {
     const ni = n.get("idempotency").?.string;
     if (!std.mem.eql(u8, oi, ni))
         try c.add("/idempotency", if (std.mem.eql(u8, ni, "key_required")) "idempotency_key_now_required" else "idempotency_relaxed", std.mem.eql(u8, ni, "key_required"));
+
+    const oj = if (o.get("job")) |v| v == .bool and v.bool else false;
+    const nj = if (n.get("job")) |v| v == .bool and v.bool else false;
+    if (oj != nj) try c.add("/job", if (nj) "now_a_job" else "no_longer_a_job", true);
 
     const oerr = o.get("errors").?.array.items;
     const nerr = n.get("errors").?.array.items;
@@ -179,6 +185,8 @@ fn compareSchema(c: Ctx, path: []const u8, old: Value, new: Value, dir: Dir) any
             try c.add(try ptr(c.arena, path, e.string), "enum_value_added", dir == .output);
     };
 
+    try compareBounds(c, path, os.schema, ns.schema, dir);
+
     if (std.mem.eql(u8, ot, "array")) {
         if (os.schema.get("items")) |oi| if (ns.schema.get("items")) |ni|
             try compareSchema(c, try std.mem.concat(c.arena, u8, &.{ path, "/items" }), oi, ni, dir);
@@ -215,6 +223,36 @@ fn compareSchema(c: Ctx, path: []const u8, old: Value, new: Value, dir: Dir) any
     }
 }
 
+/// JSON Schema bounds: a lower bound (`min*`) rising, or an upper bound (`max*`) falling
+/// or appearing, narrows what is allowed ("bound_tightened"); the reverse widens it
+/// ("bound_loosened"). Narrower input breaks callers; wider output breaks readers.
+fn compareBounds(c: Ctx, path: []const u8, o: std.json.ObjectMap, n: std.json.ObjectMap, dir: Dir) !void {
+    const lower = [_][]const u8{ "minLength", "minimum", "minItems" };
+    const upper = [_][]const u8{ "maxLength", "maximum", "maxItems" };
+    inline for (.{ lower, upper }, 0..) |keys, kind| {
+        for (keys) |k| {
+            const ov = number(o.get(k));
+            const nv = number(n.get(k));
+            if (ov == null and nv == null) continue;
+            const tightened: ?bool = if (ov) |a| (if (nv) |b|
+                (if (a == b) null else if (kind == 0) b > a else b < a)
+            else
+                false) else true;
+            const t = tightened orelse continue;
+            const p = try std.mem.concat(c.arena, u8, &.{ path, "/", k });
+            try c.add(p, if (t) "bound_tightened" else "bound_loosened", if (dir == .input) t else !t);
+        }
+    }
+}
+
+fn number(v: ?Value) ?f64 {
+    return switch (v orelse return null) {
+        .integer => |i| @floatFromInt(i),
+        .float => |f| f,
+        else => null,
+    };
+}
+
 fn sameJson(arena: std.mem.Allocator, a: Value, b: Value) !bool {
     const sa = try std.json.Stringify.valueAlloc(arena, a, .{});
     const sb = try std.json.Stringify.valueAlloc(arena, b, .{});
@@ -244,6 +282,29 @@ fn has(changes: []const Change, path: []const u8, change: []const u8, breaking: 
         if (std.mem.eql(u8, ch.path, path) and std.mem.eql(u8, ch.change, change) and ch.breaking == breaking) return true;
     }
     return false;
+}
+
+test "tighter input bounds and looser output bounds are breaking" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const old_in =
+        \\{"type":"object","properties":{"q":{"type":"string","minLength":1,"maxLength":200},"n":{"type":"integer","maximum":50}},"required":["q"],"additionalProperties":false}
+    ;
+    const new_in =
+        \\{"type":"object","properties":{"q":{"type":"string","minLength":2,"maxLength":300},"n":{"type":"integer","maximum":50,"minimum":1}},"required":["q"],"additionalProperties":false}
+    ;
+    const old_out =
+        \\{"type":"object","properties":{"items":{"type":"array","maxItems":10,"items":{"type":"string"}}},"required":["items"],"additionalProperties":false}
+    ;
+    const new_out =
+        \\{"type":"object","properties":{"items":{"type":"array","items":{"type":"string"}}},"required":["items"],"additionalProperties":false}
+    ;
+    const ch = try diff(a.allocator(), doc(op(base_meta, old_in, old_out)), doc(op(base_meta, new_in, new_out)), .{});
+    try testing.expect(has(ch, "/input_schema/properties/q/minLength", "bound_tightened", true));
+    try testing.expect(has(ch, "/input_schema/properties/q/maxLength", "bound_loosened", false));
+    try testing.expect(has(ch, "/input_schema/properties/n/minimum", "bound_tightened", true));
+    try testing.expect(has(ch, "/output_schema/properties/items/maxItems", "bound_loosened", true));
+    try testing.expectEqual(@as(usize, 4), ch.len);
 }
 
 test "identical contracts have no changes" {
@@ -291,6 +352,15 @@ test "output changes, effects, idempotency, ops added and removed" {
 
     const allowed = try diff(a.allocator(), old, new, .{ .allow_removal = true });
     for (allowed) |x| if (std.mem.eql(u8, x.change, "op_removed")) try testing.expect(x.acknowledged);
+}
+
+test "an op becoming a job is breaking" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const old = doc(op(base_meta, obj_in, obj_out));
+    const new = doc(op(base_meta ++ "\"job\":true,", obj_in, obj_out));
+    try testing.expect(has(try diff(a.allocator(), old, new, .{}), "/job", "now_a_job", true));
+    try testing.expect(has(try diff(a.allocator(), new, old, .{}), "/job", "no_longer_a_job", true));
 }
 
 test "breaking text acknowledges an op's breaking changes once" {

@@ -188,6 +188,42 @@ pub fn Harness(comptime ops: anytype) type {
             }
         }
 
+        /// Decide the approval a 202 `approval_required` reply points to, as a human
+        /// would with `<app> approvals approve|reject`. Returns the approval document;
+        /// once approved, its `response` is the call's envelope.
+        pub fn decide(h: *Self, waiting: Reply, yes: bool, reason: ?[]const u8) !Reply {
+            const url = (waiting.envelope.get("approval") orelse return error.NoApproval).string;
+            const id = url[std.mem.lastIndexOfScalar(u8, url, '/').? + 1 ..];
+            const app: host.App = .{ .io = h.io(), .routes = &table, .store = &h.store };
+            const doc = try app.decide(h.arena(), id, yes, reason);
+            const v = try std.json.parseFromSliceLeaky(std.json.Value, h.arena(), doc, .{});
+            return .{ .status = 200, .body = doc, .envelope = v.object, .replayed = false };
+        }
+
+        /// `decide(waiting, true, null)`. Retry the call with the same Idempotency-Key to
+        /// get its result with the real HTTP status, as an agent would.
+        pub fn approve(h: *Self, waiting: Reply) !Reply {
+            return h.decide(waiting, true, null);
+        }
+
+        /// Run every queued job now, as the server's worker would, and return how many
+        /// ran. Jobs never run on their own in a Harness, so a test sees `queued` until
+        /// it calls this.
+        pub fn runJobs(h: *Self) !usize {
+            const app: host.App = .{ .io = h.io(), .routes = &table, .store = &h.store };
+            return app.runJobs(h.arena_state.child_allocator);
+        }
+
+        /// The job document a 202 `job_started` reply points to (`GET /_agent/jobs/{id}`):
+        /// `status`, and once it is `succeeded` or `failed`, `response`, the envelope the
+        /// call would have returned.
+        pub fn job(h: *Self, started: Reply) !Reply {
+            const url = (started.envelope.get("job") orelse return error.NoJob).string;
+            const doc = try h.get(url);
+            if (doc.status != 200) return error.NoJob;
+            return doc;
+        }
+
         /// `GET path` (discovery documents and traces).
         pub fn get(h: *Self, path: []const u8) !Reply {
             return h.request(.GET, path, "", "", null);

@@ -34,6 +34,9 @@ Reference invoicing app for the agent contract: customers and draft invoices, am
 - Ops with `.money` or `.irreversible` effects wait for a human: callers get 202
   `approval_required`, and `<app> approvals [list | approve ID | reject ID]`
   decides. Test them with `Harness.approve` / `Harness.decide`.
+- Ops declared `.job = true` run in the background: callers get 202 `job_started`
+  with a `job` URL. Test them with `Harness.runJobs` and `Harness.job`;
+  `<app> jobs [list [--all] | cancel ID]` shows and cancels them.
 - Output and record fields holding text from users or third parties are
   `bf.Untrusted([]const u8)`, sent as `{"untrusted": ...}`; set them with
   `bf.untrusted(text)` and read `.value`. Not allowed in `Input`
