@@ -17,6 +17,13 @@ const untrusted_mod = @import("untrusted.zig");
 /// schema (contract section 8). Use it for output and record fields holding what users
 /// or third parties wrote; read it as `.value`. Not allowed in `Input`.
 pub const Untrusted = untrusted_mod.Untrusted;
+const json_mod = @import("json.zig");
+/// Any JSON value, kept as it is (schema `{}`); see `json.zig`.
+pub const Json = json_mod.Json;
+/// A member that is absent, null or a value (`home: bf.Maybe(Home) = .absent`).
+pub const Maybe = json_mod.Maybe;
+/// Who may call an op (`.auth` in `op`): `none`, `optional` or `required`.
+pub const Auth = host.Auth;
 /// Wrap text from outside the app: `.name = bf.untrusted(in.name)`.
 pub const untrusted = untrusted_mod.untrusted;
 
@@ -61,7 +68,17 @@ pub const FrameworkError = error{ OutOfMemory, StoreFailed, ExternalFailed, Effe
 ///   instead of 422, e.g. `.{ .InvoiceNotFound = 404 }`). The input is assembled from
 ///   the `{field}` path parameters, the query and the JSON body; the answer is the
 ///   output itself, or `application/problem+json`. Rules `http-*` (see
-///   `host.rest.check`) are compile errors.
+///   `host.rest.check`) are compile errors. `.body = .{ .value = "doc" }` puts the
+///   whole JSON body into input member `doc` (a `bf.Json`, say); `.body = .{ .raw =
+///   "photo" }` puts the raw bytes, base64, into string member `photo`; `.max_body`
+///   (bytes) raises or lowers `ServeOptions.max_body` for this route (413).
+/// - `auth` (optional, default `.none`): `.required` answers 401 `unauthorized` to a
+///   call without a valid bearer credential (`ctx.issueCredential`); `.optional` lets
+///   it through. Either way `ctx.caller()` is the credential's subject, and
+///   Idempotency-Keys are kept per caller.
+/// - `context` (optional): `.{ .request = true }` gives `ctx.request()` the peer and
+///   client address and `ServeOptions.context_headers`; `.presence = true` adds
+///   `online` (live-channel connections) and `active_day`.
 pub fn op(comptime spec: anytype) type {
     const S = @TypeOf(spec);
     const effects: []const Effect = spec.effects;
@@ -118,6 +135,13 @@ pub fn op(comptime spec: anytype) type {
         pub const breaking: ?[]const u8 = if (@hasField(S, "breaking")) spec.breaking else null;
         /// The op's REST binding (`spec.http`), or null.
         pub const http: ?host.rest.Binding = binding;
+        /// Who may call it (`spec.auth`).
+        pub const auth: host.Auth = if (@hasField(S, "auth")) spec.auth else .none;
+        /// What the op learns about the request (`spec.context`).
+        pub const context: host.Context = if (@hasField(S, "context")) .{
+            .request = if (@hasField(@TypeOf(spec.context), "request")) spec.context.request else false,
+            .presence = if (@hasField(@TypeOf(spec.context), "presence")) spec.context.presence else false,
+        } else .{};
 
         /// The `next` hints declared for domain error `err` (by name).
         pub fn hints(comptime err: []const u8) []const host.Next {
@@ -174,6 +198,8 @@ fn bindingOf(comptime op_name: []const u8, comptime h: anytype, comptime Input: 
             .key = if (@hasField(H, "idempotency")) h.idempotency else .required,
             .errors = errors,
             .fields = fields,
+            .body = if (@hasField(H, "body")) bodyOf(h.body) else .members,
+            .max_body = if (@hasField(H, "max_body")) h.max_body else null,
         };
         var codes: []const []const u8 = &.{};
         for (@typeInfo(Errors).error_set.error_names orelse &.{}) |n| codes = codes ++ &[_][]const u8{host.errorCode(n)};
@@ -196,6 +222,15 @@ fn bindingOf(comptime op_name: []const u8, comptime h: anytype, comptime Input: 
     }
 }
 
+/// `.body = .{ .value = "doc" }` or `.{ .raw = "photo" }` as a `host.rest.Body`.
+fn bodyOf(comptime b: anytype) host.rest.Body {
+    const B = @TypeOf(b);
+    if (B == host.rest.Body) return b;
+    if (@hasField(B, "value")) return .{ .value = b.value };
+    if (@hasField(B, "raw")) return .{ .raw = b.raw };
+    @compileError("bifrost: .http.body is .{ .value = \"member\" } or .{ .raw = \"member\" }");
+}
+
 fn hasError(comptime E: type, comptime name: []const u8) bool {
     for (@typeInfo(E).error_set.error_names orelse &.{}) |n| if (std.mem.eql(u8, n, name)) return true;
     return false;
@@ -210,6 +245,7 @@ fn kindOf(comptime T: type) host.rest.Kind {
         .bool => .boolean,
         .@"enum" => .string,
         .pointer => |p| if (p.size == .slice and p.child == u8) .string else .other,
+        .@"union" => if (@hasDecl(T, "MaybeChild")) kindOf(T.MaybeChild) else .other,
         else => .other,
     };
 }
@@ -320,6 +356,105 @@ pub const Ctx = struct {
     mode: Mode,
     tx: *host.Tx,
     declared: []const Effect,
+    /// The call's clock (Unix nanoseconds); see `now`.
+    now_ns: i64 = 0,
+    /// See `caller`.
+    subject: ?[]const u8 = null,
+    /// See `request`.
+    info: RequestInfo = .{},
+    /// Set by `fail`: the detail of the domain error the handler returns.
+    detail: ?[]const u8 = null,
+
+    /// Where a call came from, for ops declared with `.context` (zero otherwise).
+    pub const RequestInfo = struct {
+        /// The connection's address.
+        peer: ?[]const u8 = null,
+        /// The client's address: the last `X-Forwarded-For` hop when the peer is a
+        /// trusted proxy (`ServeOptions.trusted_proxies`), else the peer.
+        client_ip: ?[]const u8 = null,
+        /// The request headers named in `ServeOptions.context_headers`.
+        headers: ?std.json.ObjectMap = null,
+        /// Open live-channel connections (`.context = .{ .presence = true }`).
+        online: u64 = 0,
+        /// Callers whose credential was used in the last 24 hours (presence).
+        active_day: u64 = 0,
+
+        /// Header `name` (lowercase), if `ServeOptions.context_headers` keeps it.
+        pub fn header(r: RequestInfo, name: []const u8) ?[]const u8 {
+            const h = r.headers orelse return null;
+            const v = h.get(name) orelse return null;
+            return if (v == .string) v.string else null;
+        }
+    };
+
+    /// The call's time, Unix nanoseconds: recorded, and the same on replay. Handlers
+    /// use this, never the system clock.
+    pub fn now(ctx: *const Ctx) i64 {
+        return ctx.now_ns;
+    }
+
+    /// The authenticated caller (the subject its bearer credential was issued for),
+    /// for ops declared with `.auth`. Never null under `.auth = .required`.
+    pub fn caller(ctx: *const Ctx) ?[]const u8 {
+        return ctx.subject;
+    }
+
+    /// Where the call came from (`.context = .{ .request = true }`, presence with
+    /// `.presence = true`).
+    pub fn request(ctx: *const Ctx) RequestInfo {
+        return ctx.info;
+    }
+
+    /// Return domain error `err` with a `detail` for the caller:
+    /// `return ctx.fail(error.Full, "three swaps are open; take one down first")`.
+    pub fn fail(ctx: *Ctx, err: anytype, detail: []const u8) @TypeOf(err) {
+        ctx.detail = detail;
+        return err;
+    }
+
+    /// Mint a bearer credential for `subject` and return it: a caller sends it as
+    /// `Authorization: Bearer <token>` (or `?token=` on the live channel) and ops with
+    /// `.auth` see `subject` as `caller()`. Needs `.write`. Stored hashed; listed as a
+    /// `call credential.issue` effect; traces show `<credential>`, never the token.
+    /// In plan mode the token is the string `"planned"`.
+    pub fn issueCredential(ctx: *Ctx, subject: []const u8) FrameworkError![]const u8 {
+        try ctx.need(.write);
+        return ctx.tx.issueCredential(subject);
+    }
+
+    /// Revoke every credential issued for `subject`. Needs `.write`.
+    pub fn revokeCredentials(ctx: *Ctx, subject: []const u8) FrameworkError!void {
+        try ctx.need(.write);
+        return ctx.tx.revokeCredentials(subject);
+    }
+
+    /// Send `message` (any JSON-encodable value) on the live channel once the call
+    /// commits: to the connections of subject `to`, or to every connection when `to`
+    /// is null. Nothing is sent in plan mode or on replay. Needs `.write`.
+    pub fn notify(ctx: *Ctx, to: ?[]const u8, message: anytype) FrameworkError!void {
+        try ctx.need(.write);
+        return ctx.tx.notify(to, try std.json.Stringify.valueAlloc(ctx.arena, message, .{}));
+    }
+
+    /// Records of `T` whose top-level member `field` equals `value` (any JSON value),
+    /// at most `limit`, oldest first. Read like `list`: a commit of a plan fails
+    /// `plan_stale` if the result changes.
+    pub fn find(ctx: *Ctx, comptime T: type, comptime field: []const u8, value: anytype, limit: usize) FrameworkError![]T {
+        comptime if (!@hasField(T, field)) @compileError("bifrost: find on " ++ @typeName(T) ++ " by \"" ++ field ++ "\", which is not a field of it");
+        const bodies = try ctx.tx.find(comptime tableOf(T), field, try std.json.Stringify.valueAlloc(ctx.arena, value, .{}), limit);
+        const out = try ctx.arena.alloc(T, bodies.len);
+        for (bodies, out) |b, *o| o.* = try decodeRecord(T, ctx.arena, b);
+        return out;
+    }
+
+    /// Insert `value` under an id the handler chooses (a client-chosen id, a natural
+    /// key); `error.Conflict` when the id is taken. Needs `.write`.
+    pub fn insertAs(ctx: *Ctx, comptime T: type, id: []const u8, value: T) (FrameworkError || error{Conflict})!void {
+        try ctx.need(.write);
+        var v = value;
+        if (@hasField(T, "id")) v.id = id;
+        try ctx.tx.insert(comptime tableOf(T), id, try encodeRecord(ctx.arena, v));
+    }
 
     /// Read one record by id; null when absent. The version read is recorded so a
     /// commit of this plan fails with `plan_stale` if the record changes meanwhile.
@@ -387,10 +522,10 @@ pub const Ctx = struct {
     /// replay, the recorded response. The call and its response are recorded in the
     /// trace and listed as an `external` effect. A failure (or a response that does not
     /// decode as `E.Response`) is `error.ExternalFailed`: 500, retryable, nothing applied.
-    pub fn external(ctx: *Ctx, comptime E: type, request: E.Request) FrameworkError!E.Response {
+    pub fn external(ctx: *Ctx, comptime E: type, req_value: E.Request) FrameworkError!E.Response {
         try ctx.need(.external);
-        const req = try std.json.Stringify.valueAlloc(ctx.arena, request, .{});
-        const planned = try std.json.Stringify.valueAlloc(ctx.arena, E.planned(request), .{});
+        const req = try std.json.Stringify.valueAlloc(ctx.arena, req_value, .{});
+        const planned = try std.json.Stringify.valueAlloc(ctx.arena, E.planned(req_value), .{});
         const res = try ctx.tx.external(E.name, req, planned);
         return std.json.parseFromSliceLeaky(E.Response, ctx.arena, res, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
             error.ExternalFailed;
@@ -400,10 +535,10 @@ pub const Ctx = struct {
     /// but it needs `.money` and is listed as a `money` effect. Declare the op with
     /// `.money` so a human approves the call before it runs (contract 2.2). Plan mode
     /// moves nothing and gets `E.planned(request)`; replay gets the recorded response.
-    pub fn money(ctx: *Ctx, comptime E: type, request: E.Request) FrameworkError!E.Response {
+    pub fn money(ctx: *Ctx, comptime E: type, req_value: E.Request) FrameworkError!E.Response {
         try ctx.need(.money);
-        const req = try std.json.Stringify.valueAlloc(ctx.arena, request, .{});
-        const planned = try std.json.Stringify.valueAlloc(ctx.arena, E.planned(request), .{});
+        const req = try std.json.Stringify.valueAlloc(ctx.arena, req_value, .{});
+        const planned = try std.json.Stringify.valueAlloc(ctx.arena, E.planned(req_value), .{});
         const res = try ctx.tx.money(E.name, req, planned);
         return std.json.parseFromSliceLeaky(E.Response, ctx.arena, res, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
             error.ExternalFailed;
@@ -484,6 +619,8 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, comptime ops: anytype, options:
 ///   per line, from the database (a running job's `progress` is only served over HTTP,
 ///   by the process running it). `jobs cancel ID` cancels a queued job. Jobs themselves
 ///   run in `serve`.
+/// - `call NAME [JSON] [--key KEY] [--as SUBJECT]`: run one op on the database and
+///   print its envelope (loading data from a shell; see `callCommand`).
 /// - `agents-md [--write FILE]`: print the generated AGENTS.md section, or splice it into
 ///   FILE between the `bifrost:begin`/`bifrost:end` markers (appending if absent).
 pub fn run(init: std.process.Init, comptime ops: anytype, options: host.ServeOptions) !void {
@@ -506,6 +643,7 @@ pub fn run(init: std.process.Init, comptime ops: anytype, options: host.ServeOpt
     if (std.mem.eql(u8, cmd, "contract")) {
         return out.writeStreamingAll(init.io, comptime contract.contractDoc(ops) ++ "\n");
     }
+    if (std.mem.eql(u8, cmd, "call")) return callCommand(init, ops, options, args[2..]);
     if (std.mem.eql(u8, cmd, "approvals")) return approvalsCommand(init, ops, options, args[2..]);
     if (std.mem.eql(u8, cmd, "jobs")) return jobsCommand(init, ops, options, args[2..]);
     if (std.mem.eql(u8, cmd, "agents-md")) {
@@ -522,8 +660,53 @@ pub fn run(init: std.process.Init, comptime ops: anytype, options: host.ServeOpt
         }
         if (args.len == 2) return out.writeStreamingAll(init.io, md);
     }
-    try std.Io.File.stderr().writeStreamingAll(init.io, "usage: <app> [serve [--transport httpz|std_io] | contract | agents-md [--write FILE] | approvals [list [--all] | approve ID | reject ID] [--reason TEXT] | jobs [list [--all] | cancel ID]]\n");
+    try std.Io.File.stderr().writeStreamingAll(init.io, "usage: <app> [serve [--transport httpz|std_io] | contract | agents-md [--write FILE] | approvals [list [--all] | approve ID | reject ID] [--reason TEXT] | jobs [list [--all] | cancel ID] | call NAME [JSON] [--key KEY] [--as SUBJECT]]\n");
     std.process.exit(2);
+}
+
+/// `<app> call NAME [JSON] [--key KEY] [--as SUBJECT]`: run op NAME once on the app's
+/// database, outside the server, and print its envelope (exit 1 when it fails). For
+/// loading data and one-off jobs from a shell: what it does is traced as any call.
+/// `--as` runs it as that caller, for ops with `.auth`. Run it while the server is
+/// stopped, or accept that the server's live channel will not hear its notices.
+fn callCommand(init: std.process.Init, comptime ops: anytype, options: host.ServeOptions, args: []const [:0]const u8) !void {
+    const arena = init.arena.allocator();
+    const usage = "usage: <app> call NAME [JSON] [--key KEY] [--as SUBJECT]\n";
+    if (args.len == 0) {
+        try std.Io.File.stderr().writeStreamingAll(init.io, usage);
+        std.process.exit(2);
+    }
+    var body: []const u8 = "{}";
+    var key: ?[]const u8 = null;
+    var subject: ?[]const u8 = null;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if ((std.mem.eql(u8, a, "--key") or std.mem.eql(u8, a, "--as")) and i + 1 < args.len) {
+            if (a[2] == 'k') key = args[i + 1] else subject = args[i + 1];
+            i += 1;
+        } else if (i == 1) {
+            body = a;
+        } else {
+            try std.Io.File.stderr().writeStreamingAll(init.io, usage);
+            std.process.exit(2);
+        }
+    }
+    const table = comptime routes(ops);
+    const path = try arena.dupeSentinel(u8, options.db_path, 0);
+    var store = try host.Store.open(path);
+    defer store.close();
+    const app: host.App = .{ .io = init.io, .routes = &table, .store = &store, .externals = options.externals, .auto_approve = options.auto_approve };
+    const res = app.handle(arena, .{
+        .method = .POST,
+        .path = try std.fmt.allocPrint(arena, "/op/{s}", .{args[0]}),
+        .body = body,
+        .idempotency_key = key orelse try std.fmt.allocPrint(arena, "cli-{x}", .{std.hash.Wyhash.hash(0, body)}),
+        .subject = subject,
+        .caller = "cli",
+    });
+    try std.Io.File.stdout().writeStreamingAll(init.io, try std.mem.concat(arena, u8, &.{ res.body, "\n" }));
+    if (res.status >= 300) std.process.exit(1);
 }
 
 fn approvalsCommand(init: std.process.Init, comptime ops: anytype, options: host.ServeOptions, args: []const [:0]const u8) !void {
@@ -616,6 +799,8 @@ pub fn routes(comptime ops: anytype) [ops.len]host.Route {
                 .job = O.job,
                 .cost = O.cost orelse 0,
                 .http = O.http,
+                .auth = O.auth,
+                .context = O.context,
             };
         }
         if (host.rest.duplicate(&table)) |pair|
@@ -654,14 +839,18 @@ fn gatedEffects(comptime O: type) []const host.EffectKind {
 fn Adapter(comptime O: type, comptime handler: anytype) type {
     return struct {
         fn call(c: *const host.Call) host.Outcome {
-            const input = switch (decode(O.Input, c.arena, c.body)) {
+            var ctx: Ctx = .{ .arena = c.arena, .mode = c.mode, .tx = c.tx, .declared = O.declared_effects, .now_ns = c.now_ns };
+            const input = switch (decodeCall(O.Input, c.arena, c.body, &ctx)) {
                 .ok => |v| v,
                 .err => |p| return .{ .err = p },
             };
             // A job's start only checks the input; the job runs the handler later.
             if (c.validate_only) return .{ .ok = .{ .data = "null" } };
-            var ctx: Ctx = .{ .arena = c.arena, .mode = c.mode, .tx = c.tx, .declared = O.declared_effects };
-            const output = handler(&ctx, input) catch |err| return .{ .err = problemFor(O, err) };
+            const output = handler(&ctx, input) catch |err| {
+                var p = problemFor(O, err);
+                if (ctx.detail) |d| p.detail = d;
+                return .{ .err = p };
+            };
             if (comptime O.has_cursor) {
                 const data = std.json.Stringify.valueAlloc(c.arena, WithoutCursor(O.Output){ .v = output }, .{}) catch
                     return .{ .err = internal("Out of memory encoding the output", true) };
@@ -697,11 +886,42 @@ fn Decoded(comptime T: type) type {
 /// Decode `body` as `T`: JSON syntax first, then `schema.check` for a JSON Pointer to
 /// the first bad member, then the typed parse.
 fn decode(comptime T: type, arena: std.mem.Allocator, body: []const u8) Decoded(T) {
+    return decodeCall(T, arena, body, null);
+}
+
+/// `decode`, taking the host's `_caller` and `_request` members out of the input into
+/// `ctx` first (they are not part of `T`).
+fn decodeCall(comptime T: type, arena: std.mem.Allocator, body: []const u8, ctx: ?*Ctx) Decoded(T) {
     var value = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch |err| return .{ .err = switch (err) {
         error.OutOfMemory => internal("Out of memory decoding the input", true),
         error.DuplicateField => badInput("", "a member appears twice"),
         else => badInput("", "the body is not valid JSON; send a JSON object matching the op's input schema"),
     } };
+    if (ctx) |cx| if (value == .object) {
+        if (value.object.fetchOrderedRemove(host.caller_member)) |kv| {
+            if (kv.value == .string) cx.subject = kv.value.string;
+        }
+        if (value.object.fetchOrderedRemove(host.request_member)) |kv| if (kv.value == .object) {
+            const r = kv.value.object;
+            const str = struct {
+                fn f(o: std.json.ObjectMap, k: []const u8) ?[]const u8 {
+                    const v = o.get(k) orelse return null;
+                    return if (v == .string) v.string else null;
+                }
+                fn n(o: std.json.ObjectMap, k: []const u8) u64 {
+                    const v = o.get(k) orelse return 0;
+                    return if (v == .integer and v.integer > 0) @intCast(v.integer) else 0;
+                }
+            };
+            cx.info = .{
+                .peer = str.f(r, "peer"),
+                .client_ip = str.f(r, "client_ip"),
+                .headers = if (r.get("headers")) |h| (if (h == .object) h.object else null) else null,
+                .online = str.n(r, "online"),
+                .active_day = str.n(r, "active_day"),
+            };
+        };
+    };
     const found = schema.check(T, arena, &value) catch return .{ .err = internal("Out of memory decoding the input", true) };
     if (found) |v| return .{ .err = badInput(v.path, v.detail) };
     const typed = std.json.parseFromValueLeaky(T, arena, value, .{ .ignore_unknown_fields = false }) catch |err| return .{ .err = switch (err) {
@@ -766,6 +986,7 @@ fn checkHandler(comptime O: type, comptime H: type) void {
 
 test {
     std.testing.refAllDecls(@This());
+    _ = json_mod;
     _ = schema;
     _ = untrusted_mod;
 }
@@ -1705,4 +1926,103 @@ test "external: bf.externals dispatches by service name" {
     std.testing.log_level = .err;
     defer std.testing.log_level = level;
     try std.testing.expectError(error.UnknownService, ext.call(ext.ctx, other));
+}
+
+const accounts = struct {
+    const Account = struct {
+        pub const table = "accounts";
+        id: []const u8 = "",
+        name: []const u8,
+        doc: Json = .{ .value = .null },
+        home: ?[]const u8 = null,
+    };
+    const Register = op(.{
+        .name = "account.register",
+        .doc = "Make an account under a chosen id and get its bearer token.",
+        .effects = &.{.write},
+        .idempotency = .key_required,
+        .Input = struct { id: []const u8, name: []const u8 },
+        .Output = struct { token: []const u8 },
+        .Errors = error{Taken},
+        .http = .{ .method = .POST, .path = "/accounts", .status = 201, .errors = .{ .Taken = 409 } },
+    });
+    fn register(ctx: *Ctx, in: Register.Input) Register.Result {
+        ctx.insertAs(Account, in.id, .{ .name = in.name }) catch |err| return switch (err) {
+            error.Conflict => ctx.fail(error.Taken, "that id is in use"),
+            else => |e| e,
+        };
+        try ctx.notify(null, .{ .type = "joined" });
+        return .{ .token = try ctx.issueCredential(in.id) };
+    }
+    const Me = op(.{
+        .name = "account.me",
+        .doc = "Read the caller's account.",
+        .effects = &.{.read},
+        .auth = .required,
+        .context = .{ .request = true },
+        .Input = struct {},
+        .Output = struct { id: []const u8, name: []const u8, country: ?[]const u8, doc: Json, home: ?[]const u8 },
+        .Errors = error{},
+        .http = .{ .method = .GET, .path = "/me" },
+    });
+    fn me(ctx: *Ctx, _: Me.Input) Me.Result {
+        const a = (try ctx.read(Account, ctx.caller().?)).?;
+        return .{ .id = a.id, .name = a.name, .country = ctx.request().header("x-country"), .doc = a.doc, .home = a.home };
+    }
+    const Save = op(.{
+        .name = "account.save",
+        .doc = "Store the caller's document as it is; home: null clears it, absent keeps it.",
+        .effects = &.{.write},
+        .idempotency = .key_required,
+        .auth = .required,
+        .Input = struct { doc: Json, home: Maybe([]const u8) = .absent },
+        .Output = struct { names: usize },
+        .Errors = error{},
+        .http = .{ .method = .PUT, .path = "/me/doc", .body = .{ .value = "doc" }, .idempotency = .optional },
+    });
+    fn save(ctx: *Ctx, in: Save.Input) Save.Result {
+        const id = ctx.caller().?;
+        var a = (try ctx.read(Account, id)).?;
+        a.doc = in.doc;
+        switch (in.home) {
+            .absent => {},
+            .null => a.home = null,
+            .value => |h| a.home = h,
+        }
+        ctx.update(Account, id, a) catch |err| return switch (err) {
+            error.NotFound => error.StoreFailed,
+            else => |e| e,
+        };
+        return .{ .names = (try ctx.find(Account, "name", a.name, 10)).len };
+    }
+    const ops = .{ .{ Register, register }, .{ Me, me }, .{ Save, save } };
+};
+
+test "accounts: insertAs, fail, credentials, caller, request, Json, Maybe, find" {
+    var h = try testing.Harness(accounts.ops).init(std.testing.allocator);
+    defer h.deinit();
+    h.context_headers = &.{"x-country"};
+    const reg = try h.request(.POST, "/accounts", .{ .body = "{\"id\":\"ann\",\"name\":\"Ann\"}", .key = "k1" });
+    try std.testing.expectEqual(@as(u16, 201), reg.status);
+    const token = (try reg.json()).?.object.get("token").?.string;
+    const again = try h.request(.POST, "/accounts", .{ .body = "{\"id\":\"ann\",\"name\":\"Bo\"}", .key = "k2" });
+    try std.testing.expectEqual(@as(u16, 409), again.status);
+    try std.testing.expect(std.mem.indexOf(u8, again.body, "\"error\":\"that id is in use\"") != null);
+
+    try std.testing.expectEqual(@as(u16, 401), (try h.request(.GET, "/me", .{})).status);
+    const me = try h.request(.GET, "/me", .{ .token = token, .headers = &.{.{ "x-country", "RO" }} });
+    try std.testing.expectEqual(@as(u16, 200), me.status);
+    try std.testing.expectEqualStrings("{\"id\":\"ann\",\"name\":\"Ann\",\"country\":\"RO\",\"doc\":null,\"home\":null}", me.body);
+
+    const saved = try h.request(.PUT, "/me/doc?home=Cluj", .{ .token = token, .body = "[1,{\"a\":true}]" });
+    try std.testing.expectEqual(@as(u16, 200), saved.status);
+    try std.testing.expectEqualStrings("{\"names\":1}", saved.body);
+    try std.testing.expect(std.mem.indexOf(u8, (try h.request(.GET, "/me", .{ .token = token })).body, "\"doc\":[1,{\"a\":true}],\"home\":\"Cluj\"") != null);
+    // Absent keeps it; null clears it (at /op, where the member can be null).
+    _ = try h.callRaw("account.save", "{\"doc\":2}", .{ .key = "s2", .token = token });
+    try std.testing.expect(std.mem.indexOf(u8, (try h.request(.GET, "/me", .{ .token = token })).body, "\"home\":\"Cluj\"") != null);
+    _ = try h.callRaw("account.save", "{\"doc\":2,\"home\":null}", .{ .key = "s3", .token = token });
+    try std.testing.expect(std.mem.indexOf(u8, (try h.request(.GET, "/me", .{ .token = token })).body, "\"home\":null") != null);
+    // A client may not claim to be someone.
+    try std.testing.expectEqual(@as(u16, 400), (try h.callRaw("account.save", "{\"doc\":1,\"_caller\":\"bo\"}", .{ .key = "s4", .token = token })).status);
 }

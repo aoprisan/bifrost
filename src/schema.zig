@@ -204,6 +204,14 @@ fn checkBounded(comptime T: type, comptime c: Constraint, arena: std.mem.Allocat
 
 fn checkType(comptime T: type, comptime c: Constraint, arena: std.mem.Allocator, value: *std.json.Value, path: []const u8) error{OutOfMemory}!?Violation {
     switch (@typeInfo(T)) {
+        // `bf.Maybe(T)`: null, or a `T`.
+        .@"union" => if (@hasDecl(T, "MaybeChild")) {
+            if (value.* == .null) return null;
+            return checkType(T.MaybeChild, c, arena, value, path);
+        },
+        else => {},
+    }
+    switch (@typeInfo(T)) {
         .@"struct", .@"enum", .@"union", .@"opaque" => if (@hasDecl(T, "json_schema")) return null,
         else => {},
     }
