@@ -162,7 +162,14 @@ pub const Route = struct {
     call: *const fn (*const Call) Outcome,
     /// Calls without a non-empty `Idempotency-Key` header get 428 before `call` runs.
     idempotency_key_required: bool = false,
+    /// The op's `money`/`irreversible` effects. Non-empty: a live call or a commit waits
+    /// for a human (202 `approval_required`) unless `App.auto_approve` is set.
+    /// Such ops must also set `idempotency_key_required`.
+    gated_effects: []const EffectKind = &.{},
 };
+
+/// How long a pending approval waits for a human before it expires.
+pub const approval_ttl_ns: i64 = 24 * std.time.ns_per_hour;
 
 /// The host application: a route table plus the services handlers reach through `Ctx`.
 pub const App = struct {
@@ -171,6 +178,9 @@ pub const App = struct {
     store: *Store,
     docs: Docs = .{},
     allowed_origins: []const []const u8 = &.{},
+    /// Run gated ops (`Route.gated_effects`) without asking a human. Conformance
+    /// testing only (`AGENT_CONTRACT_AUTO_APPROVE=1`), never in production.
+    auto_approve: bool = false,
 
     /// Answer one request. Never fails: an internal failure becomes a 500 envelope.
     pub fn handle(app: *const App, arena: std.mem.Allocator, req: Request) Response {
@@ -249,9 +259,130 @@ pub const App = struct {
         app.store.mutex.lockUncancelable(app.io);
         defer app.store.mutex.unlock(app.io);
         var rec: Recording = .{};
-        const res = try app.execute(arena, r, mode, body, key, trace, null, null, &rec);
+        const res = if (mode == .live and app.gates(r))
+            try app.gate(arena, r, body, key.?, trace, &rec)
+        else
+            try app.execute(arena, r, mode, body, key, trace, null, null, &rec);
         app.record(arena, trace, r.name, @tagName(mode), body, key, started, res, rec);
         return res;
+    }
+
+    fn gates(app: *const App, r: Route) bool {
+        return r.gated_effects.len > 0 and !app.auto_approve;
+    }
+
+    /// A live call of a gated op: a retry gets the call's stored response once it ran,
+    /// or its approval again; otherwise the handler runs as a plan (nothing applied)
+    /// and a pending approval for the call is stored. Answers 202 `approval_required`.
+    fn gate(app: *const App, arena: std.mem.Allocator, r: Route, body: []const u8, key: []const u8, trace: []const u8, rec: *Recording) !Response {
+        const input_hash = try store_mod.hashHex(arena, body);
+        if (try app.store.recall(arena, r.name, key)) |m| {
+            if (!std.mem.eql(u8, m.input_hash, input_hash)) return problemResponse(arena, trace, keyReused(r.name));
+            return .{ .status = m.status, .body = try retrace(arena, m.response, trace), .replayed = true };
+        }
+        const now = app.nowNs();
+        if (try store_mod.approvalFor(app.store, arena, r.name, key)) |a| {
+            if (!std.mem.eql(u8, try store_mod.hashHex(arena, a.input), input_hash)) return problemResponse(arena, trace, keyReused(r.name));
+            if (!std.mem.eql(u8, approvalStatus(a, now), "expired")) return approvalResponse(arena, trace, a.id);
+        }
+
+        // The handler runs as a plan to validate the call and list its effects; a
+        // gated call applies nothing until approved.
+        try app.store.begin();
+        var tx: Tx = .{ .store = app.store, .arena = arena, .mode = .plan, .op = r.name, .id_seed = key };
+        const call: Call = .{ .arena = arena, .mode = .plan, .body = body, .idempotency_key = key, .now_ns = now, .tx = &tx };
+        const outcome = r.call(&call);
+        rec.reads = tx.observed.items;
+        const effects = tx.effects();
+        app.store.rollback();
+        switch (outcome) {
+            .err => |p| return problemResponse(arena, trace, p),
+            .ok => {},
+        }
+        return app.requestApproval(arena, r, body, key, try effects, trace, now);
+    }
+
+    /// Store a pending approval for `body` and answer 202 with its URL.
+    fn requestApproval(app: *const App, arena: std.mem.Allocator, r: Route, body: []const u8, key: []const u8, effects: []const Effect, trace: []const u8, now: i64) !Response {
+        var all: std.ArrayList(Effect) = .empty;
+        const what: []const u8 = if (effects.len > 0) effects[0].summary else r.name;
+        for (r.gated_effects) |k| try all.append(arena, .{
+            .kind = k,
+            .target = if (effects.len > 0) effects[0].target else r.name,
+            .summary = try std.fmt.allocPrint(arena, "{s} is {s}: {s}", .{ r.name, @tagName(k), what }),
+        });
+        try all.appendSlice(arena, effects);
+        const id = try std.fmt.allocPrint(arena, "ap_{s}", .{try app.randomHex(arena, 12)});
+        try store_mod.saveApproval(app.store, .{
+            .id = id,
+            .op = r.name,
+            .idem_key = key,
+            .input = body,
+            .effects = try std.json.Stringify.valueAlloc(arena, all.items, .{}),
+            .status = "pending",
+            .requested_ns = now,
+            .expires_ns = now + approval_ttl_ns,
+            .trace = trace,
+        });
+        return approvalResponse(arena, trace, id);
+    }
+
+    /// The approval document served at `/_agent/approvals/{id}`, or null.
+    pub fn approval(app: *const App, arena: std.mem.Allocator, id: []const u8) !?[]const u8 {
+        app.store.mutex.lockUncancelable(app.io);
+        defer app.store.mutex.unlock(app.io);
+        const a = (try store_mod.loadApproval(app.store, arena, id)) orelse return null;
+        return try approvalJson(arena, a, app.nowNs());
+    }
+
+    /// Approval documents, newest first (only pending ones when `pending_only`).
+    pub fn approvals(app: *const App, arena: std.mem.Allocator, pending_only: bool) ![]const []const u8 {
+        app.store.mutex.lockUncancelable(app.io);
+        defer app.store.mutex.unlock(app.io);
+        const now = app.nowNs();
+        const rows = try store_mod.listApprovals(app.store, arena, pending_only, 1000);
+        var out: std.ArrayList([]const u8) = .empty;
+        for (rows) |a| {
+            if (pending_only and !std.mem.eql(u8, approvalStatus(a, now), "pending")) continue;
+            try out.append(arena, try approvalJson(arena, a, now));
+        }
+        return out.items;
+    }
+
+    pub const DecideError = error{ ApprovalNotFound, ApprovalNotPending, UnknownOp };
+
+    /// A human's decision on pending approval `id`. Approving runs the call (as a live
+    /// call with the original Idempotency-Key, recorded under a new trace) and stores
+    /// its envelope in the approval; rejecting runs nothing. `reason` is the human's
+    /// free text, served as untrusted. Returns the approval document afterwards.
+    /// Not reachable over HTTP: an agent must not approve its own request.
+    pub fn decide(app: *const App, arena: std.mem.Allocator, id: []const u8, approve: bool, reason: ?[]const u8) ![]const u8 {
+        app.store.mutex.lockUncancelable(app.io);
+        defer app.store.mutex.unlock(app.io);
+        const now = app.nowNs();
+        var a = (try store_mod.loadApproval(app.store, arena, id)) orelse return error.ApprovalNotFound;
+        if (!std.mem.eql(u8, approvalStatus(a, now), "pending")) return error.ApprovalNotPending;
+        a.decided_ns = now;
+        a.reason = reason;
+        if (approve) {
+            const r = app.find(a.op) orelse return error.UnknownOp;
+            var trace_buf: [trace_len]u8 = undefined;
+            const trace = app.newTraceId(&trace_buf);
+            const started = std.Io.Clock.real.now(app.io).nanoseconds;
+            var rec: Recording = .{};
+            const res = try app.execute(arena, r, .live, a.input, a.idem_key, trace, null, null, &rec);
+            app.record(arena, trace, r.name, "live", a.input, a.idem_key, started, res, rec);
+            a.status = "approved";
+            a.response = res.body;
+        } else {
+            a.status = "rejected";
+        }
+        try store_mod.saveApproval(app.store, a);
+        return approvalJson(arena, a, now);
+    }
+
+    fn nowNs(app: *const App) i64 {
+        return @intCast(std.Io.Clock.real.now(app.io).nanoseconds);
     }
 
     /// What a call leaves behind for its trace.
@@ -395,6 +526,14 @@ pub const App = struct {
                 return problemResponse(arena, trace, p);
             }
         }
+        if (app.gates(r)) {
+            // The plan goes to a human; approving it runs the call with the plan's input.
+            try app.store.markPlanUsed(in.commit_token);
+            const res = try app.requestApproval(arena, r, plan.input, plan.idem_key, try store_mod.effectsOf(arena, plan.writes), trace, app.nowNs());
+            try app.store.commit();
+            done = true;
+            return res;
+        }
         for (plan.writes) |w| try app.store.apply(w);
         try app.store.markPlanUsed(in.commit_token);
         rec.effects = try store_mod.effectsOf(arena, plan.writes);
@@ -451,6 +590,13 @@ pub const App = struct {
             if (try found) |t| return .{ .status = 200, .body = t };
             var p = Problem.framework(404, "trace_not_found", "No such trace");
             p.detail = "traces are kept for operation calls (POST /op/..., MCP tools/call), the most recent 10000; /replay exists only for calls whose handler ran";
+            return try problemResponse(arena, trace, p);
+        }
+        const approvals_prefix = "/_agent/approvals/";
+        if (std.mem.startsWith(u8, path, approvals_prefix)) {
+            if (try app.approval(arena, path[approvals_prefix.len..])) |doc| return .{ .status = 200, .body = doc };
+            var p = Problem.framework(404, "approval_not_found", "No such approval");
+            p.detail = "approval ids come from the `approval` URL of a 202 approval_required response";
             return try problemResponse(arena, trace, p);
         }
         const prefix = "/_agent/ops/";
@@ -899,6 +1045,63 @@ pub fn okEnvelopeCursor(arena: std.mem.Allocator, trace: []const u8, data: []con
     try w.writeAll(",\"trace\":");
     try std.json.Stringify.value(trace, .{}, w);
     try w.writeAll(",\"truncated\":false}");
+    return aw.written();
+}
+
+/// `stored` status, or `expired` for a pending approval past its deadline.
+fn approvalStatus(a: store_mod.Approval, now: i64) []const u8 {
+    if (std.mem.eql(u8, a.status, "pending") and now >= a.expires_ns) return "expired";
+    return a.status;
+}
+
+/// 202 `approval_required` with the approval's URL in `approval` (contract 2.2).
+fn approvalResponse(arena: std.mem.Allocator, trace: []const u8, id: []const u8) !Response {
+    var p = Problem.framework(202, "approval_required", "A human must approve this call");
+    p.detail = "nothing was applied; GET the approval URL until its status is approved (its response holds the result), rejected or expired; retrying with the same Idempotency-Key returns this approval or, once approved, the result";
+    const res = try problemResponse(arena, trace, p);
+    const url = try std.fmt.allocPrint(arena, "/_agent/approvals/{s}", .{id});
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    try aw.writer.writeAll(res.body[0 .. res.body.len - 1]);
+    try aw.writer.writeAll(",\"approval\":");
+    try std.json.Stringify.value(url, .{}, &aw.writer);
+    try aw.writer.writeAll("}");
+    return .{ .status = 202, .body = aw.written() };
+}
+
+/// The approval document (contract schema approval.schema.json).
+fn approvalJson(arena: std.mem.Allocator, a: store_mod.Approval, now: i64) ![]const u8 {
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    const w = &aw.writer;
+    const status = approvalStatus(a, now);
+    try w.writeAll("{\"id\":");
+    try std.json.Stringify.value(a.id, .{}, w);
+    try w.writeAll(",\"op\":");
+    try std.json.Stringify.value(a.op, .{}, w);
+    try w.writeAll(",\"status\":");
+    try std.json.Stringify.value(status, .{}, w);
+    try w.writeAll(",\"input\":");
+    try w.writeAll(a.input);
+    try w.writeAll(",\"effects\":");
+    try w.writeAll(a.effects);
+    try w.writeAll(",\"requested_at\":");
+    try std.json.Stringify.value(try rfc3339(arena, a.requested_ns), .{}, w);
+    try w.writeAll(",\"expires_at\":");
+    try std.json.Stringify.value(try rfc3339(arena, a.expires_ns), .{}, w);
+    if (a.decided_ns != 0) {
+        try w.writeAll(",\"decided_at\":");
+        try std.json.Stringify.value(try rfc3339(arena, a.decided_ns), .{}, w);
+    }
+    if (a.reason) |r| {
+        try w.writeAll(",\"reason\":");
+        try std.json.Stringify.value(.{ .untrusted = r }, .{}, w);
+    }
+    try w.writeAll(",\"trace\":");
+    try std.json.Stringify.value(a.trace, .{}, w);
+    if (std.mem.eql(u8, status, "approved")) if (a.response) |res| {
+        try w.writeAll(",\"response\":");
+        try w.writeAll(res);
+    };
+    try w.writeAll("}");
     return aw.written();
 }
 

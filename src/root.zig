@@ -290,7 +290,8 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, comptime ops: anytype, options:
     if (info.public_url == null) info.public_url = std.fmt.bufPrint(&url_buf, "http://{s}:{d}", .{ options.address, options.port }) catch null;
     const docs = try contract.build(gpa, ops, info, &descs);
     defer contract.free(gpa, docs);
-    const app: host.App = .{ .io = io, .routes = &table, .store = &store, .docs = docs, .allowed_origins = options.allowed_origins };
+    const app: host.App = .{ .io = io, .routes = &table, .store = &store, .docs = docs, .allowed_origins = options.allowed_origins, .auto_approve = options.auto_approve };
+    if (options.auto_approve) std.log.warn("AUTO-APPROVE is on: money/irreversible operations run without a human (conformance testing only)", .{});
     return host.Transport.serve(io, gpa, &app, options);
 }
 
@@ -299,6 +300,11 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, comptime ops: anytype, options:
 /// - none or `serve`: serve HTTP (see `serve`).
 /// - `contract`: print `{"ops":[descriptor...]}` (the `/_agent/ops` descriptors, each
 ///   with the op's `breaking` text) and exit; input for `bifrost contract diff`.
+/// - `approvals [list [--all]]`: print pending (or all) approval documents, one JSON
+///   per line. `approvals approve ID [--reason TEXT]` runs the waiting call and prints
+///   the approval with its `response`; `approvals reject ID [--reason TEXT]` refuses it.
+///   This is how a human decides: it works on the app's database directly and is not
+///   reachable over HTTP, so an agent cannot approve its own request.
 /// - `agents-md [--write FILE]`: print the generated AGENTS.md section, or splice it into
 ///   FILE between the `bifrost:begin`/`bifrost:end` markers (appending if absent).
 pub fn run(init: std.process.Init, comptime ops: anytype, options: host.ServeOptions) !void {
@@ -309,6 +315,7 @@ pub fn run(init: std.process.Init, comptime ops: anytype, options: host.ServeOpt
     if (std.mem.eql(u8, cmd, "contract")) {
         return out.writeStreamingAll(init.io, comptime contract.contractDoc(ops) ++ "\n");
     }
+    if (std.mem.eql(u8, cmd, "approvals")) return approvalsCommand(init, ops, options, args[2..]);
     if (std.mem.eql(u8, cmd, "agents-md")) {
         const arena = init.arena.allocator();
         const md = try contract.agentsMd(arena, ops, options.info);
@@ -323,7 +330,41 @@ pub fn run(init: std.process.Init, comptime ops: anytype, options: host.ServeOpt
         }
         if (args.len == 2) return out.writeStreamingAll(init.io, md);
     }
-    try std.Io.File.stderr().writeStreamingAll(init.io, "usage: <app> [serve | contract | agents-md [--write FILE]]\n");
+    try std.Io.File.stderr().writeStreamingAll(init.io, "usage: <app> [serve | contract | agents-md [--write FILE] | approvals [list [--all] | approve ID | reject ID] [--reason TEXT]]\n");
+    std.process.exit(2);
+}
+
+fn approvalsCommand(init: std.process.Init, comptime ops: anytype, options: host.ServeOptions, args: []const [:0]const u8) !void {
+    const arena = init.arena.allocator();
+    const out = std.Io.File.stdout();
+    const usage = "usage: <app> approvals [list [--all] | approve ID [--reason TEXT] | reject ID [--reason TEXT]]\n";
+    const table = comptime routes(ops);
+    const path = try arena.dupeSentinel(u8, options.db_path, 0);
+    var store = try host.Store.open(path);
+    defer store.close();
+    const app: host.App = .{ .io = init.io, .routes = &table, .store = &store };
+
+    const sub: []const u8 = if (args.len > 0) args[0] else "list";
+    if (std.mem.eql(u8, sub, "list")) {
+        const all = args.len > 1 and std.mem.eql(u8, args[1], "--all");
+        for (try app.approvals(arena, !all)) |doc| try out.writeStreamingAll(init.io, try std.mem.concat(arena, u8, &.{ doc, "\n" }));
+        return;
+    }
+    const approve = std.mem.eql(u8, sub, "approve");
+    if ((approve or std.mem.eql(u8, sub, "reject")) and (args.len == 2 or (args.len == 4 and std.mem.eql(u8, args[2], "--reason")))) {
+        const reason: ?[]const u8 = if (args.len == 4) args[3] else null;
+        const doc = app.decide(arena, args[1], approve, reason) catch |err| {
+            const msg = switch (err) {
+                error.ApprovalNotFound => "no such approval\n",
+                error.ApprovalNotPending => "approval is not pending (already decided or expired)\n",
+                else => return err,
+            };
+            try std.Io.File.stderr().writeStreamingAll(init.io, msg);
+            std.process.exit(1);
+        };
+        return out.writeStreamingAll(init.io, try std.mem.concat(arena, u8, &.{ doc, "\n" }));
+    }
+    try std.Io.File.stderr().writeStreamingAll(init.io, usage);
     std.process.exit(2);
 }
 
@@ -348,6 +389,7 @@ pub fn routes(comptime ops: anytype) [ops.len]host.Route {
                 .name = O.name,
                 .call = Adapter(O, contract.handlerOf(entry)).call,
                 .idempotency_key_required = O.idempotency_mode == .key_required,
+                .gated_effects = gatedEffects(O),
             };
         }
         for (ops) |entry| {
@@ -363,6 +405,19 @@ pub fn routes(comptime ops: anytype) [ops.len]host.Route {
         }
         const final = table;
         return final;
+    }
+}
+
+/// The declared effects of `O` that need a human's approval.
+fn gatedEffects(comptime O: type) []const host.EffectKind {
+    comptime {
+        var out: []const host.EffectKind = &.{};
+        for (O.declared_effects) |e| switch (e) {
+            .money => out = out ++ &[_]host.EffectKind{.money},
+            .irreversible => out = out ++ &[_]host.EffectKind{.irreversible},
+            else => {},
+        };
+        return out;
     }
 }
 

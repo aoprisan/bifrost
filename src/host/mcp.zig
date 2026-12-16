@@ -147,7 +147,10 @@ fn callTool(app: *const root.App, arena: std.mem.Allocator, id: Value, params: s
 fn toolResult(arena: std.mem.Allocator, id: Value, res: root.Response) !root.Response {
     const env = std.json.parseFromSliceLeaky(Value, arena, res.body, .{}) catch return rpcError(arena, 200, id, -32603, "Internal error");
     const ok = env.object.get("ok").?.bool;
-    const payload = env.object.get(if (ok) "data" else "error") orelse .null;
+    var payload = env.object.get(if (ok) "data" else "error") orelse .null;
+    // 202 approval_required: the approval URL goes with the error, so the caller can
+    // poll it (contract 2.2).
+    if (env.object.get("approval")) |url| if (payload == .object) try payload.object.put(arena, "approval", url);
     const text = try std.json.Stringify.valueAlloc(arena, payload, .{});
     var aw: std.Io.Writer.Allocating = .init(arena);
     const w = &aw.writer;

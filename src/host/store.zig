@@ -27,6 +27,12 @@ const schema =
     \\  op TEXT NOT NULL, idem_key TEXT NOT NULL, input_hash TEXT NOT NULL,
     \\  status INTEGER NOT NULL, response TEXT NOT NULL,
     \\  PRIMARY KEY (op, idem_key)) WITHOUT ROWID;
+    \\CREATE TABLE IF NOT EXISTS approvals (
+    \\  id TEXT PRIMARY KEY, op TEXT NOT NULL, idem_key TEXT NOT NULL, input TEXT NOT NULL,
+    \\  effects TEXT NOT NULL, status TEXT NOT NULL, requested_ns INTEGER NOT NULL,
+    \\  expires_ns INTEGER NOT NULL, decided_ns INTEGER NOT NULL DEFAULT 0, reason TEXT,
+    \\  trace TEXT NOT NULL, response TEXT) WITHOUT ROWID;
+    \\CREATE INDEX IF NOT EXISTS approvals_by_key ON approvals (op, idem_key);
 ;
 
 const added_columns = [_][:0]const u8{
@@ -44,7 +50,7 @@ pub const Store = struct {
     pub fn open(path: [:0]const u8) Error!Store {
         const db = sqlite.Db.open(path) catch return error.StoreFailed;
         errdefer db.close();
-        db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;") catch return error.StoreFailed;
+        db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;") catch return error.StoreFailed;
         db.exec(schema) catch return error.StoreFailed;
         // Columns added after v0.1.0; these fail harmlessly on databases that have them.
         for (added_columns) |sql| db.exec(sql) catch {};
@@ -226,6 +232,78 @@ pub const Store = struct {
         }) catch return error.StoreFailed;
     }
 };
+
+pub const Approval = struct {
+    id: []const u8,
+    op: []const u8,
+    idem_key: []const u8,
+    /// The request body awaiting approval.
+    input: []const u8,
+    /// JSON array of effects.
+    effects: []const u8,
+    /// `pending`, `approved` or `rejected` as stored; `expired` is derived on read.
+    status: []const u8,
+    requested_ns: i64,
+    expires_ns: i64,
+    /// 0 while pending.
+    decided_ns: i64 = 0,
+    reason: ?[]const u8 = null,
+    trace: []const u8,
+    /// The envelope of the call once it ran after approval.
+    response: ?[]const u8 = null,
+};
+
+const approval_columns = "id, op, idem_key, input, effects, status, requested_ns, expires_ns, decided_ns, reason, trace, response";
+
+fn approvalRow(st: sqlite.Stmt, arena: std.mem.Allocator) Error!Approval {
+    return .{
+        .id = (try st.text(arena, 0)).?,
+        .op = (try st.text(arena, 1)).?,
+        .idem_key = (try st.text(arena, 2)).?,
+        .input = (try st.text(arena, 3)).?,
+        .effects = (try st.text(arena, 4)).?,
+        .status = (try st.text(arena, 5)).?,
+        .requested_ns = st.int(6),
+        .expires_ns = st.int(7),
+        .decided_ns = st.int(8),
+        .reason = try st.text(arena, 9),
+        .trace = (try st.text(arena, 10)).?,
+        .response = try st.text(arena, 11),
+    };
+}
+
+pub fn saveApproval(s: *Store, a: Approval) Error!void {
+    s.db.run("INSERT OR REPLACE INTO approvals (" ++ approval_columns ++ ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", .{
+        a.id, a.op, a.idem_key, a.input, a.effects, a.status, a.requested_ns, a.expires_ns, a.decided_ns, a.reason, a.trace, a.response,
+    }) catch return error.StoreFailed;
+}
+
+pub fn loadApproval(s: *Store, arena: std.mem.Allocator, id: []const u8) Error!?Approval {
+    var st = s.db.prepare("SELECT " ++ approval_columns ++ " FROM approvals WHERE id = ?") catch return error.StoreFailed;
+    defer st.deinit();
+    st.bindAll(.{id}) catch return error.StoreFailed;
+    if (!(st.step() catch return error.StoreFailed)) return null;
+    return try approvalRow(st, arena);
+}
+
+/// The newest approval requested for `op` with Idempotency-Key `key`.
+pub fn approvalFor(s: *Store, arena: std.mem.Allocator, op: []const u8, key: []const u8) Error!?Approval {
+    var st = s.db.prepare("SELECT " ++ approval_columns ++ " FROM approvals WHERE op = ? AND idem_key = ? ORDER BY requested_ns DESC LIMIT 1") catch return error.StoreFailed;
+    defer st.deinit();
+    st.bindAll(.{ op, key }) catch return error.StoreFailed;
+    if (!(st.step() catch return error.StoreFailed)) return null;
+    return try approvalRow(st, arena);
+}
+
+/// Approvals, newest first; only stored-`pending` ones when `pending_only`.
+pub fn listApprovals(s: *Store, arena: std.mem.Allocator, pending_only: bool, limit: usize) Error![]const Approval {
+    var st = s.db.prepare("SELECT " ++ approval_columns ++ " FROM approvals WHERE (? = 0 OR status = 'pending') ORDER BY requested_ns DESC LIMIT ?") catch return error.StoreFailed;
+    defer st.deinit();
+    st.bindAll(.{ pending_only, limit }) catch return error.StoreFailed;
+    var out: std.ArrayList(Approval) = .empty;
+    while (st.step() catch return error.StoreFailed) try out.append(arena, try approvalRow(st, arena));
+    return out.items;
+}
 
 const Loaded = struct { version: i64, body: []const u8 };
 
