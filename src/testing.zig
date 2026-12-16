@@ -160,15 +160,23 @@ pub fn Harness(comptime ops: anytype) type {
             return h.store.recordCount();
         }
 
-        /// The recorded trace of a reply (`GET /_agent/trace/{id}`), or null when
-        /// none was kept (only operation calls are recorded).
+        /// The recorded trace of a reply (`GET /_agent/trace/{id}`, the contract's
+        /// document), or null when none was kept.
         pub fn trace(h: *Self, r: Reply) !?Reply {
             const id = r.envelope.get("trace").?.string;
             const t = try h.get(try std.fmt.allocPrint(h.arena(), "/_agent/trace/{s}", .{id}));
             return if (t.status == 200) t else null;
         }
 
-        /// Replay a recorded trace (the JSON of `GET /_agent/trace/{id}`, e.g. saved from
+        /// The replay record of a reply (`GET /_agent/trace/{id}/replay`), or null when
+        /// none was kept (only calls whose handler ran have one).
+        pub fn replayRecord(h: *Self, r: Reply) !?Reply {
+            const id = r.envelope.get("trace").?.string;
+            const t = try h.get(try std.fmt.allocPrint(h.arena(), "/_agent/trace/{s}/replay", .{id}));
+            return if (t.status == 200) t else null;
+        }
+
+        /// Replay a recorded trace (the JSON of `GET /_agent/trace/{id}/replay`, e.g. saved from
         /// production into a fixture) against this app's ops: the store holds exactly
         /// what the trace read, and the decision must come out the same. Fails with
         /// error.TraceDiverged, printing both decisions, when it does not.
