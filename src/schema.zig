@@ -104,11 +104,18 @@ pub const Extra = struct { name: []const u8, schema: []const u8, required: bool 
 /// The closed object schema of struct `T`, plus `extra` properties. Used for MCP tool
 /// inputs, which carry `idempotency_key` beside the operation's own input.
 pub fn objectSchema(comptime T: type, comptime extra: []const Extra) []const u8 {
+    return comptime objectSchemaSkipping(T, extra, null);
+}
+
+/// `objectSchema` without field `skip` (e.g. an output's `next_cursor`, which goes in
+/// the envelope rather than in `data`).
+pub fn objectSchemaSkipping(comptime T: type, comptime extra: []const Extra, comptime skip: ?[]const u8) []const u8 {
     comptime {
         const st = @typeInfo(T).@"struct";
         var props: []const u8 = "";
         var required: []const u8 = "";
         for (st.field_names, st.field_types, st.field_attrs) |n, ft, fa| {
+            if (skip) |k| if (std.mem.eql(u8, k, n)) continue;
             props = props ++ (if (props.len > 0) "," else "") ++ "\"" ++ n ++ "\":" ++ boundedSchema(ft, constraintOf(T, n));
             if (fa.default_value_ptr == null and @typeInfo(ft) != .optional)
                 required = required ++ (if (required.len > 0) "," else "") ++ "\"" ++ n ++ "\"";

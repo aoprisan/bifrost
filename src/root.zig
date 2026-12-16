@@ -55,6 +55,10 @@ pub fn op(comptime spec: anytype) type {
         if (untrusted_mod.untrustedPath(spec.Input)) |p|
             @compileError("bifrost: op \"" ++ spec.name ++ "\" takes an Untrusted value in its input at " ++ p ++
                 "; Untrusted marks output text (rule untrusted-in-input)");
+        if (@typeInfo(spec.Output) == .@"struct" and @hasField(spec.Output, "next_cursor") and
+            @FieldType(spec.Output, "next_cursor") != ?[]const u8)
+            @compileError("bifrost: op \"" ++ spec.name ++ "\" has Output.next_cursor of type " ++
+                @typeName(@FieldType(spec.Output, "next_cursor")) ++ "; a page cursor is ?[]const u8 (rule cursor-type)");
         for (effects) |e| {
             if (e != .read and idempotency != .key_required) {
                 @compileError("bifrost: op \"" ++ spec.name ++ "\" declares effect ." ++ @tagName(e) ++
@@ -83,7 +87,10 @@ pub fn op(comptime spec: anytype) type {
         pub const Errors = spec.Errors;
         pub const Result = (Errors || FrameworkError)!Output;
         pub const input_schema = schemaOf(Input);
-        pub const output_schema = schemaOf(Output);
+        /// An `Output` field `next_cursor: ?[]const u8` is a page cursor: it goes in the
+        /// envelope as `next_cursor`, not in `data`, and not in the output schema.
+        pub const has_cursor = @hasField(Output, "next_cursor");
+        pub const output_schema = if (has_cursor) schema.objectSchemaSkipping(Output, &.{}, "next_cursor") else schemaOf(Output);
         pub const next = if (@hasField(S, "next")) spec.next else .{};
         pub const cost: ?u32 = if (@hasField(S, "cost")) spec.cost else null;
         pub const breaking: ?[]const u8 = if (@hasField(S, "breaking")) spec.breaking else null;
@@ -186,6 +193,16 @@ pub const Ctx = struct {
     /// Up to `limit` records of `T`, ordered by id. Not re-checked at commit.
     pub fn list(ctx: *Ctx, comptime T: type, limit: usize) FrameworkError![]T {
         const bodies = try ctx.tx.list(comptime tableOf(T), limit);
+        const out = try ctx.arena.alloc(T, bodies.len);
+        for (bodies, out) |b, *o| o.* = try decodeRecord(T, ctx.arena, b);
+        return out;
+    }
+
+    /// Up to `limit` records of `T` with ids after `after` (exclusive), ordered by id:
+    /// one page of a cursor walk. Pass the last id of the previous page, or null to
+    /// start; when a full page comes back, its last id is the next cursor.
+    pub fn listAfter(ctx: *Ctx, comptime T: type, after: ?[]const u8, limit: usize) FrameworkError![]T {
+        const bodies = try ctx.tx.listAfter(comptime tableOf(T), after, limit);
         const out = try ctx.arena.alloc(T, bodies.len);
         for (bodies, out) |b, *o| o.* = try decodeRecord(T, ctx.arena, b);
         return out;
@@ -354,9 +371,30 @@ fn Adapter(comptime O: type, comptime handler: anytype) type {
             };
             var ctx: Ctx = .{ .arena = c.arena, .mode = c.mode, .tx = c.tx, .declared = O.declared_effects };
             const output = handler(&ctx, input) catch |err| return .{ .err = problemFor(O, err) };
+            if (comptime O.has_cursor) {
+                const data = std.json.Stringify.valueAlloc(c.arena, WithoutCursor(O.Output){ .v = output }, .{}) catch
+                    return .{ .err = internal("Out of memory encoding the output", true) };
+                return .{ .ok = .{ .data = data, .next_cursor = output.next_cursor } };
+            }
             const data = std.json.Stringify.valueAlloc(c.arena, output, .{}) catch
                 return .{ .err = internal("Out of memory encoding the output", true) };
             return .{ .ok = .{ .data = data } };
+        }
+    };
+}
+
+/// Serialises an output struct without its `next_cursor` member.
+fn WithoutCursor(comptime T: type) type {
+    return struct {
+        v: T,
+        pub fn jsonStringify(self: @This(), jw: anytype) !void {
+            try jw.beginObject();
+            inline for (@typeInfo(T).@"struct".field_names) |n| {
+                if (comptime std.mem.eql(u8, n, "next_cursor")) continue;
+                try jw.objectField(n);
+                try jw.write(@field(self.v, n));
+            }
+            try jw.endObject();
         }
     };
 }
