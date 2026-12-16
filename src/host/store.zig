@@ -33,6 +33,14 @@ const schema =
     \\  expires_ns INTEGER NOT NULL, decided_ns INTEGER NOT NULL DEFAULT 0, reason TEXT,
     \\  trace TEXT NOT NULL, response TEXT) WITHOUT ROWID;
     \\CREATE INDEX IF NOT EXISTS approvals_by_key ON approvals (op, idem_key);
+    \\CREATE TABLE IF NOT EXISTS jobs (
+    \\  id TEXT PRIMARY KEY, op TEXT NOT NULL, idem_key TEXT NOT NULL, input TEXT NOT NULL,
+    \\  input_hash TEXT NOT NULL, commit_token TEXT, status TEXT NOT NULL,
+    \\  created_ns INTEGER NOT NULL, updated_ns INTEGER NOT NULL, trace TEXT NOT NULL,
+    \\  response TEXT, response_status INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+    \\CREATE INDEX IF NOT EXISTS jobs_by_key ON jobs (op, idem_key);
+    \\CREATE INDEX IF NOT EXISTS jobs_by_token ON jobs (commit_token);
+    \\CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs (status, created_ns);
 ;
 
 const added_columns = [_][:0]const u8{
@@ -302,6 +310,92 @@ pub fn listApprovals(s: *Store, arena: std.mem.Allocator, pending_only: bool, li
     st.bindAll(.{ pending_only, limit }) catch return error.StoreFailed;
     var out: std.ArrayList(Approval) = .empty;
     while (st.step() catch return error.StoreFailed) try out.append(arena, try approvalRow(st, arena));
+    return out.items;
+}
+
+/// One background run of an operation (contract 2.1), as stored.
+pub const Job = struct {
+    id: []const u8,
+    op: []const u8,
+    /// The starting call's Idempotency-Key, or "" when it had none.
+    idem_key: []const u8,
+    /// The request body the job runs with (for a commit: the plan's input).
+    input: []const u8,
+    /// `hashHex` of `input`: a retry with the same key must send the same input.
+    input_hash: []const u8,
+    /// Set when the job applies a plan (`POST /op/{name}/commit`) instead of a live call.
+    commit_token: ?[]const u8 = null,
+    /// `queued`, `running`, `succeeded`, `failed` or `cancelled`.
+    status: []const u8,
+    created_ns: i64,
+    updated_ns: i64,
+    /// The starting request's trace while queued, then the trace of the run.
+    trace: []const u8,
+    /// The run's envelope, once `succeeded` or `failed`.
+    response: ?[]const u8 = null,
+    /// The HTTP status of `response`.
+    response_status: u16 = 0,
+};
+
+const job_columns = "id, op, idem_key, input, input_hash, commit_token, status, created_ns, updated_ns, trace, response, response_status";
+
+fn jobRow(st: sqlite.Stmt, arena: std.mem.Allocator) Error!Job {
+    return .{
+        .id = (try st.text(arena, 0)).?,
+        .op = (try st.text(arena, 1)).?,
+        .idem_key = (try st.text(arena, 2)).?,
+        .input = (try st.text(arena, 3)).?,
+        .input_hash = (try st.text(arena, 4)).?,
+        .commit_token = try st.text(arena, 5),
+        .status = (try st.text(arena, 6)).?,
+        .created_ns = st.int(7),
+        .updated_ns = st.int(8),
+        .trace = (try st.text(arena, 9)).?,
+        .response = try st.text(arena, 10),
+        .response_status = @intCast(st.int(11)),
+    };
+}
+
+pub fn saveJob(s: *Store, j: Job) Error!void {
+    s.db.run("INSERT OR REPLACE INTO jobs (" ++ job_columns ++ ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", .{
+        j.id, j.op, j.idem_key, j.input, j.input_hash, j.commit_token, j.status, j.created_ns, j.updated_ns, j.trace, j.response, @as(i64, j.response_status),
+    }) catch return error.StoreFailed;
+}
+
+fn oneJob(s: *Store, arena: std.mem.Allocator, comptime where: []const u8, args: anytype) Error!?Job {
+    var st = s.db.prepare("SELECT " ++ job_columns ++ " FROM jobs WHERE " ++ where ++ " LIMIT 1") catch return error.StoreFailed;
+    defer st.deinit();
+    st.bindAll(args) catch return error.StoreFailed;
+    if (!(st.step() catch return error.StoreFailed)) return null;
+    return try jobRow(st, arena);
+}
+
+pub fn loadJob(s: *Store, arena: std.mem.Allocator, id: []const u8) Error!?Job {
+    return oneJob(s, arena, "id = ?", .{id});
+}
+
+/// The newest job started for `op` with Idempotency-Key `key`.
+pub fn jobFor(s: *Store, arena: std.mem.Allocator, op: []const u8, key: []const u8) Error!?Job {
+    return oneJob(s, arena, "op = ? AND idem_key = ? ORDER BY created_ns DESC", .{ op, key });
+}
+
+/// The job started by committing plan `token`.
+pub fn jobForToken(s: *Store, arena: std.mem.Allocator, token: []const u8) Error!?Job {
+    return oneJob(s, arena, "commit_token = ?", .{token});
+}
+
+/// The oldest job still to run: `queued`, or `running` left behind by a stopped process.
+pub fn nextJob(s: *Store, arena: std.mem.Allocator) Error!?Job {
+    return oneJob(s, arena, "status IN ('queued', 'running') ORDER BY created_ns, id", .{});
+}
+
+/// Jobs, newest first; only queued and running ones when `active_only`.
+pub fn listJobs(s: *Store, arena: std.mem.Allocator, active_only: bool, limit: usize) Error![]const Job {
+    var st = s.db.prepare("SELECT " ++ job_columns ++ " FROM jobs WHERE (? = 0 OR status IN ('queued', 'running')) ORDER BY created_ns DESC LIMIT ?") catch return error.StoreFailed;
+    defer st.deinit();
+    st.bindAll(.{ active_only, limit }) catch return error.StoreFailed;
+    var out: std.ArrayList(Job) = .empty;
+    while (st.step() catch return error.StoreFailed) try out.append(arena, try jobRow(st, arena));
     return out.items;
 }
 

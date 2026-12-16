@@ -93,6 +93,9 @@ pub const Request = struct {
     /// `X-Agent-Budget`: the approximate number of tokens the caller wants a response
     /// to stay under (contract section 7); null when absent or not a number.
     budget: ?usize = null,
+    /// The `Accept` header asks for `text/event-stream` (a job's status as server-sent
+    /// events, contract 2.1).
+    event_stream: bool = false,
 
     pub const Method = enum { GET, POST, other };
 };
@@ -107,6 +110,9 @@ pub const Response = struct {
     replayed: bool = false,
     /// Sent as the `Mcp-Session-Id` header (MCP `initialize`).
     mcp_session: ?[]const u8 = null,
+    /// Set (with an empty `body`) when the answer is the job with this id as server-sent
+    /// events: the transport sends the headers and then calls `App.streamJob`.
+    job_stream: ?[]const u8 = null,
 };
 
 /// One help hint in a problem: an operation that can fix the error, and why.
@@ -151,6 +157,11 @@ pub const Call = struct {
     /// The call's clock reading (Unix nanoseconds). Handlers that need the time use this,
     /// not the system clock: it is recorded in the replay record and reused on replay.
     now_ns: i64 = 0,
+    /// Set when the host only needs the input checked (a job's start, contract 2.1):
+    /// decode `body` and return `.ok` (any data) or the input's `Problem`, without running
+    /// the handler. An adapter that ignores this runs the handler, which is harmless but
+    /// slower: the host discards the writes of such a call.
+    validate_only: bool = false,
     /// Reads and writes for this call. Writes are applied in `.live` mode and only
     /// recorded in `.plan` mode; either way the host commits or discards them.
     tx: *Tx,
@@ -166,7 +177,14 @@ pub const Route = struct {
     /// for a human (202 `approval_required`) unless `App.auto_approve` is set.
     /// Such ops must also set `idempotency_key_required`.
     gated_effects: []const EffectKind = &.{},
+    /// The op runs in the background (contract 2.1): a live call or a commit answers 202
+    /// `job_started` with a `job` URL once its input is valid, and `App.runJobs` runs it.
+    job: bool = false,
 };
+
+/// How often the transport's worker looks for queued jobs, and how often a job's event
+/// stream looks for a change.
+pub const job_poll_ns: i64 = 50 * std.time.ns_per_ms;
 
 /// How long a pending approval waits for a human before it expires.
 pub const approval_ttl_ns: i64 = 24 * std.time.ns_per_hour;
@@ -197,7 +215,7 @@ pub const App = struct {
     fn route(app: *const App, arena: std.mem.Allocator, req: Request, trace: []const u8) !Response {
         if (std.mem.eql(u8, req.path, "/mcp")) return mcp.handle(app, arena, req, trace);
         if (req.method == .GET) {
-            if (try app.document(arena, req.path, trace)) |res| return res;
+            if (try app.document(arena, req, trace)) |res| return res;
         }
         const prefix = "/op/";
         if (!std.mem.startsWith(u8, req.path, prefix)) {
@@ -259,12 +277,54 @@ pub const App = struct {
         app.store.mutex.lockUncancelable(app.io);
         defer app.store.mutex.unlock(app.io);
         var rec: Recording = .{};
-        const res = if (mode == .live and app.gates(r))
-            try app.gate(arena, r, body, key.?, trace, &rec)
-        else
-            try app.execute(arena, r, mode, body, key, trace, null, null, &rec);
+        const res = try app.dispatch(arena, r, mode, body, key, trace, &rec);
         app.record(arena, trace, r.name, @tagName(mode), body, key, started, res, rec);
         return res;
+    }
+
+    /// `run` without the lock and the trace: a job's replay, the approval gate, a job's
+    /// start, or the call itself.
+    fn dispatch(app: *const App, arena: std.mem.Allocator, r: Route, mode: Mode, body: []const u8, key: ?[]const u8, trace: []const u8, rec: *Recording) !Response {
+        if (mode == .live and r.job) if (key) |k| if (try store_mod.jobFor(app.store, arena, r.name, k)) |j| {
+            if (try jobReplay(arena, j, try store_mod.hashHex(arena, body), trace)) |res| return res;
+        };
+        if (mode == .live and app.gates(r)) return app.gate(arena, r, body, key.?, trace, rec);
+        if (mode == .live and r.job) return app.startJob(arena, r, body, key, trace);
+        return app.execute(arena, r, mode, body, key, trace, null, null, rec);
+    }
+
+    /// A live call of a job op: check the input (the handler does not run), then queue
+    /// the job and answer 202 `job_started`. Input errors are answered at once.
+    fn startJob(app: *const App, arena: std.mem.Allocator, r: Route, body: []const u8, key: ?[]const u8, trace: []const u8) !Response {
+        const now = app.nowNs();
+        try app.store.begin();
+        var tx: Tx = .{ .store = app.store, .arena = arena, .mode = .plan, .op = r.name, .id_seed = key orelse "job" };
+        const call: Call = .{ .arena = arena, .mode = .plan, .body = body, .idempotency_key = key, .now_ns = now, .validate_only = true, .tx = &tx };
+        const outcome = r.call(&call);
+        app.store.rollback();
+        switch (outcome) {
+            .err => |p| return problemResponse(arena, trace, p),
+            .ok => {},
+        }
+        return app.enqueueJob(arena, r.name, body, key orelse "", null, trace, now);
+    }
+
+    /// Store a queued job and answer 202 `job_started` with its URL.
+    fn enqueueJob(app: *const App, arena: std.mem.Allocator, op: []const u8, input: []const u8, key: []const u8, token: ?[]const u8, trace: []const u8, now: i64) !Response {
+        const id = try std.fmt.allocPrint(arena, "job_{s}", .{try app.randomHex(arena, 12)});
+        try store_mod.saveJob(app.store, .{
+            .id = id,
+            .op = op,
+            .idem_key = key,
+            .input = input,
+            .input_hash = try store_mod.hashHex(arena, input),
+            .commit_token = token,
+            .status = "queued",
+            .created_ns = now,
+            .updated_ns = now,
+            .trace = trace,
+        });
+        return jobResponse(arena, trace, id);
     }
 
     fn gates(app: *const App, r: Route) bool {
@@ -370,7 +430,12 @@ pub const App = struct {
             const trace = app.newTraceId(&trace_buf);
             const started = std.Io.Clock.real.now(app.io).nanoseconds;
             var rec: Recording = .{};
-            const res = try app.execute(arena, r, .live, a.input, a.idem_key, trace, null, null, &rec);
+            // A job op's approval starts its job (contract 2.1); the approval's response
+            // is then the 202 job_started envelope.
+            const res = if (r.job)
+                try app.enqueueJob(arena, r.name, a.input, a.idem_key, null, trace, now)
+            else
+                try app.execute(arena, r, .live, a.input, a.idem_key, trace, null, null, &rec);
             app.record(arena, trace, r.name, "live", a.input, a.idem_key, started, res, rec);
             a.status = "approved";
             a.response = res.body;
@@ -379,6 +444,128 @@ pub const App = struct {
         }
         try store_mod.saveApproval(app.store, a);
         return approvalJson(arena, a, now);
+    }
+
+    /// Run queued jobs one after another until none is left, and return how many ran.
+    /// The transport's worker calls this every `job_poll_ns`; tests call it to run jobs
+    /// at a point they choose. A run is a live call (or, for a job a commit started, the
+    /// plan's commit) with the job's Idempotency-Key, recorded under a new trace; its
+    /// envelope becomes the job's `response`. A job left `running` by a stopped process
+    /// runs again. `gpa` backs one arena per job.
+    pub fn runJobs(app: *const App, gpa: std.mem.Allocator) !usize {
+        var n: usize = 0;
+        while (true) {
+            var state: std.heap.ArenaAllocator = .init(gpa);
+            defer state.deinit();
+            if (!try app.runNextJob(state.allocator())) return n;
+            n += 1;
+        }
+    }
+
+    fn runNextJob(app: *const App, arena: std.mem.Allocator) !bool {
+        var trace_buf: [trace_len]u8 = undefined;
+        const trace = app.newTraceId(&trace_buf);
+        const id = (try app.claimJob(arena, trace)) orelse return false;
+        // The lock was released in between, so a GET or an event stream sees `running`.
+        app.store.mutex.lockUncancelable(app.io);
+        defer app.store.mutex.unlock(app.io);
+        var j = (try store_mod.loadJob(app.store, arena, id)) orelse return true;
+        if (!std.mem.eql(u8, j.status, "running")) return true;
+        const key: ?[]const u8 = if (j.idem_key.len > 0) j.idem_key else null;
+        const body = if (j.commit_token) |token| try std.json.Stringify.valueAlloc(arena, .{ .commit_token = token }, .{}) else j.input;
+        const started = std.Io.Clock.real.now(app.io).nanoseconds;
+        var rec: Recording = .{};
+        const res: Response = if (app.find(j.op)) |r| blk: {
+            const out = if (j.commit_token != null)
+                app.commitLocked(arena, body, key, trace, r, &rec, true)
+            else
+                app.execute(arena, r, .live, body, key, trace, null, null, &rec);
+            break :blk out catch |err| {
+                var p = Problem.framework(500, "internal", "Internal error");
+                p.detail = @errorName(err);
+                p.retryable = true;
+                break :blk try problemResponse(arena, trace, p);
+            };
+        } else try problemResponse(arena, trace, Problem.framework(500, "internal", "The job's operation is no longer served"));
+        app.record(arena, trace, j.op, if (j.commit_token != null) "commit" else "live", body, key, started, res, rec);
+        j.status = if (res.status == 200) "succeeded" else "failed";
+        j.response = res.body;
+        j.response_status = res.status;
+        j.updated_ns = app.nowNs();
+        try store_mod.saveJob(app.store, j);
+        return true;
+    }
+
+    /// Mark the next job to run as `running` under `trace`; its id, or null.
+    fn claimJob(app: *const App, arena: std.mem.Allocator, trace: []const u8) !?[]const u8 {
+        app.store.mutex.lockUncancelable(app.io);
+        defer app.store.mutex.unlock(app.io);
+        var j = (try store_mod.nextJob(app.store, arena)) orelse return null;
+        j.status = "running";
+        j.trace = try arena.dupe(u8, trace);
+        j.updated_ns = app.nowNs();
+        try store_mod.saveJob(app.store, j);
+        return j.id;
+    }
+
+    /// The job document served at `/_agent/jobs/{id}`, or null.
+    pub fn job(app: *const App, arena: std.mem.Allocator, id: []const u8) !?[]const u8 {
+        app.store.mutex.lockUncancelable(app.io);
+        defer app.store.mutex.unlock(app.io);
+        const j = (try store_mod.loadJob(app.store, arena, id)) orelse return null;
+        return try jobJson(arena, j);
+    }
+
+    /// Job documents, newest first (only queued and running ones when `active_only`).
+    pub fn jobs(app: *const App, arena: std.mem.Allocator, active_only: bool) ![]const []const u8 {
+        app.store.mutex.lockUncancelable(app.io);
+        defer app.store.mutex.unlock(app.io);
+        var out: std.ArrayList([]const u8) = .empty;
+        for (try store_mod.listJobs(app.store, arena, active_only, 1000)) |j| try out.append(arena, try jobJson(arena, j));
+        return out.items;
+    }
+
+    pub const CancelError = error{ JobNotFound, JobNotQueued };
+
+    /// Cancel queued job `id`: it never runs, and a retry with its Idempotency-Key starts
+    /// a new job. A running or finished job cannot be cancelled. Returns the job document.
+    /// The contract defines no cancel request, so this is not reachable over HTTP; it is
+    /// `<app> jobs cancel ID`.
+    pub fn cancelJob(app: *const App, arena: std.mem.Allocator, id: []const u8) ![]const u8 {
+        app.store.mutex.lockUncancelable(app.io);
+        defer app.store.mutex.unlock(app.io);
+        var j = (try store_mod.loadJob(app.store, arena, id)) orelse return error.JobNotFound;
+        if (!std.mem.eql(u8, j.status, "queued")) return error.JobNotQueued;
+        j.status = "cancelled";
+        j.updated_ns = app.nowNs();
+        try store_mod.saveJob(app.store, j);
+        return jobJson(arena, j);
+    }
+
+    /// Send job `id` as server-sent events until it ends (contract 2.1): one event per
+    /// status change, named after the status, whose `data` is the job document, then
+    /// return. Returns at once for an unknown job. `sink.send(bytes)` writes one event;
+    /// `gpa` backs the scratch memory of each look at the job.
+    pub fn streamJob(app: *const App, gpa: std.mem.Allocator, id: []const u8, sink: anytype) !void {
+        var last_buf: [16]u8 = undefined;
+        var last: []const u8 = "";
+        while (true) {
+            var state: std.heap.ArenaAllocator = .init(gpa);
+            defer state.deinit();
+            const arena = state.allocator();
+            const j = blk: {
+                app.store.mutex.lockUncancelable(app.io);
+                defer app.store.mutex.unlock(app.io);
+                break :blk try store_mod.loadJob(app.store, arena, id);
+            } orelse return;
+            if (!std.mem.eql(u8, j.status, last)) {
+                try sink.send(try std.fmt.allocPrint(arena, "event: {s}\ndata: {s}\n\n", .{ j.status, try jobJson(arena, j) }));
+                @memcpy(last_buf[0..j.status.len], j.status);
+                last = last_buf[0..j.status.len];
+            }
+            if (jobEnded(j.status)) return;
+            try app.io.sleep(.fromNanoseconds(job_poll_ns), .awake);
+        }
     }
 
     fn nowNs(app: *const App) i64 {
@@ -475,17 +662,23 @@ pub const App = struct {
         app.store.mutex.lockUncancelable(app.io);
         defer app.store.mutex.unlock(app.io);
         var rec: Recording = .{};
-        const res = try app.commitLocked(arena, body, key, trace, r, &rec);
+        const res = try app.commitLocked(arena, body, key, trace, r, &rec, false);
         app.record(arena, trace, r.name, "commit", body, key, started, res, rec);
         return res;
     }
 
-    fn commitLocked(app: *const App, arena: std.mem.Allocator, body: []const u8, key: ?[]const u8, trace: []const u8, r: Route, rec: *Recording) !Response {
+    /// `in_job`: the commit runs as the job a commit of a job op queued; it applies the
+    /// plan instead of queueing it again, even if the plan expired while queued.
+    fn commitLocked(app: *const App, arena: std.mem.Allocator, body: []const u8, key: ?[]const u8, trace: []const u8, r: Route, rec: *Recording, in_job: bool) !Response {
         const Body = struct { commit_token: []const u8 };
         const in = std.json.parseFromSliceLeaky(Body, arena, body, .{ .allocate = .alloc_always }) catch {
             var p = Problem.framework(400, "invalid_input", "Commit body must be {\"commit_token\": \"ct_...\"}");
             p.path = "/commit_token";
             return problemResponse(arena, trace, p);
+        };
+        // A retried commit of a job op: the job it started, or the job's response.
+        if (r.job and !in_job) if (try store_mod.jobForToken(app.store, arena, in.commit_token)) |j| {
+            if (try jobReplay(arena, j, j.input_hash, trace)) |res| return res;
         };
 
         try app.store.begin();
@@ -507,7 +700,7 @@ pub const App = struct {
             p.detail = try std.fmt.allocPrint(arena, "this token was issued by \"{s}\"; POST it to /op/{s}/commit", .{ plan.op, plan.op });
             return problemResponse(arena, trace, p);
         }
-        if (plan.used or std.Io.Clock.real.now(app.io).nanoseconds >= plan.expires_ns) {
+        if (plan.used or (!in_job and std.Io.Clock.real.now(app.io).nanoseconds >= plan.expires_ns)) {
             var p = expired;
             p.detail = if (plan.used) "this plan was already committed" else "this plan expired";
             p.next = try replan(arena, r.name);
@@ -530,6 +723,13 @@ pub const App = struct {
             // The plan goes to a human; approving it runs the call with the plan's input.
             try app.store.markPlanUsed(in.commit_token);
             const res = try app.requestApproval(arena, r, plan.input, plan.idem_key, try store_mod.effectsOf(arena, plan.writes), trace, app.nowNs());
+            try app.store.commit();
+            done = true;
+            return res;
+        }
+        if (r.job and !in_job) {
+            // The plan is valid now; the job applies it (and checks it again) later.
+            const res = try app.enqueueJob(arena, r.name, plan.input, plan.idem_key, in.commit_token, trace, app.nowNs());
             try app.store.commit();
             done = true;
             return res;
@@ -573,7 +773,8 @@ pub const App = struct {
     }
 
     /// GET discovery documents; null when `path` is not one.
-    fn document(app: *const App, arena: std.mem.Allocator, path: []const u8, trace: []const u8) !?Response {
+    fn document(app: *const App, arena: std.mem.Allocator, req: Request, trace: []const u8) !?Response {
+        const path = req.path;
         const d = app.docs;
         if (std.mem.eql(u8, path, "/openapi.json")) return .{ .status = 200, .body = d.openapi };
         if (std.mem.eql(u8, path, "/llms.txt")) return .{ .status = 200, .body = d.llms, .content_type = "text/plain; charset=utf-8" };
@@ -590,6 +791,17 @@ pub const App = struct {
             if (try found) |t| return .{ .status = 200, .body = t };
             var p = Problem.framework(404, "trace_not_found", "No such trace");
             p.detail = "traces are kept for operation calls (POST /op/..., MCP tools/call), the most recent 10000; /replay exists only for calls whose handler ran";
+            return try problemResponse(arena, trace, p);
+        }
+        const jobs_prefix = "/_agent/jobs/";
+        if (std.mem.startsWith(u8, path, jobs_prefix)) {
+            const id = path[jobs_prefix.len..];
+            if (try app.job(arena, id)) |doc| {
+                if (req.event_stream) return .{ .status = 200, .body = "", .content_type = "text/event-stream", .job_stream = id };
+                return .{ .status = 200, .body = doc };
+            }
+            var p = Problem.framework(404, "job_not_found", "No such job");
+            p.detail = "job ids come from the `job` URL of a 202 job_started response";
             return try problemResponse(arena, trace, p);
         }
         const approvals_prefix = "/_agent/approvals/";
@@ -815,7 +1027,7 @@ fn contractTraceJson(arena: std.mem.Allocator, t: TraceInput) ![]const u8 {
     const code: ?[]const u8 = if (ok) null else env.get("error").?.object.get("code").?.string;
     const outcome = if (t.res.replayed)
         "replayed"
-    else if (t.res.status == 202 or (code != null and std.mem.eql(u8, code.?, "approval_required")))
+    else if (code != null and std.mem.eql(u8, code.?, "approval_required"))
         "approval_required"
     else if (ok) "ok" else "error";
     try w.objectField("outcome");
@@ -1066,6 +1278,61 @@ fn approvalResponse(arena: std.mem.Allocator, trace: []const u8, id: []const u8)
     try std.json.Stringify.value(url, .{}, &aw.writer);
     try aw.writer.writeAll("}");
     return .{ .status = 202, .body = aw.written() };
+}
+
+/// 202 `job_started` with the job's URL in `job` (contract 2.1).
+fn jobResponse(arena: std.mem.Allocator, trace: []const u8, id: []const u8) !Response {
+    var p = Problem.framework(202, "job_started", "The call runs as a job");
+    p.detail = "the operation runs in the background; GET the job URL (or stream it with Accept: text/event-stream) until its status is succeeded or failed, when its response holds the result; retrying with the same Idempotency-Key returns this job or, once it ended, its response";
+    const res = try problemResponse(arena, trace, p);
+    const url = try std.fmt.allocPrint(arena, "/_agent/jobs/{s}", .{id});
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    try aw.writer.writeAll(res.body[0 .. res.body.len - 1]);
+    try aw.writer.writeAll(",\"job\":");
+    try std.json.Stringify.value(url, .{}, &aw.writer);
+    try aw.writer.writeAll("}");
+    return .{ .status = 202, .body = aw.written() };
+}
+
+/// The answer to a retry of the call that started job `j`: 422 for different input, 202
+/// with the same job URL while it runs, the job's response once it ended; null for a
+/// cancelled job (the retry starts a new one).
+fn jobReplay(arena: std.mem.Allocator, j: store_mod.Job, input_hash: []const u8, trace: []const u8) !?Response {
+    if (std.mem.eql(u8, j.status, "cancelled")) return null;
+    if (!std.mem.eql(u8, j.input_hash, input_hash)) return try problemResponse(arena, trace, keyReused(j.op));
+    if (j.response) |body| return .{ .status = j.response_status, .body = try retrace(arena, body, trace), .replayed = true };
+    var res = try jobResponse(arena, trace, j.id);
+    res.replayed = true;
+    return res;
+}
+
+fn jobEnded(status: []const u8) bool {
+    return std.mem.eql(u8, status, "succeeded") or std.mem.eql(u8, status, "failed") or std.mem.eql(u8, status, "cancelled");
+}
+
+/// The job document (contract schema job.schema.json).
+fn jobJson(arena: std.mem.Allocator, j: store_mod.Job) ![]const u8 {
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    const w = &aw.writer;
+    try w.writeAll("{\"id\":");
+    try std.json.Stringify.value(j.id, .{}, w);
+    try w.writeAll(",\"op\":");
+    try std.json.Stringify.value(j.op, .{}, w);
+    try w.writeAll(",\"status\":");
+    try std.json.Stringify.value(j.status, .{}, w);
+    try w.writeAll(",\"created_at\":");
+    try std.json.Stringify.value(try rfc3339(arena, j.created_ns), .{}, w);
+    try w.writeAll(",\"updated_at\":");
+    try std.json.Stringify.value(try rfc3339(arena, j.updated_ns), .{}, w);
+    try w.writeAll(",\"trace\":");
+    try std.json.Stringify.value(j.trace, .{}, w);
+    const ended = std.mem.eql(u8, j.status, "succeeded") or std.mem.eql(u8, j.status, "failed");
+    if (ended) if (j.response) |res| {
+        try w.writeAll(",\"response\":");
+        try w.writeAll(res);
+    };
+    try w.writeAll("}");
+    return aw.written();
 }
 
 /// The approval document (contract schema approval.schema.json).
@@ -1391,4 +1658,235 @@ test "rfc3339" {
     var buf: [64]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
     try testing.expectEqualStrings("2026-12-15T12:05:00Z", try rfc3339(fba.allocator(), 1_797_336_300 * std.time.ns_per_s));
+}
+
+const job_routes = struct {
+    /// Records its input as a `things` record. Input "bad" is invalid; "boom" fails.
+    fn work(c: *const Call) Outcome {
+        if (std.mem.indexOf(u8, c.body, "bad") != null) {
+            var p = Problem.framework(400, "invalid_input", "bad input");
+            p.path = "/x";
+            return .{ .err = p };
+        }
+        if (c.validate_only) return .{ .ok = .{ .data = "null" } };
+        if (std.mem.indexOf(u8, c.body, "boom") != null)
+            return .{ .err = .{ .status = 422, .code = "boom", .type = "urn:op:test.job:boom", .title = "Boom" } };
+        const id = c.tx.newId("th") catch return .{ .err = Problem.framework(500, "internal", "store") };
+        c.tx.insert("things", id, c.body) catch return .{ .err = Problem.framework(500, "internal", "store") };
+        return .{ .ok = .{ .data = std.fmt.allocPrint(c.arena, "{{\"id\":\"{s}\"}}", .{id}) catch return .{ .err = Problem.framework(500, "internal", "oom") } } };
+    }
+    const all = [_]Route{
+        .{ .name = "test.job", .call = work, .idempotency_key_required = true, .job = true },
+        .{ .name = "test.free", .call = work, .job = true },
+        .{ .name = "test.gated", .call = work, .idempotency_key_required = true, .job = true, .gated_effects = &.{.money} },
+    };
+};
+
+const JobFixture = struct {
+    store: Store,
+    app: App = undefined,
+
+    fn init(f: *JobFixture) !void {
+        f.store = try Store.open(":memory:");
+        f.app = .{ .io = testing.io, .routes = &job_routes.all, .store = &f.store };
+    }
+
+    fn call(f: *JobFixture, arena: std.mem.Allocator, req: Request) !struct { Response, std.json.ObjectMap } {
+        const res = f.app.handle(arena, req);
+        return .{ res, (try std.json.parseFromSliceLeaky(std.json.Value, arena, res.body, .{})).object };
+    }
+
+    fn get(f: *JobFixture, arena: std.mem.Allocator, url: []const u8) !std.json.ObjectMap {
+        const res = f.app.handle(arena, .{ .method = .GET, .path = url });
+        try testing.expectEqual(@as(u16, 200), res.status);
+        return (try std.json.parseFromSliceLeaky(std.json.Value, arena, res.body, .{})).object;
+    }
+};
+
+test "jobs: 202 job_started, same URL on retry, response once run" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var f: JobFixture = .{ .store = undefined };
+    try f.init();
+    defer f.store.close();
+
+    const req: Request = .{ .method = .POST, .path = "/op/test.job", .body = "{\"n\":1}", .idempotency_key = "k1" };
+    const res, const env = try f.call(arena, req);
+    try testing.expectEqual(@as(u16, 202), res.status);
+    try testing.expect(!env.get("ok").?.bool);
+    try testing.expectEqualStrings("job_started", env.get("error").?.object.get("code").?.string);
+    try testing.expect(!env.get("error").?.object.get("retryable").?.bool);
+    const url = env.get("job").?.string;
+    try testing.expect(std.mem.startsWith(u8, url, "/_agent/jobs/job_"));
+    try testing.expectEqual(@as(usize, 0), try f.store.recordCount());
+
+    const queued = try f.get(arena, url);
+    try testing.expectEqualStrings("queued", queued.get("status").?.string);
+    try testing.expect(queued.get("response") == null);
+    try testing.expectEqualStrings(env.get("trace").?.string, queued.get("trace").?.string);
+
+    const again, const again_env = try f.call(arena, req);
+    try testing.expectEqual(@as(u16, 202), again.status);
+    try testing.expect(again.replayed);
+    try testing.expectEqualStrings(url, again_env.get("job").?.string);
+    const other, _ = try f.call(arena, .{ .method = .POST, .path = "/op/test.job", .body = "{\"n\":2}", .idempotency_key = "k1" });
+    try testing.expectEqual(@as(u16, 422), other.status);
+
+    try testing.expectEqual(@as(usize, 1), try f.app.runJobs(testing.allocator));
+    try testing.expectEqual(@as(usize, 0), try f.app.runJobs(testing.allocator));
+    try testing.expectEqual(@as(usize, 1), try f.store.recordCount());
+
+    const done = try f.get(arena, url);
+    try testing.expectEqualStrings("succeeded", done.get("status").?.string);
+    const response = done.get("response").?.object;
+    try testing.expect(response.get("ok").?.bool);
+    try testing.expectEqualStrings(done.get("trace").?.string, response.get("trace").?.string);
+    const run_trace = try f.get(arena, try std.fmt.allocPrint(arena, "/_agent/trace/{s}", .{done.get("trace").?.string}));
+    try testing.expectEqualStrings("ok", run_trace.get("decision").?.object.get("outcome").?.string);
+    try testing.expectEqual(@as(usize, 1), run_trace.get("effects").?.array.items.len);
+    const start_trace = try f.get(arena, try std.fmt.allocPrint(arena, "/_agent/trace/{s}", .{env.get("trace").?.string}));
+    try testing.expectEqualStrings("job_started", start_trace.get("decision").?.object.get("code").?.string);
+
+    const final, const final_env = try f.call(arena, req);
+    try testing.expectEqual(@as(u16, 200), final.status);
+    try testing.expect(final.replayed);
+    try testing.expectEqualStrings(response.get("data").?.object.get("id").?.string, final_env.get("data").?.object.get("id").?.string);
+}
+
+test "jobs: input errors are synchronous; plan mode runs at once; a failed run" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var f: JobFixture = .{ .store = undefined };
+    try f.init();
+    defer f.store.close();
+
+    const bad, const bad_env = try f.call(arena, .{ .method = .POST, .path = "/op/test.job", .body = "\"bad\"", .idempotency_key = "k" });
+    try testing.expectEqual(@as(u16, 400), bad.status);
+    try testing.expectEqualStrings("/x", bad_env.get("error").?.object.get("path").?.string);
+    const missing, _ = try f.call(arena, .{ .method = .POST, .path = "/op/test.job", .body = "{}" });
+    try testing.expectEqual(@as(u16, 428), missing.status);
+
+    const plan, const plan_env = try f.call(arena, .{ .method = .POST, .path = "/op/test.job", .query = "mode=plan", .body = "{}", .idempotency_key = "p" });
+    try testing.expectEqual(@as(u16, 200), plan.status);
+    try testing.expect(plan_env.get("plan") != null);
+    try testing.expectEqual(@as(usize, 0), (try f.app.jobs(arena, false)).len);
+
+    // Without a key each call is a new job.
+    _, const a = try f.call(arena, .{ .method = .POST, .path = "/op/test.free", .body = "\"boom\"" });
+    _, const b = try f.call(arena, .{ .method = .POST, .path = "/op/test.free", .body = "\"boom\"" });
+    try testing.expect(!std.mem.eql(u8, a.get("job").?.string, b.get("job").?.string));
+    try testing.expectEqual(@as(usize, 2), (try f.app.jobs(arena, true)).len);
+    try testing.expectEqual(@as(usize, 2), try f.app.runJobs(testing.allocator));
+    const failed = try f.get(arena, a.get("job").?.string);
+    try testing.expectEqualStrings("failed", failed.get("status").?.string);
+    const response = failed.get("response").?.object;
+    try testing.expect(!response.get("ok").?.bool);
+    try testing.expectEqualStrings("boom", response.get("error").?.object.get("code").?.string);
+    try testing.expectEqual(@as(usize, 0), (try f.app.jobs(arena, true)).len);
+
+    const missing_job = f.app.handle(arena, .{ .method = .GET, .path = "/_agent/jobs/job_nope" });
+    try testing.expectEqual(@as(u16, 404), missing_job.status);
+}
+
+test "jobs: a commit of a job op queues the plan's writes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var f: JobFixture = .{ .store = undefined };
+    try f.init();
+    defer f.store.close();
+
+    _, const plan = try f.call(arena, .{ .method = .POST, .path = "/op/test.job", .query = "mode=plan", .body = "{\"n\":3}", .idempotency_key = "c" });
+    const token = plan.get("plan").?.object.get("commit_token").?.string;
+    const commit: Request = .{ .method = .POST, .path = "/op/test.job/commit", .body = try std.fmt.allocPrint(arena, "{{\"commit_token\":\"{s}\"}}", .{token}), .idempotency_key = "c" };
+    const res, const env = try f.call(arena, commit);
+    try testing.expectEqual(@as(u16, 202), res.status);
+    const url = env.get("job").?.string;
+    _, const again = try f.call(arena, commit);
+    try testing.expectEqualStrings(url, again.get("job").?.string);
+    try testing.expectEqual(@as(usize, 0), try f.store.recordCount());
+
+    try testing.expectEqual(@as(usize, 1), try f.app.runJobs(testing.allocator));
+    try testing.expectEqual(@as(usize, 1), try f.store.recordCount());
+    const done = try f.get(arena, url);
+    try testing.expectEqualStrings("succeeded", done.get("status").?.string);
+    try testing.expectEqualStrings(plan.get("data").?.object.get("id").?.string, done.get("response").?.object.get("data").?.object.get("id").?.string);
+    const after, _ = try f.call(arena, commit);
+    try testing.expectEqual(@as(u16, 200), after.status);
+}
+
+test "jobs: cancel a queued job; a retry starts a new one" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var f: JobFixture = .{ .store = undefined };
+    try f.init();
+    defer f.store.close();
+
+    const req: Request = .{ .method = .POST, .path = "/op/test.job", .body = "{}", .idempotency_key = "x" };
+    _, const env = try f.call(arena, req);
+    const url = env.get("job").?.string;
+    const id = url["/_agent/jobs/".len..];
+    _ = try f.app.cancelJob(arena, id);
+    try testing.expectError(error.JobNotQueued, f.app.cancelJob(arena, id));
+    try testing.expectError(error.JobNotFound, f.app.cancelJob(arena, "job_nope"));
+    try testing.expectEqual(@as(usize, 0), try f.app.runJobs(testing.allocator));
+    try testing.expectEqualStrings("cancelled", (try f.get(arena, url)).get("status").?.string);
+    _, const again = try f.call(arena, req);
+    try testing.expect(!std.mem.eql(u8, url, again.get("job").?.string));
+}
+
+test "jobs: event stream ends with the terminal status" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var f: JobFixture = .{ .store = undefined };
+    try f.init();
+    defer f.store.close();
+
+    _, const env = try f.call(arena, .{ .method = .POST, .path = "/op/test.job", .body = "{}", .idempotency_key = "s" });
+    const url = env.get("job").?.string;
+    const sse = f.app.handle(arena, .{ .method = .GET, .path = url, .event_stream = true });
+    try testing.expectEqualStrings("text/event-stream", sse.content_type);
+    try testing.expectEqualStrings(url["/_agent/jobs/".len..], sse.job_stream.?);
+    _ = try f.app.runJobs(testing.allocator);
+
+    const Sink = struct {
+        out: *std.ArrayList(u8),
+        gpa: std.mem.Allocator,
+        pub fn send(s: @This(), bytes: []const u8) !void {
+            try s.out.appendSlice(s.gpa, bytes);
+        }
+    };
+    var out: std.ArrayList(u8) = .empty;
+    try f.app.streamJob(testing.allocator, sse.job_stream.?, Sink{ .out = &out, .gpa = arena });
+    try testing.expect(std.mem.startsWith(u8, out.items, "event: succeeded\ndata: {\"id\":\"job_"));
+    try testing.expect(std.mem.endsWith(u8, out.items, "}\n\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.items, "event: "));
+}
+
+test "jobs: a gated job op starts its job once approved" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var f: JobFixture = .{ .store = undefined };
+    try f.init();
+    defer f.store.close();
+
+    const req: Request = .{ .method = .POST, .path = "/op/test.gated", .body = "{}", .idempotency_key = "g" };
+    const res, const env = try f.call(arena, req);
+    try testing.expectEqual(@as(u16, 202), res.status);
+    try testing.expectEqualStrings("approval_required", env.get("error").?.object.get("code").?.string);
+    const ap_id = env.get("approval").?.string["/_agent/approvals/".len..];
+    const doc = try std.json.parseFromSliceLeaky(std.json.Value, arena, try f.app.decide(arena, ap_id, true, null), .{});
+    const started = doc.object.get("response").?.object;
+    try testing.expectEqualStrings("job_started", started.get("error").?.object.get("code").?.string);
+    const url = started.get("job").?.string;
+    _, const retry = try f.call(arena, req);
+    try testing.expectEqualStrings(url, retry.get("job").?.string);
+    try testing.expectEqual(@as(usize, 1), try f.app.runJobs(testing.allocator));
+    const done, _ = try f.call(arena, req);
+    try testing.expectEqual(@as(u16, 200), done.status);
 }

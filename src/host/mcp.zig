@@ -151,6 +151,8 @@ fn toolResult(arena: std.mem.Allocator, id: Value, res: root.Response) !root.Res
     // 202 approval_required: the approval URL goes with the error, so the caller can
     // poll it (contract 2.2).
     if (env.object.get("approval")) |url| if (payload == .object) try payload.object.put(arena, "approval", url);
+    // 202 job_started: likewise the job URL (contract 2.1).
+    if (env.object.get("job")) |url| if (payload == .object) try payload.object.put(arena, "job", url);
     const text = try std.json.Stringify.valueAlloc(arena, payload, .{});
     var aw: std.Io.Writer.Allocating = .init(arena);
     const w = &aw.writer;
