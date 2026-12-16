@@ -1,7 +1,7 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-# agent-contract suite (github.com/aoprisan/agents-web-framework) v0.2.0, pinned by its commit
-contract_rev := "296d6f0900844a3745e523923196a2e3e1054b60"
+# agent-contract suite (github.com/aoprisan/agents-web-framework) v0.3.0 (PR head), pinned by its commit
+contract_rev := "f0e0f46c06e7aad2a0a6b6ee35aaf56953ac8db0"
 
 default: check test
 
@@ -60,6 +60,8 @@ conformance:
       git -C .contract checkout -q FETCH_HEAD
     fi
     zig build -Doptimize=ReleaseSafe
+    # The suite needs a fresh server (03-cost spends the whole budget): refuse a busy port.
+    if curl -sf http://localhost:8080/llms.txt >/dev/null; then echo "conformance: something already answers on :8080; stop it first" >&2; exit 1; fi
     dir=$(mktemp -d)
     (cd "$dir" && AGENT_CONTRACT_AUTO_APPROVE=1 exec "$OLDPWD/zig-out/bin/invoicing" serve) & pid=$!
     trap 'kill $pid 2>/dev/null; rm -rf "$dir"' EXIT

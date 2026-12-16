@@ -3,6 +3,18 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-16: Contract v0.3.0 (agents-web-framework PR head f0e0f46): the example gains
+  `invoice.delete`, `invoice.export` and `invoice.send`, and conformance runs 13 files.
+  - `ServeOptions.auto_approve_except` (and `App.auto_approve_except`) names gated ops
+    that wait for a human even under `auto_approve`; the example lists
+    `invoice.delete`, so the suite sees a pending approval. A list of names rather than
+    an op-level flag keeps test-only configuration out of op declarations.
+  - The example always runs with `cost_budget = 30` units per caller per hour, as the
+    reference app requires, so `just example` allows three exports an hour per address.
+  - The outside service is named `mail.send`, not `mail`: bifrost requires dotted names
+    for services as for ops (rule op-name), and the contract spells the effect target
+    the same way. Its implementation is a fake (`examples/invoicing/mail.zig`) that
+    answers `msg_` plus a hash of the retry-stable key.
 - 2026-12-16: `bifrost contract diff` compares `cost`: `cost_added` (a free op becomes
   priced) and `cost_raised` are breaking, because callers' budgets run out sooner;
   `cost_lowered` and `cost_removed` are not. An absent `cost` counts as 0.
