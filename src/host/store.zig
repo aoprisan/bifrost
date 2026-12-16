@@ -43,6 +43,10 @@ const schema =
     \\CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs (status, created_ns);
     \\CREATE TABLE IF NOT EXISTS budgets (
     \\  caller TEXT PRIMARY KEY, window_start_ns INTEGER NOT NULL, used INTEGER NOT NULL) WITHOUT ROWID;
+    \\CREATE TABLE IF NOT EXISTS credentials (
+    \\  hash TEXT PRIMARY KEY, subject TEXT NOT NULL, created_ns INTEGER NOT NULL, seen_ns INTEGER NOT NULL) WITHOUT ROWID;
+    \\CREATE INDEX IF NOT EXISTS credentials_by_subject ON credentials (subject);
+    \\CREATE INDEX IF NOT EXISTS credentials_by_seen ON credentials (seen_ns);
 ;
 
 /// Columns added after a table first shipped: a database made by an older version
@@ -126,6 +130,20 @@ pub const Store = struct {
         st.bindAll(.{ table, id }) catch return error.StoreFailed;
         if (!(st.step() catch return error.StoreFailed)) return null;
         return .{ .version = st.int(0), .body = (try st.text(arena, 1)) orelse "" };
+    }
+
+    fn find(s: *Store, arena: std.mem.Allocator, table: []const u8, field: []const u8, value_json: []const u8, limit: usize) Error![]const Listed {
+        var st = s.db.prepare("SELECT id, version, body FROM records WHERE tbl = ?1 AND json_quote(json_extract(body, ?2)) = json(?3) ORDER BY id LIMIT ?4") catch return error.StoreFailed;
+        defer st.deinit();
+        const path = try std.fmt.allocPrint(arena, "$.\"{s}\"", .{field});
+        st.bindAll(.{ table, path, value_json, limit }) catch return error.StoreFailed;
+        var out: std.ArrayList(Listed) = .empty;
+        while (st.step() catch return error.StoreFailed) try out.append(arena, .{
+            .id = (try st.text(arena, 0)) orelse "",
+            .version = st.int(1),
+            .record = (try st.text(arena, 2)) orelse "",
+        });
+        return out.items;
     }
 
     fn list(s: *Store, arena: std.mem.Allocator, table: []const u8, after: ?[]const u8, limit: usize) Error![]const Listed {
@@ -277,6 +295,40 @@ pub const Store = struct {
         st.bindAll(.{caller}) catch return error.StoreFailed;
         if (!(st.step() catch return error.StoreFailed)) return null;
         return .{ .window_start_ns = st.int(0), .used = st.int(1) };
+    }
+
+    // ---- credentials (bearer tokens; only their SHA-256 is kept) ----
+
+    /// The subject a bearer token was issued to, or null when it is unknown or revoked.
+    /// Marks the credential seen at `now_ns`.
+    pub fn authenticate(s: *Store, arena: std.mem.Allocator, token: []const u8, now_ns: i64) Error!?[]const u8 {
+        const hash = try hashHex(arena, token);
+        var st = s.db.prepare("SELECT subject FROM credentials WHERE hash = ?") catch return error.StoreFailed;
+        defer st.deinit();
+        st.bindAll(.{hash}) catch return error.StoreFailed;
+        if (!(st.step() catch return error.StoreFailed)) return null;
+        const subject = (try st.text(arena, 0)) orelse return null;
+        s.db.run("UPDATE credentials SET seen_ns = ? WHERE hash = ?", .{ now_ns, hash }) catch return error.StoreFailed;
+        return subject;
+    }
+
+    /// Keep a newly issued token (its hash) for `subject`.
+    pub fn saveCredential(s: *Store, arena: std.mem.Allocator, token: []const u8, subject: []const u8, now_ns: i64) Error!void {
+        s.db.run("INSERT INTO credentials (hash, subject, created_ns, seen_ns) VALUES (?, ?, ?, ?)", .{ try hashHex(arena, token), subject, now_ns, now_ns }) catch return error.StoreFailed;
+    }
+
+    /// Forget every token of `subject`.
+    pub fn revokeCredentials(s: *Store, subject: []const u8) Error!void {
+        s.db.run("DELETE FROM credentials WHERE subject = ?", .{subject}) catch return error.StoreFailed;
+    }
+
+    /// How many subjects used a credential at or after `since_ns`.
+    pub fn activeSince(s: *Store, since_ns: i64) Error!usize {
+        var st = s.db.prepare("SELECT count(DISTINCT subject) FROM credentials WHERE seen_ns >= ?") catch return error.StoreFailed;
+        defer st.deinit();
+        st.bindAll(.{since_ns}) catch return error.StoreFailed;
+        _ = st.step() catch return error.StoreFailed;
+        return @intCast(st.int(0));
     }
 
     pub fn saveUsage(s: *Store, caller: []const u8, u: Usage) Error!void {
@@ -602,6 +654,8 @@ pub const Observed = struct {
     limit: ?usize = null,
     /// For `list`: only ids after this one (a page cursor).
     after: ?[]const u8 = null,
+    /// For `list` by `Tx.find`: the member and its value (JSON) the records matched.
+    where: ?struct { field: []const u8, value: []const u8 } = null,
     records: ?[]const Listed = null,
 
     /// Absent members are omitted; `record` is embedded as JSON (null when the record
@@ -627,6 +681,15 @@ pub const Observed = struct {
                 if (o.after) |a| {
                     try jw.objectField("after");
                     try jw.write(a);
+                }
+                if (o.where) |w| {
+                    try jw.objectField("where");
+                    try jw.beginObject();
+                    try jw.objectField("field");
+                    try jw.write(w.field);
+                    try jw.objectField("value");
+                    try writeRaw(jw, w.value);
+                    try jw.endObject();
                 }
                 try jw.objectField("records");
                 try jw.write(o.records);
@@ -663,6 +726,12 @@ pub const ExternalCall = struct {
     money: ?bool = null,
 };
 
+/// The outside-call name under which `Tx.issueCredential` is recorded.
+pub const credential_service = "credential.issue";
+
+/// A message for the live channel (`Tx.notify`).
+pub const Notice = struct { to: ?[]const u8, message: []const u8 };
+
 pub const Tx = struct {
     store: *Store,
     arena: std.mem.Allocator,
@@ -684,6 +753,12 @@ pub const Tx = struct {
     calls: std.ArrayList(ExternalCall) = .empty,
     /// The job this call runs as, if any: `progress` reports go to it.
     job_id: ?[]const u8 = null,
+    /// The call's clock reading (Unix ns), for credentials issued.
+    now_ns: i64 = 0,
+    /// Tokens issued by this call (live mode): kept out of its trace.
+    issued: std.ArrayList([]const u8) = .empty,
+    /// Messages for the live channel, sent once the call commits (live mode).
+    notices: std.ArrayList(Notice) = .empty,
 
     /// Report how far the running job got (contract 2.1 `progress`), visible at once to
     /// GETs and event streams of the job. Does nothing outside a job run (live calls,
@@ -728,6 +803,66 @@ pub const Tx = struct {
         }
         try tx.observed.append(tx.arena, .{ .kind = .list, .table = table, .limit = limit, .after = after, .records = seen.items });
         return bodies;
+    }
+
+    /// Up to `limit` record bodies of `table` whose top-level member `field` equals
+    /// `value_json` (a JSON value: `"\"RO\""`, `3`, `true`), ordered by id. Read like
+    /// `list` (committed records, recorded for the trace).
+    pub fn find(tx: *Tx, table: []const u8, field: []const u8, value_json: []const u8, limit: usize) Error![]const []const u8 {
+        const rows = try tx.store.find(tx.arena, table, field, value_json, limit);
+        const bodies = try tx.arena.alloc([]const u8, rows.len);
+        var seen: std.ArrayList(Listed) = .empty;
+        for (rows, bodies) |r, *b| {
+            b.* = r.record;
+            if (tx.pending(table, r.id) == null) try seen.append(tx.arena, r);
+        }
+        try tx.observed.append(tx.arena, .{ .kind = .list, .table = table, .limit = limit, .where = .{ .field = field, .value = value_json }, .records = seen.items });
+        return bodies;
+    }
+
+    /// Issue a bearer token for `subject` (an app's user id): 32 random bytes as 64
+    /// hex characters, of which the store keeps only the SHA-256. Requests that send
+    /// `Authorization: Bearer <token>` then run as `subject` (`Route.auth`). Shown as
+    /// the effect `call credential.issue`. Plan mode issues nothing and returns
+    /// "planned"; trace replay returns "<credential>", the placeholder the trace holds
+    /// in place of the token.
+    pub fn issueCredential(tx: *Tx, subject: []const u8) (Error || error{ExternalFailed})![]const u8 {
+        const request = try std.json.Stringify.valueAlloc(tx.arena, .{ .subject = subject }, .{});
+        const n = tx.calls.items.len;
+        const token: []const u8 = switch (tx.mode) {
+            .plan => "planned",
+            .live => if (tx.recorded_externals) |recorded| blk: {
+                if (n >= recorded.len or !std.mem.eql(u8, recorded[n].service, credential_service)) return error.ExternalFailed;
+                break :blk std.json.parseFromSliceLeaky([]const u8, tx.arena, recorded[n].response, .{ .allocate = .alloc_always }) catch return error.ExternalFailed;
+            } else blk: {
+                const io = tx.io orelse return error.ExternalFailed;
+                var raw: [32]u8 = undefined;
+                io.randomSecure(&raw) catch io.random(&raw);
+                const hex = try tx.arena.dupe(u8, &std.fmt.bytesToHex(raw, .lower));
+                try tx.store.saveCredential(tx.arena, hex, subject, tx.now_ns);
+                try tx.issued.append(tx.arena, hex);
+                break :blk hex;
+            },
+        };
+        try tx.calls.append(tx.arena, .{ .service = credential_service, .request = request, .response = try std.json.Stringify.valueAlloc(tx.arena, token, .{}) });
+        return token;
+    }
+
+    /// Revoke every token of `subject` (applied in live mode). Shown as the effect
+    /// `call credential.revoke`.
+    pub fn revokeCredentials(tx: *Tx, subject: []const u8) Error!void {
+        if (tx.mode == .live and tx.recorded_externals == null) try tx.store.revokeCredentials(subject);
+        try tx.calls.append(tx.arena, .{ .service = "credential.revoke", .request = try std.json.Stringify.valueAlloc(tx.arena, .{ .subject = subject }, .{}), .response = "null" });
+    }
+
+    /// Send `message` (a JSON value) on the live channel (`ServeOptions.live`) to the
+    /// connections of subject `to`, or to every connection when `to` is null, once the
+    /// call commits. Plans and replays send nothing. Shown as the effect
+    /// `call live.notify`, so a committed plan sends it too.
+    pub fn notify(tx: *Tx, to: ?[]const u8, message: []const u8) Error!void {
+        if (tx.mode == .live and tx.recorded_externals == null) try tx.notices.append(tx.arena, .{ .to = to, .message = message });
+        const request = try std.fmt.allocPrint(tx.arena, "{{\"to\":{s},\"message\":{s}}}", .{ try std.json.Stringify.valueAlloc(tx.arena, to, .{}), message });
+        try tx.calls.append(tx.arena, .{ .service = "live.notify", .request = request, .response = "null" });
     }
 
     /// A new id for `table`, the same on every call with the same op, idempotency key
