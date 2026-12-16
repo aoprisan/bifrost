@@ -146,6 +146,8 @@ either failing.
       retry-stable key), listed as a `money` effect and recorded with `"money": true`.
       Ops declare `.money`, so the approval gate holds the call first. Checked
       2026-12-16 by host and framework tests.
+- [x] **v0.5.0.** `ctx.money` / `Tx.money`, and the v0.4.1 work (v0.4.1 was not
+      tagged). Version 0.5.0 (checked 2026-12-16).
 
 ## Definition of done
 
