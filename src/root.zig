@@ -40,7 +40,10 @@ pub const FrameworkError = error{ OutOfMemory, StoreFailed, ExternalFailed, Effe
 ///   alongside this one (rule next-unknown-op).
 /// - `paths` (optional): per error name, the JSON Pointer of the input field it is
 ///   about, e.g. `.CustomerNotFound = "/customer_id"` (rule path-unknown-field).
-/// - `cost` (optional): abstract cost units per call, published in descriptors.
+/// - `cost` (optional): abstract cost units per call, published in descriptors. Each
+///   call reports `cost: {units, remaining}` in its envelope and, under
+///   `ServeOptions.cost_budget`, spends them from the caller's budget (429
+///   `budget_exceeded` once it is used up).
 /// - `job` (optional, default false): the op runs in the background (contract 2.1). A
 ///   live call (or a commit) with valid input answers 202 `job_started` with a `job`
 ///   URL, `/_agent/jobs/{id}`; the job's `response` there is the envelope a synchronous
@@ -295,7 +298,7 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, comptime ops: anytype, options:
     if (info.public_url == null) info.public_url = std.fmt.bufPrint(&url_buf, "http://{s}:{d}", .{ options.address, options.port }) catch null;
     const docs = try contract.build(gpa, ops, info, &descs);
     defer contract.free(gpa, docs);
-    const app: host.App = .{ .io = io, .routes = &table, .store = &store, .docs = docs, .allowed_origins = options.allowed_origins, .auto_approve = options.auto_approve };
+    const app: host.App = .{ .io = io, .routes = &table, .store = &store, .docs = docs, .allowed_origins = options.allowed_origins, .auto_approve = options.auto_approve, .cost_budget = options.cost_budget };
     if (options.auto_approve) std.log.warn("AUTO-APPROVE is on: money/irreversible operations run without a human (conformance testing only)", .{});
     return host.Transport.serve(io, gpa, &app, options);
 }
@@ -430,6 +433,7 @@ pub fn routes(comptime ops: anytype) [ops.len]host.Route {
                 .idempotency_key_required = O.idempotency_mode == .key_required,
                 .gated_effects = gatedEffects(O),
                 .job = O.job,
+                .cost = O.cost orelse 0,
             };
         }
         for (ops) |entry| {
@@ -1306,4 +1310,43 @@ test "jobs: a .job op answers 202 job_started and its job holds the result" {
     const again = try h.call("sum.run", .{ .n = 4 }, .{ .key = "s1" });
     try std.testing.expectEqual(@as(u16, 200), again.status);
     try std.testing.expect(again.replayed);
+}
+
+const priced_app = struct {
+    const Quote = op(.{
+        .name = "quote.get",
+        .doc = "Quote a price; costs 3 units.",
+        .effects = &.{.read},
+        .cost = 3,
+        .Input = struct {},
+        .Output = struct { price: i64 },
+        .Errors = error{},
+    });
+
+    fn quote(_: *Ctx, _: Quote.Input) Quote.Result {
+        return .{ .price = 42 };
+    }
+
+    const ops = .{.{ Quote, quote }};
+};
+
+test "budgets: a .cost op spends the caller's budget, then 429" {
+    try std.testing.expect(std.mem.indexOf(u8, comptime contract.llmsLine(priced_app.Quote), "Costs 3 units") != null);
+    var h = try testing.Harness(priced_app.ops).init(std.testing.allocator);
+    defer h.deinit();
+    h.cost_budget = .{ .units = 7 };
+    h.caller = "10.0.0.9";
+    for ([_]i64{ 4, 1 }) |left| {
+        const r = try h.call("quote.get", .{}, .{});
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        const cost = r.envelope.get("cost").?.object;
+        try std.testing.expectEqual(@as(i64, 3), cost.get("units").?.integer);
+        try std.testing.expectEqual(left, cost.get("remaining").?.integer);
+    }
+    const over = try h.call("quote.get", .{}, .{});
+    try std.testing.expectEqual(@as(u16, 429), over.status);
+    try expectEqualStrings("budget_exceeded", over.errorCode().?);
+    try std.testing.expectEqual(@as(i64, 3600), over.envelope.get("error").?.object.get("retry_after").?.integer);
+    h.advance(std.time.ns_per_hour);
+    try std.testing.expectEqual(@as(u16, 200), (try h.call("quote.get", .{}, .{})).status);
 }

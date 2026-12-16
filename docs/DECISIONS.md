@@ -3,6 +3,29 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-16: Cost budgets (contract sections 3 and 4). An op's `.cost` is what one
+  call spends. `ServeOptions.cost_budget = .{ .units, .window_ns }` (default window
+  1 h) limits each caller. The spec says neither who a caller is nor how a budget
+  renews, so:
+  - **Who:** the caller is the peer's IP address (`Request.caller`, set by the
+    transport), shared by HTTP and MCP. The contract has no caller identity, and an
+    address needs no auth. Behind a proxy all calls share one budget until there is an
+    identity to use; galdr or another transport can set `caller` differently.
+  - **Window:** fixed, starting at the caller's first charged call. A call that costs
+    more than what is left answers 429 `budget_exceeded`, `retryable`, with
+    `retry_after` = seconds until the window ends; the refusal itself is free.
+  - **What is charged:** every answered call of a priced op (live, plan, commit, a job's
+    start, and errors including `invalid_input`), so probing is not free. Replays cost
+    0. A job's run is not charged again.
+  - **Envelope:** priced ops carry `cost: {units, remaining}`; `remaining` only under
+    a budget. Ops without a cost have no `cost` member and are never refused.
+  - **Storage:** usage lives in a `budgets` table in the app's database, so it survives
+    restarts.
+  - **Not tested by the suite:** the reference app declares no costs. Covered by host
+    and framework tests, and checked end to end on a server with `invoice.get` priced
+    and a 5-unit budget (envelopes validated against the contract's schemas).
+  - **Naming:** `App.cost_budget`, not `budget`, because `Request.budget` is already
+    the `X-Agent-Budget` token budget.
 - 2026-12-16: Jobs (contract 2.1). `bf.op(.{ .job = true, ... })` sets `Route.job` and
   `"job": true` in the descriptor. A live call or commit only decodes the input
   (`Call.validate_only`) before answering 202 `job_started`; business errors arrive in

@@ -116,6 +116,10 @@ either failing.
       key return the job, then its response. Commits and approvals start jobs too.
       `Harness.runJobs` / `Harness.job`; `<app> jobs [list [--all] | cancel ID]`.
       Checked 2026-12-16 by tests, and end to end on a server. The suite has no job op.
+- [x] **Cost budgets.** `.cost = N` ops report `cost: {units, remaining}`;
+      `ServeOptions.cost_budget` limits each caller (peer IP) per window, answering 429
+      `budget_exceeded` with `retry_after`. `Harness.cost_budget` / `.caller` for tests.
+      Checked 2026-12-16 by tests and end to end on a server. The suite has no priced op.
 
 ## Definition of done
 

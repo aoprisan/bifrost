@@ -63,6 +63,10 @@ pub fn Harness(comptime ops: anytype) type {
         arena_state: std.heap.ArenaAllocator,
         store: host.Store,
         sim: host.Sim,
+        /// Set to test cost budgets as `serve` would apply them; calls are charged to
+        /// `caller`.
+        cost_budget: ?host.CostBudget = null,
+        caller: ?[]const u8 = null,
 
         pub fn init(gpa: std.mem.Allocator) !Self {
             return .{ .arena_state = .init(gpa), .store = try host.Store.open(":memory:"), .sim = .init(sim_seed) };
@@ -234,8 +238,8 @@ pub fn Harness(comptime ops: anytype) type {
         }
 
         fn request(h: *Self, method: @FieldType(host.Request, "method"), path: []const u8, query: []const u8, body: []const u8, key: ?[]const u8) !Reply {
-            const app: host.App = .{ .io = h.io(), .routes = &table, .store = &h.store };
-            const res = app.handle(h.arena(), .{ .method = method, .path = path, .query = query, .body = body, .idempotency_key = key });
+            const app: host.App = .{ .io = h.io(), .routes = &table, .store = &h.store, .cost_budget = h.cost_budget };
+            const res = app.handle(h.arena(), .{ .method = method, .path = path, .query = query, .body = body, .idempotency_key = key, .caller = h.caller });
             const v = try std.json.parseFromSliceLeaky(std.json.Value, h.arena(), res.body, .{});
             return .{ .status = res.status, .body = res.body, .envelope = v.object, .replayed = res.replayed };
         }
