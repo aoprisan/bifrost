@@ -454,6 +454,15 @@ pub const Ctx = struct {
         return ctx.tx.notify(to, try std.json.Stringify.valueAlloc(ctx.arena, message, .{}));
     }
 
+    /// When `subject` was last seen, Unix nanoseconds: its last request with a
+    /// credential, or the credential's issue; null when never. Read like a record
+    /// (host table `_seen`), so it replays.
+    pub fn lastSeen(ctx: *Ctx, subject: []const u8) FrameworkError!?i64 {
+        const body = (try ctx.tx.get(host.Store.seen_table, subject)) orelse return null;
+        const v = std.json.parseFromSliceLeaky(struct { seen_ns: i64 }, ctx.arena, body, .{ .ignore_unknown_fields = true }) catch return null;
+        return v.seen_ns;
+    }
+
     /// Records of `T` whose top-level member `field` equals `value` (any JSON value),
     /// at most `limit`, oldest first. Read like `list`: a commit of a plan fails
     /// `plan_stale` if the result changes.

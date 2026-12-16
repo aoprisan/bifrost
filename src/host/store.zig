@@ -133,7 +133,7 @@ pub const Store = struct {
     }
 
     fn find(s: *Store, arena: std.mem.Allocator, table: []const u8, field: []const u8, value_json: []const u8, limit: usize) Error![]const Listed {
-        var st = s.db.prepare("SELECT id, version, body FROM records WHERE tbl = ?1 AND json_quote(json_extract(body, ?2)) = json(?3) ORDER BY id LIMIT ?4") catch return error.StoreFailed;
+        var st = s.db.prepare("SELECT id, version, body FROM records WHERE tbl = ?1 AND json_extract(body, ?2) IS json_extract(?3, '$') ORDER BY id LIMIT ?4") catch return error.StoreFailed;
         defer st.deinit();
         const path = try std.fmt.allocPrint(arena, "$.\"{s}\"", .{field});
         st.bindAll(.{ table, path, value_json, limit }) catch return error.StoreFailed;
@@ -309,12 +309,27 @@ pub const Store = struct {
         if (!(st.step() catch return error.StoreFailed)) return null;
         const subject = (try st.text(arena, 0)) orelse return null;
         s.db.run("UPDATE credentials SET seen_ns = ? WHERE hash = ?", .{ now_ns, hash }) catch return error.StoreFailed;
+        try s.markSeen(subject, now_ns);
         return subject;
+    }
+
+    /// The record table where the host keeps when each subject was last seen (a
+    /// request with its credential, or the credential's issue): `{"seen_ns": N}` under
+    /// the subject's id. Ops read it like any record (recorded, replayed); a plan that
+    /// read it goes stale when its subject is seen again.
+    pub const seen_table = "_seen";
+
+    fn markSeen(s: *Store, subject: []const u8, now_ns: i64) Error!void {
+        const v = try s.nextVersion();
+        var buf: [48]u8 = undefined;
+        const body = std.fmt.bufPrint(&buf, "{{\"seen_ns\":{d}}}", .{now_ns}) catch return error.StoreFailed;
+        s.db.run("INSERT OR REPLACE INTO records (tbl, id, version, body) VALUES (?, ?, ?, ?)", .{ seen_table, subject, v, body }) catch return error.StoreFailed;
     }
 
     /// Keep a newly issued token (its hash) for `subject`.
     pub fn saveCredential(s: *Store, arena: std.mem.Allocator, token: []const u8, subject: []const u8, now_ns: i64) Error!void {
         s.db.run("INSERT INTO credentials (hash, subject, created_ns, seen_ns) VALUES (?, ?, ?, ?)", .{ try hashHex(arena, token), subject, now_ns, now_ns }) catch return error.StoreFailed;
+        try s.markSeen(subject, now_ns);
     }
 
     /// Forget every token of `subject`.
@@ -1073,6 +1088,23 @@ test "Tx: live writes apply, plan writes do not, both see their own writes" {
     try live.delete("invoice", id2);
     try testing.expectEqual(@as(?[]const u8, null), try live.get("invoice", id2));
     try testing.expectError(error.NotFound, live.update("invoice", id2, "{}"));
+}
+
+test "find matches strings, numbers, booleans and null by their JSON value" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try Store.open(":memory:");
+    defer store.close();
+    var tx: Tx = .{ .store = &store, .arena = arena, .mode = .live, .op = "a.b", .id_seed = "k" };
+    try tx.insert("g", "a", "{\"demo\":true,\"n\":1,\"c\":\"RO\",\"x\":null}");
+    try tx.insert("g", "b", "{\"demo\":false,\"n\":\"1\",\"c\":\"GB\"}");
+    try testing.expectEqual(@as(usize, 1), (try tx.find("g", "demo", "true", 10)).len);
+    try testing.expectEqual(@as(usize, 1), (try tx.find("g", "demo", "false", 10)).len);
+    try testing.expectEqual(@as(usize, 1), (try tx.find("g", "n", "1", 10)).len);
+    try testing.expectEqual(@as(usize, 1), (try tx.find("g", "n", "\"1\"", 10)).len);
+    try testing.expectEqual(@as(usize, 1), (try tx.find("g", "c", "\"RO\"", 10)).len);
+    try testing.expectEqual(@as(usize, 2), (try tx.find("g", "x", "null", 10)).len);
 }
 
 test "versions never repeat across delete and re-create" {
