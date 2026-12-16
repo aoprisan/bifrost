@@ -70,15 +70,21 @@ here, newest first, one short entry each: date, decision, why.
     valid when queued) but still answers 409 `plan_stale` if the data changed.
   - A gated job op asks for approval first; approving starts the job, and the approval's
     `response` is then the 202 `job_started` envelope.
-  - trace.schema.json has no job outcome, so a start is traced as outcome `error` with
-    code `job_started`, status 202. The run gets its own trace, named by the job's
-    `trace`. Worth a contract follow-up.
+  - trace.schema.json had no job outcome, so a start was traced as outcome `error` with
+    code `job_started`, status 202. Contract v0.2.0 adds outcome `job_started`, used
+    since. The run gets its own trace, named by the job's `trace`.
   - SSE polls the job every 50 ms and sends one event per status change; the transport
     writes them as chunks.
-  - The invoicing example declares no job op: the suite pins it at exactly 6 ops. Jobs
-    are covered by the host and framework tests, and were checked end to end on a server
+  - The invoicing example declared no job op while the suite pinned it at exactly 6 ops
+    (it now has `invoice.totals`, see contract v0.2.0 below). Jobs were covered by the host and framework tests, and were checked end to end on a server
     with `invoice.list` made a job (job and envelope documents validated with the
     contract's schemas).
+- 2026-12-16: Conformance pin moved to agents-web-framework v0.2.0 (PR #3): the
+  reference app gains the job op `invoice.totals` (a customer's invoice count and total,
+  `.job = true`), the suite gains `02-jobs.hurl` and counts 7 ops, trace outcome
+  `job_started` is standard, and spec 3.1 describes `cost` and 429 `budget_exceeded` as
+  bifrost implements them. A missing customer fails the job with `customer_not_found`
+  as its response; the spec allows either that or an immediate 404. bifrost 0.2.0.
 - 2026-12-16: `approvals` and `contract diff` bounds were missing from `main`: their
   commits (06a1719, bfd80e2) were made after PR #4's head and dropped when the branch
   was reset. Cherry-picked back; the approval docs had landed in #6 without the code.

@@ -116,7 +116,8 @@ either failing.
       `Accept: text/event-stream`). The transport's worker runs them; retries with the
       key return the job, then its response. Commits and approvals start jobs too.
       `Harness.runJobs` / `Harness.job`; `<app> jobs [list [--all] | cancel ID]`.
-      Checked 2026-12-16 by tests, and end to end on a server. The suite has no job op.
+      Checked 2026-12-16 by tests, and end to end on a server. Contract v0.2.0 adds the
+      job op `invoice.totals` to the reference app and `02-jobs.hurl` to the suite.
 - [x] **Cost budgets.** `.cost = N` ops report `cost: {units, remaining}`;
       `ServeOptions.cost_budget` limits each caller (peer IP) per window, answering 429
       `budget_exceeded` with `retry_after`. `Harness.cost_budget` / `.caller` for tests.
@@ -126,6 +127,9 @@ either failing.
       a retry-stable key, `planned` in plan mode, recorded responses on replay. A plan
       with outside calls commits by running the call live. `Harness.stub` for tests.
       Checked 2026-12-16 by host and framework tests.
+- [x] **Contract v0.2.0.** The pin moves to agent-contract v0.2.0: `just conformance`
+      passes all 10 files (94 requests), `02-jobs.hurl` included; traces use outcome
+      `job_started`. Version 0.2.0 (checked 2026-12-16).
 
 ## Definition of done
 
