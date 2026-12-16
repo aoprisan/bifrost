@@ -386,7 +386,9 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, comptime ops: anytype, options:
 ///   This is how a human decides: it works on the app's database directly and is not
 ///   reachable over HTTP, so an agent cannot approve its own request.
 /// - `jobs [list [--all]]`: print queued and running (or all) job documents, one JSON
-///   per line. `jobs cancel ID` cancels a queued job. Jobs themselves run in `serve`.
+///   per line, from the database (a running job's `progress` is only served over HTTP,
+///   by the process running it). `jobs cancel ID` cancels a queued job. Jobs themselves
+///   run in `serve`.
 /// - `agents-md [--write FILE]`: print the generated AGENTS.md section, or splice it into
 ///   FILE between the `bifrost:begin`/`bifrost:end` markers (appending if absent).
 pub fn run(init: std.process.Init, comptime ops: anytype, options: host.ServeOptions) !void {
@@ -1531,5 +1533,9 @@ test "external: bf.externals dispatches by service name" {
     try expectEqualStrings("{\"charge_id\":\"ch_3_ext_0123\"}", try ext.call(ext.ctx, req));
     var other = req;
     other.service = "mail.send";
+    // The unknown service logs a warning by design; keep it out of the test output.
+    const level = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = level;
     try std.testing.expectError(error.UnknownService, ext.call(ext.ctx, other));
 }

@@ -11,7 +11,10 @@ here, newest first, one short entry each: date, decision, why.
   `App.job` / `App.streamJob` read a running job from it. Side effect: polling or
   streaming a running job no longer stalls until it ends. Progress is not stored, so a
   finished job's document has none, and a stream sends one `running` event per
-  report. `<app> jobs list` still reads the store and waits for a running job.
+  report. `<app> jobs list` runs in its own process on its own connection and does not
+  wait either (in WAL mode a reader never waits for another connection's write
+  transaction; it sees the last committed state, where the job is already `running`),
+  but it cannot show progress, which lives in the server's memory.
 - 2026-12-16: Who a caller is for cost budgets is the server's choice (contract 3.1), so
   it is a hook: `ServeOptions.caller_of` / `App.caller_of`, a `CallerFn` that sees the
   peer address and the request headers (`Request.headers`, filled by the transport)
