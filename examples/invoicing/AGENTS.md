@@ -31,6 +31,9 @@ Reference invoicing app for the agent contract: customers and draft invoices, am
   `handler-io`; a second `bf.op` in one file is rule `one-op-per-file`.
 - Any effect other than `.read` needs `.idempotency = .key_required`
   (rule `idempotency-required`).
+- Ops with `.money` or `.irreversible` effects wait for a human: callers get 202
+  `approval_required`, and `<app> approvals [list | approve ID | reject ID]`
+  decides. Test them with `Harness.approve` / `Harness.decide`.
 - Output and record fields holding text from users or third parties are
   `bf.Untrusted([]const u8)`, sent as `{"untrusted": ...}`; set them with
   `bf.untrusted(text)` and read `.value`. Not allowed in `Input`

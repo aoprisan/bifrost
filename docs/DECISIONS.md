@@ -3,6 +3,9 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-16: v0.1.1 was tagged (9051a4e) with `build.zig.zon` and the example's
+  `info.version` still at 0.1.0; both say 0.1.1 from the next commit on `main`. The tag
+  was left where it is. Bump both before tagging the next release.
 - 2026-12-16: Conformance pin moved to agents-web-framework dd74790 (spec 2.1 now says
   how a call starts a job: 202 `job_started` with a `job` URL, descriptor `"job": true`).
   bifrost does not implement jobs yet; it declares no job ops, so it still conforms.
@@ -11,12 +14,20 @@ here, newest first, one short entry each: date, decision, why.
   (galdr's `now`) read it instead of the system clock, so a call that depends on the time
   replays to the same decision on any later day. Records without `now_ns` replay on the
   replaying `Io`'s clock, as before.
-- 2026-12-16: Not done yet: the human-approval gate (contract 2.2, 202
-  `approval_required`, `/_agent/approvals/{id}`). The suite runs with
-  `AGENT_CONTRACT_AUTO_APPROVE=1` and never exercises it, and the contract does not say
-  how a human decides; an HTTP endpoint the agent can reach would let it approve itself.
-  Until it lands, ops with `money`/`irreversible` effects (the example's
-  `invoice.issue`) run without approval regardless of that variable.
+- 2026-12-16: Human-approval gate (contract 2.2). A route's `gated_effects` (the op's
+  `money`/`irreversible` effects) make a live call or a commit wait: the handler runs as
+  a plan (so input and domain errors come back at once), a pending approval with the
+  plan's effects plus the gated ones is stored, and the caller gets 202
+  `approval_required` with `approval: "/_agent/approvals/{id}"` (MCP puts it in the
+  error payload). Approvals expire after 24 h. A retry with the same Idempotency-Key
+  returns the same approval, or the stored result once approved; an expired one is
+  replaced. Humans decide with `<app> approvals [list [--all] | approve ID | reject ID]
+  [--reason TEXT]` on the app's database (`App.decide`), never over HTTP, so an agent
+  cannot approve itself. Approving runs the call live with its key, under a new trace;
+  its envelope becomes the approval's `response` and the idempotent result. A rejected
+  approval stays 202 for its key; a new key asks again. `AGENT_CONTRACT_AUTO_APPROVE=1`
+  (`App.auto_approve`) skips the gate, with a warning at startup. SQLite now waits up
+  to 5 s on a locked database, since the CLI and the server share it.
 - 2026-12-16: The agent-contract repo is now github.com/aoprisan/agents-web-framework
   (it has no tags); `just conformance` fetches it at a pinned commit (`contract_rev`)
   and `docs/agent-contract.md` is a copy of its spec at that commit. All 9 Hurl files
