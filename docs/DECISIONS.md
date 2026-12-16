@@ -3,6 +3,32 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-16: Feeds, live topics and quiet reads, version 0.8.0 (`docs/feeds.md`,
+  `examples/quotes`). App tasks are declared with `bf.task(name, run, .{restart, data})`
+  and supervised by the host (`src/host/feed.zig`): an error restarts the task after a
+  doubling backoff, logged at `warn`. Shutdown is cooperative: `Shutdown.request`
+  (SIGINT/SIGTERM through `sigaction`, so norn cannot deliver a signal; it calls
+  `request` itself), then tasks get `shutdown_grace_ns` to return from `Task.sleep` with
+  `error.Canceled`, then the group is canceled. Zig 0.17's threaded `Io` panics on a
+  connect timeout, so `Task.connect` races the connect against a sleep (`Io.Select`),
+  closing a stream that connected meanwhile, and `Task.within` does the same for any
+  call (a read from a quiet source). Feed batches hold the store lock until `deinit`
+  and keep a copy of their `Feed`, not a pointer. Memory tables are a second
+  `records` table in `ATTACH ':memory:' AS mem`; their versions come from a counter
+  that starts at the disk counter plus 2^40, so they never collide with disk versions,
+  but a plan made before a restart can miss a memory change (memory records are
+  rewritten after a restart anyway). `ServeOptions.trace = .writes` keeps a trace when
+  the op requires an Idempotency-Key (the host's "has effects" test: every write
+  requires one) or the status is 400 or more; a trace not kept answers 404
+  `trace_not_kept`, a deviation from contract section "traces" that only an app
+  choosing it sees. Live commands and `on_connect` run like calls (prepare, a Tx in a
+  rolled-back transaction) but are not routes, MCP tools or descriptors; their
+  `subscribe`, `unsubscribe` and `reply` are not recorded in traces and do nothing on
+  replay. The throttle keeps the newest waiting message per connection and key and
+  the hub's ticker flushes it; a client that misses pongs is not dropped yet (the ping
+  stays a keep-alive). `not_found = .rest` answers unbound paths with problem+json
+  that has a string `error`. httpz's `server.stop()` is called once (a second call
+  writes to a closed fd).
 - 2026-12-16: Backends for apps, version 0.7.0, driven by porting the Garden game's
   Rust server (`examples/garden`, `docs/garden-port.md`). Bearer credentials are
   issued by the host (`Tx.issueCredential`: 32 random bytes as hex, only the SHA-256
