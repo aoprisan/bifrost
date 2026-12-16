@@ -295,8 +295,12 @@ pub fn runTests(io: Io, arena: std.mem.Allocator, c: Common) !u8 {
 
 fn runOnce(io: Io, arena: std.mem.Allocator, c: Common, seed: ?u64) !bool {
     const out: Out = .{ .io = io, .arena = arena, .json = c.json };
-    const seed_arg = if (seed) |s| try std.fmt.allocPrint(arena, "-Dsim-seed={d}", .{s}) else "-Dsim-seed=0";
-    const r = try zig(io, arena, c.root, &.{ "zig", "build", "test", seed_arg, "--summary", "all" });
+    // `-Dsim-seed` only with `--sim`: an app's build.zig need not declare the option
+    // unless it forwards the seed to the bifrost dependency.
+    const r = if (seed) |s|
+        try zig(io, arena, c.root, &.{ "zig", "build", "test", try std.fmt.allocPrint(arena, "-Dsim-seed={d}", .{s}), "--summary", "all" })
+    else
+        try zig(io, arena, c.root, &.{ "zig", "build", "test", "--summary", "all" });
     const ok = r.term.success();
     if (!c.json) {
         try Io.File.stdout().writeStreamingAll(io, r.stderr);
@@ -304,7 +308,23 @@ fn runOnce(io: Io, arena: std.mem.Allocator, c: Common, seed: ?u64) !bool {
     }
     const opts: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
     // A build that fails to compile reports diagnostics instead of test results.
-    for (try diag.parseCompileErrors(arena, r.stderr)) |d| {
+    const located = try diag.parseCompileErrors(arena, r.stderr);
+    if (!ok and located.len == 0) if (diag.firstError(r.stderr)) |msg| {
+        const rule = if (std.mem.indexOf(u8, msg, "\"sim-seed\"") != null) "sim-seed" else "build";
+        // A build that fails before compiling (an unknown -D option, a missing step)
+        // has no file location; report its first error rather than an empty summary.
+        try out.line(try std.json.Stringify.valueAlloc(arena, .{
+            .event = "diagnostic",
+            .file = "build.zig",
+            .line = 1,
+            .col = 1,
+            .rule = rule,
+            .message = msg,
+            .fix = diag.fixFor(rule),
+            .seed = seed,
+        }, opts));
+    };
+    for (located) |d| {
         try out.line(try std.json.Stringify.valueAlloc(arena, .{
             .event = "diagnostic",
             .file = d.file,
