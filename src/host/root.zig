@@ -2569,6 +2569,53 @@ test "externals: a plan calls nothing; its commit runs the call live" {
     try testing.expectEqualStrings(commit_key, svc2.last_key[0..svc2.last_key_len]);
 }
 
+const money_test = struct {
+    /// Moves money through `svc.echo` and answers its response.
+    fn handler(c: *const Call) Outcome {
+        const response = c.tx.money("svc.echo", c.body, "{\"planned\":true}") catch
+            return .{ .err = Problem.framework(500, "internal", "External call failed") };
+        return .{ .ok = .{ .data = response } };
+    }
+    const routes = [_]Route{.{ .name = "test.pay", .call = handler, .idempotency_key_required = true, .gated_effects = &.{.money} }};
+};
+
+test "money: Tx.money is listed as a money effect in plans and traces; replay reuses it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try Store.open(":memory:");
+    defer store.close();
+    var svc: ext_test.Service = .{};
+    const app: App = .{ .io = testing.io, .routes = &money_test.routes, .store = &store, .externals = svc.externals(), .auto_approve = true };
+
+    const planned = app.handle(arena, .{ .method = .POST, .path = "/op/test.pay", .query = "mode=plan", .body = "{\"cents\":5}", .idempotency_key = "m0" });
+    try testing.expectEqual(@as(u16, 200), planned.status);
+    try testing.expectEqual(@as(usize, 0), svc.calls);
+    const plan = (try std.json.parseFromSliceLeaky(std.json.Value, arena, planned.body, .{})).object.get("plan").?.object;
+    const planned_effect = plan.get("effects").?.array.items[0].object;
+    try testing.expectEqualStrings("money", planned_effect.get("kind").?.string);
+    try testing.expectEqualStrings("svc.echo", planned_effect.get("target").?.string);
+
+    const res = app.handle(arena, .{ .method = .POST, .path = "/op/test.pay", .body = "{\"cents\":5}", .idempotency_key = "m1" });
+    try testing.expectEqual(@as(u16, 200), res.status);
+    try testing.expectEqual(@as(usize, 1), svc.calls);
+    const trace_id = (try std.json.parseFromSliceLeaky(std.json.Value, arena, res.body, .{})).object.get("trace").?.string;
+    const doc = (try std.json.parseFromSliceLeaky(std.json.Value, arena, app.handle(arena, .{ .method = .GET, .path = try std.fmt.allocPrint(arena, "/_agent/trace/{s}", .{trace_id}) }).body, .{})).object;
+    const effect = doc.get("effects").?.array.items[0].object;
+    try testing.expectEqualStrings("money", effect.get("kind").?.string);
+    try testing.expectEqualStrings("move money via svc.echo", effect.get("summary").?.string);
+
+    const record = app.handle(arena, .{ .method = .GET, .path = try std.fmt.allocPrint(arena, "/_agent/trace/{s}/replay", .{trace_id}) }).body;
+    try testing.expect(std.mem.indexOf(u8, record, "\"money\":true") != null);
+    const replayed = try replay(testing.io, &money_test.routes, arena, record);
+    try testing.expect(replayed.same);
+    try testing.expectEqual(@as(usize, 1), svc.calls);
+
+    // A record of an ordinary call does not replay as a money call.
+    const as_external = try std.mem.replaceOwned(u8, arena, record, ",\"money\":true", "");
+    try testing.expect(!(try replay(testing.io, &money_test.routes, arena, as_external)).same);
+}
+
 test "externals: a failed or unavailable service fails the call and applies nothing" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
