@@ -91,10 +91,10 @@ pub const Store = struct {
         return .{ .version = st.int(0), .body = (try st.text(arena, 1)) orelse "" };
     }
 
-    fn list(s: *Store, arena: std.mem.Allocator, table: []const u8, limit: usize) Error![]const Listed {
-        var st = s.db.prepare("SELECT id, version, body FROM records WHERE tbl = ? ORDER BY id LIMIT ?") catch return error.StoreFailed;
+    fn list(s: *Store, arena: std.mem.Allocator, table: []const u8, after: ?[]const u8, limit: usize) Error![]const Listed {
+        var st = s.db.prepare("SELECT id, version, body FROM records WHERE tbl = ? AND id > ? ORDER BY id LIMIT ?") catch return error.StoreFailed;
         defer st.deinit();
-        st.bindAll(.{ table, limit }) catch return error.StoreFailed;
+        st.bindAll(.{ table, after orelse "", limit }) catch return error.StoreFailed;
         var out: std.ArrayList(Listed) = .empty;
         while (st.step() catch return error.StoreFailed) try out.append(arena, .{
             .id = (try st.text(arena, 0)) orelse "",
@@ -264,6 +264,8 @@ pub const Observed = struct {
     /// The record's JSON text, for `get`.
     record: ?[]const u8 = null,
     limit: ?usize = null,
+    /// For `list`: only ids after this one (a page cursor).
+    after: ?[]const u8 = null,
     records: ?[]const Listed = null,
 
     /// Absent members are omitted; `record` is embedded as JSON (null when the record
@@ -286,6 +288,10 @@ pub const Observed = struct {
             .list => {
                 try jw.objectField("limit");
                 try jw.write(o.limit);
+                if (o.after) |a| {
+                    try jw.objectField("after");
+                    try jw.write(a);
+                }
                 try jw.objectField("records");
                 try jw.write(o.records);
             },
@@ -342,7 +348,12 @@ pub const Tx = struct {
     /// Up to `limit` record bodies of `table`, ordered by id. Committed records only;
     /// list reads are not re-checked at commit (no phantom detection).
     pub fn list(tx: *Tx, table: []const u8, limit: usize) Error![]const []const u8 {
-        const rows = try tx.store.list(tx.arena, table, limit);
+        return tx.listAfter(table, null, limit);
+    }
+
+    /// `list` starting after id `after` (exclusive): the next page of a cursor walk.
+    pub fn listAfter(tx: *Tx, table: []const u8, after: ?[]const u8, limit: usize) Error![]const []const u8 {
+        const rows = try tx.store.list(tx.arena, table, after, limit);
         const bodies = try tx.arena.alloc([]const u8, rows.len);
         // Records this call wrote itself (live mode) are its own doing, not input:
         // replay recreates them, so the trace leaves them out.
@@ -351,7 +362,7 @@ pub const Tx = struct {
             b.* = r.record;
             if (tx.pending(table, r.id) == null) try seen.append(tx.arena, r);
         }
-        try tx.observed.append(tx.arena, .{ .kind = .list, .table = table, .limit = limit, .records = seen.items });
+        try tx.observed.append(tx.arena, .{ .kind = .list, .table = table, .limit = limit, .after = after, .records = seen.items });
         return bodies;
     }
 

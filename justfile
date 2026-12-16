@@ -1,6 +1,7 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-contract_tag := "main"
+# agent-contract suite (github.com/aoprisan/agents-web-framework), pinned by commit
+contract_rev := "7b3e004164d1e675d772473f732c7c6dc7392fb2"
 
 default: check test
 
@@ -49,11 +50,18 @@ drift: agents-md
 example:
     zig build run-example
 
-# Fetch the agent-contract suite and run it against the example app
+# Fetch the pinned agent-contract suite and run it against the example app
 conformance:
-    rm -rf .contract && git clone --depth 1 --branch {{contract_tag}} https://github.com/aoprisan/agent-contract .contract
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ "$(git -C .contract rev-parse HEAD 2>/dev/null)" != "{{contract_rev}}" ]; then
+      rm -rf .contract && git init -q .contract
+      git -C .contract fetch -q --depth 1 https://github.com/aoprisan/agents-web-framework {{contract_rev}}
+      git -C .contract checkout -q FETCH_HEAD
+    fi
     zig build -Doptimize=ReleaseSafe
-    rm -f app.sqlite app.sqlite-wal app.sqlite-shm
-    AGENT_CONTRACT_AUTO_APPROVE=1 ./zig-out/bin/invoicing & echo $! > .example.pid
-    sleep 1
-    hurl --test --variable base=http://localhost:8080 --variable run_id=$(date +%s%N) .contract/tests/*.hurl; status=$?; kill $(cat .example.pid); exit $status
+    dir=$(mktemp -d)
+    (cd "$dir" && AGENT_CONTRACT_AUTO_APPROVE=1 exec "$OLDPWD/zig-out/bin/invoicing" serve) & pid=$!
+    trap 'kill $pid 2>/dev/null; rm -rf "$dir"' EXIT
+    for _ in $(seq 50); do curl -sf http://localhost:8080/llms.txt >/dev/null && break; sleep 0.1; done
+    hurl --test --variable base=http://localhost:8080 --variable run_id=$(date +%s%N) .contract/tests/*.hurl

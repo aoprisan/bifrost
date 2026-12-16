@@ -55,6 +55,10 @@ pub fn op(comptime spec: anytype) type {
         if (untrusted_mod.untrustedPath(spec.Input)) |p|
             @compileError("bifrost: op \"" ++ spec.name ++ "\" takes an Untrusted value in its input at " ++ p ++
                 "; Untrusted marks output text (rule untrusted-in-input)");
+        if (@typeInfo(spec.Output) == .@"struct" and @hasField(spec.Output, "next_cursor") and
+            @FieldType(spec.Output, "next_cursor") != ?[]const u8)
+            @compileError("bifrost: op \"" ++ spec.name ++ "\" has Output.next_cursor of type " ++
+                @typeName(@FieldType(spec.Output, "next_cursor")) ++ "; a page cursor is ?[]const u8 (rule cursor-type)");
         for (effects) |e| {
             if (e != .read and idempotency != .key_required) {
                 @compileError("bifrost: op \"" ++ spec.name ++ "\" declares effect ." ++ @tagName(e) ++
@@ -83,7 +87,10 @@ pub fn op(comptime spec: anytype) type {
         pub const Errors = spec.Errors;
         pub const Result = (Errors || FrameworkError)!Output;
         pub const input_schema = schemaOf(Input);
-        pub const output_schema = schemaOf(Output);
+        /// An `Output` field `next_cursor: ?[]const u8` is a page cursor: it goes in the
+        /// envelope as `next_cursor`, not in `data`, and not in the output schema.
+        pub const has_cursor = @hasField(Output, "next_cursor");
+        pub const output_schema = if (has_cursor) schema.objectSchemaSkipping(Output, &.{}, "next_cursor") else schemaOf(Output);
         pub const next = if (@hasField(S, "next")) spec.next else .{};
         pub const cost: ?u32 = if (@hasField(S, "cost")) spec.cost else null;
         pub const breaking: ?[]const u8 = if (@hasField(S, "breaking")) spec.breaking else null;
@@ -191,6 +198,16 @@ pub const Ctx = struct {
         return out;
     }
 
+    /// Up to `limit` records of `T` with ids after `after` (exclusive), ordered by id:
+    /// one page of a cursor walk. Pass the last id of the previous page, or null to
+    /// start; when a full page comes back, its last id is the next cursor.
+    pub fn listAfter(ctx: *Ctx, comptime T: type, after: ?[]const u8, limit: usize) FrameworkError![]T {
+        const bodies = try ctx.tx.listAfter(comptime tableOf(T), after, limit);
+        const out = try ctx.arena.alloc(T, bodies.len);
+        for (bodies, out) |b, *o| o.* = try decodeRecord(T, ctx.arena, b);
+        return out;
+    }
+
     /// Insert `value` as a new record and return its id. Needs `.write`.
     pub fn insert(ctx: *Ctx, comptime T: type, value: T) FrameworkError![]const u8 {
         try ctx.need(.write);
@@ -280,8 +297,8 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, comptime ops: anytype, options:
 /// The app's entry point: `pub fn main(init: std.process.Init) !void { return bf.run(init, ops.all, .{...}); }`.
 /// Subcommands (first argument):
 /// - none or `serve`: serve HTTP (see `serve`).
-/// - `contract`: print `{"ops":[descriptor...]}` (the `/_agent/ops` document) and exit;
-///   input for `bifrost contract diff`.
+/// - `contract`: print `{"ops":[descriptor...]}` (the `/_agent/ops` descriptors, each
+///   with the op's `breaking` text) and exit; input for `bifrost contract diff`.
 /// - `agents-md [--write FILE]`: print the generated AGENTS.md section, or splice it into
 ///   FILE between the `bifrost:begin`/`bifrost:end` markers (appending if absent).
 pub fn run(init: std.process.Init, comptime ops: anytype, options: host.ServeOptions) !void {
@@ -290,7 +307,7 @@ pub fn run(init: std.process.Init, comptime ops: anytype, options: host.ServeOpt
     const out = std.Io.File.stdout();
     if (std.mem.eql(u8, cmd, "serve")) return serve(init.io, init.gpa, ops, options);
     if (std.mem.eql(u8, cmd, "contract")) {
-        return out.writeStreamingAll(init.io, comptime "{\"ops\":[" ++ contract.joinedDescriptors(ops) ++ "]}\n");
+        return out.writeStreamingAll(init.io, comptime contract.contractDoc(ops) ++ "\n");
     }
     if (std.mem.eql(u8, cmd, "agents-md")) {
         const arena = init.arena.allocator();
@@ -314,6 +331,8 @@ pub fn run(init: std.process.Init, comptime ops: anytype, options: host.ServeOpt
 /// drive an app through `host.App.handle` without a socket.
 pub fn routes(comptime ops: anytype) [ops.len]host.Route {
     comptime {
+        // Pairwise name checks and string compares grow with ops.len squared.
+        @setEvalBranchQuota(10_000 + ops.len * ops.len * 2_000);
         var table: [ops.len]host.Route = undefined;
         for (ops, 0..) |entry, i| {
             const O = contract.opOf(entry);
@@ -321,6 +340,9 @@ pub fn routes(comptime ops: anytype) [ops.len]host.Route {
             for (table[0..i]) |prev| {
                 if (std.mem.eql(u8, prev.name, O.name))
                     @compileError("bifrost: op \"" ++ O.name ++ "\" is served twice (rule op-unique)");
+                if (std.mem.eql(u8, contract.toolName(prev.name), contract.toolName(O.name)))
+                    @compileError("bifrost: ops \"" ++ prev.name ++ "\" and \"" ++ O.name ++ "\" both become MCP tool \"" ++
+                        contract.toolName(O.name) ++ "\" (rule mcp-tool-unique)");
             }
             table[i] = .{
                 .name = O.name,
@@ -354,9 +376,30 @@ fn Adapter(comptime O: type, comptime handler: anytype) type {
             };
             var ctx: Ctx = .{ .arena = c.arena, .mode = c.mode, .tx = c.tx, .declared = O.declared_effects };
             const output = handler(&ctx, input) catch |err| return .{ .err = problemFor(O, err) };
+            if (comptime O.has_cursor) {
+                const data = std.json.Stringify.valueAlloc(c.arena, WithoutCursor(O.Output){ .v = output }, .{}) catch
+                    return .{ .err = internal("Out of memory encoding the output", true) };
+                return .{ .ok = .{ .data = data, .next_cursor = output.next_cursor } };
+            }
             const data = std.json.Stringify.valueAlloc(c.arena, output, .{}) catch
                 return .{ .err = internal("Out of memory encoding the output", true) };
             return .{ .ok = .{ .data = data } };
+        }
+    };
+}
+
+/// Serialises an output struct without its `next_cursor` member.
+fn WithoutCursor(comptime T: type) type {
+    return struct {
+        v: T,
+        pub fn jsonStringify(self: @This(), jw: anytype) !void {
+            try jw.beginObject();
+            inline for (@typeInfo(T).@"struct".field_names) |n| {
+                if (comptime std.mem.eql(u8, n, "next_cursor")) continue;
+                try jw.objectField(n);
+                try jw.write(@field(self.v, n));
+            }
+            try jw.endObject();
         }
     };
 }
@@ -828,13 +871,13 @@ test "contract: per-op documents are valid JSON with the declared facts" {
     try expectEqualStrings("none", d.get("idempotency").?.string);
     const err0 = d.get("errors").?.array.items[0].object;
     try expectEqualStrings("name_too_long", err0.get("code").?.string);
-    try expectEqualStrings("/name", err0.get("path").?.string);
+    try std.testing.expect(err0.get("path") == null);
+    try std.testing.expect(d.get("input_schema").?.object.get("additionalProperties").?.bool == false);
     try expectEqualStrings("greet.shorten", err0.get("next").?.array.items[0].object.get("op").?.string);
-    try std.testing.expect(d.get("http").?.object.get("commit") == null);
 
     const keyed = (try expectJson(arena, comptime contract.mcpTool(counter_app.Bump))).object;
-    const req = keyed.get("inputSchema").?.object.get("required").?.array.items;
-    try expectEqualStrings("idempotency_key", req[req.len - 1].string);
+    try expectEqualStrings("counter_bump", keyed.get("name").?.string);
+    try expectEqualStrings(counter_app.Bump.input_schema, try std.json.Stringify.valueAlloc(arena, keyed.get("inputSchema").?, .{}));
     try std.testing.expect(!keyed.get("annotations").?.object.get("readOnlyHint").?.bool);
     const ro = (try expectJson(arena, comptime contract.mcpTool(counter_app.Get))).object;
     try std.testing.expect(ro.get("annotations").?.object.get("readOnlyHint").?.bool);
@@ -865,7 +908,7 @@ test "contract.build: OpenAPI, agent card, llms.txt and MCP tools" {
     try expectEqual(@as(usize, 2), card.get("skills").?.array.items.len);
     try expectEqualStrings("http://x", card.get("url").?.string);
     try expectEqual(@as(usize, 2), (try expectJson(arena, docs.mcp_tools)).array.items.len);
-    try expectEqual(@as(usize, 2), (try expectJson(arena, docs.ops_index)).object.get("ops").?.array.items.len);
+    try expectEqual(@as(usize, 2), (try expectJson(arena, docs.ops_index)).array.items.len);
     try std.testing.expect(std.mem.indexOf(u8, docs.llms, "- [counter.bump](/_agent/ops/counter.bump): Add one to a counter.\n") != null);
 }
 
@@ -937,7 +980,7 @@ test "MCP: initialize, list, call, errors" {
     const no_key = (try d.rpc("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"counter.create\",\"arguments\":{}}}")).get("result").?.object;
     try std.testing.expect(no_key.get("isError").?.bool);
 
-    const created = (try d.rpc("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"counter.create\",\"arguments\":{\"idempotency_key\":\"k\"}}}")).get("result").?.object;
+    const created = (try d.rpc("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"counter_create\",\"arguments\":{},\"_meta\":{\"idempotency_key\":\"k\"}}}")).get("result").?.object;
     try std.testing.expect(!created.get("isError").?.bool);
     const id = created.get("structuredContent").?.object.get("id").?.string;
     try expectEqual(@as(?i64, 0), try d.h.countOf(id));

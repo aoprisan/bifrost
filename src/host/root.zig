@@ -43,8 +43,8 @@ pub const Descriptor = struct { name: []const u8, json: []const u8 };
 /// declarations (bifrost: `bifrost.contract.build`).
 pub const Docs = struct {
     info: Info = .{},
-    /// `{"ops":[descriptor, ...]}`.
-    ops_index: []const u8 = "{\"ops\":[]}",
+    /// `[descriptor, ...]`.
+    ops_index: []const u8 = "[]",
     descriptors: []const Descriptor = &.{},
     openapi: []const u8 = "{}",
     llms: []const u8 = "",

@@ -13,9 +13,12 @@ Reference invoicing app for the agent contract: customers and draft invoices, am
 
 | Operation | Effects | Idempotency | Errors → next |
 | --- | --- | --- | --- |
-| `customer.create` | write | key_required | none |
+| `customer.create` | write | key_required | `duplicate_vat_code` → `customer.search` |
 | `customer.search` | read | none | none |
 | `invoice.create` | write | key_required | `customer_not_found` → `customer.search`; `currency_mismatch` → `customer.search` |
+| `invoice.get` | read | none | `invoice_not_found` → `invoice.list` |
+| `invoice.list` | read | none | none |
+| `invoice.issue` | write, irreversible | key_required | `invoice_not_found` → `invoice.list`; `already_issued` → `invoice.get` |
 
 ## Rules for changing this app
 

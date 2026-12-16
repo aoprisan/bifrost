@@ -2,26 +2,18 @@
   "ops": [
     {
       "name": "customer.create",
-      "doc": "Create a customer. The currency is the one all their invoices must use.",
+      "doc": "Create a customer. The currency is the one all their invoices must use; a VAT code, when given, must be unique.",
       "effects": [
         "write"
       ],
       "idempotency": "key_required",
-      "input": {
+      "input_schema": {
         "type": "object",
         "properties": {
           "name": {
-            "type": "string"
-          },
-          "vat_code": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
           },
           "currency": {
             "type": "string",
@@ -30,14 +22,27 @@
               "RON",
               "USD"
             ]
+          },
+          "vat_code": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
-          "name"
+          "name",
+          "currency"
         ],
         "additionalProperties": false
       },
-      "output": {
+      "output_schema": {
         "type": "object",
         "properties": {
           "customer_id": {
@@ -49,32 +54,49 @@
         ],
         "additionalProperties": false
       },
-      "errors": [],
-      "http": {
-        "call": "POST /op/customer.create",
-        "plan": "POST /op/customer.create?mode=plan",
-        "commit": "POST /op/customer.create/commit",
-        "headers": {
-          "Idempotency-Key": "required"
+      "errors": [
+        {
+          "code": "duplicate_vat_code",
+          "title": "Duplicate vat code",
+          "next": [
+            {
+              "op": "customer.search",
+              "why": "find the customer that already has this VAT code"
+            }
+          ]
         }
-      },
-      "mcp": {
-        "tool": "customer.create",
-        "key_argument": "idempotency_key"
-      }
+      ],
+      "breaking": "currency is now required (agent-contract reference app)"
     },
     {
       "name": "customer.search",
-      "doc": "Find customers whose name or VAT code contains the query (case-insensitive). Returns at most 20 matches.",
+      "doc": "Find customers whose name or VAT code contains the query (case-insensitive), in id order. Pass the envelope's next_cursor as cursor for the next page.",
       "effects": [
         "read"
       ],
       "idempotency": "none",
-      "input": {
+      "input_schema": {
         "type": "object",
         "properties": {
           "query": {
-            "type": "string"
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50
           }
         },
         "required": [
@@ -82,15 +104,15 @@
         ],
         "additionalProperties": false
       },
-      "output": {
+      "output_schema": {
         "type": "object",
         "properties": {
-          "customers": {
+          "items": {
             "type": "array",
             "items": {
               "type": "object",
               "properties": {
-                "id": {
+                "customer_id": {
                   "type": "string"
                 },
                 "name": {
@@ -106,16 +128,6 @@
                   "additionalProperties": false,
                   "x-untrusted": true
                 },
-                "vat_code": {
-                  "anyOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
                 "currency": {
                   "type": "string",
                   "enum": [
@@ -126,34 +138,30 @@
                 }
               },
               "required": [
-                "name"
+                "customer_id",
+                "name",
+                "currency"
               ],
               "additionalProperties": false
             }
           }
         },
         "required": [
-          "customers"
+          "items"
         ],
         "additionalProperties": false
       },
       "errors": [],
-      "http": {
-        "call": "POST /op/customer.search",
-        "plan": "POST /op/customer.search?mode=plan"
-      },
-      "mcp": {
-        "tool": "customer.search"
-      }
+      "breaking": "results are now items [{customer_id, name, currency}], paged with cursor/next_cursor (agent-contract reference app)"
     },
     {
       "name": "invoice.create",
-      "doc": "Create a draft invoice for an existing customer. Amounts are integer cents.",
+      "doc": "Create a draft invoice for an existing customer, in the customer's currency. Amounts are integer cents; total_cents is the sum of the lines.",
       "effects": [
         "write"
       ],
       "idempotency": "key_required",
-      "input": {
+      "input_schema": {
         "type": "object",
         "properties": {
           "customer_id": {
@@ -165,10 +173,13 @@
               "type": "object",
               "properties": {
                 "description": {
-                  "type": "string"
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 500
                 },
                 "amount_cents": {
-                  "type": "integer"
+                  "type": "integer",
+                  "minimum": 1
                 }
               },
               "required": [
@@ -176,7 +187,9 @@
                 "amount_cents"
               ],
               "additionalProperties": false
-            }
+            },
+            "minItems": 1,
+            "maxItems": 100
           },
           "currency": {
             "type": "string",
@@ -193,7 +206,7 @@
         ],
         "additionalProperties": false
       },
-      "output": {
+      "output_schema": {
         "type": "object",
         "properties": {
           "invoice_id": {
@@ -212,10 +225,7 @@
       "errors": [
         {
           "code": "customer_not_found",
-          "type": "urn:op:invoice.create:customer_not_found",
           "title": "Customer not found",
-          "status": 422,
-          "path": "/customer_id",
           "next": [
             {
               "op": "customer.search",
@@ -225,10 +235,7 @@
         },
         {
           "code": "currency_mismatch",
-          "type": "urn:op:invoice.create:currency_mismatch",
           "title": "Currency mismatch",
-          "status": 422,
-          "path": "/currency",
           "next": [
             {
               "op": "customer.search",
@@ -236,19 +243,254 @@
             }
           ]
         }
+      ]
+    },
+    {
+      "name": "invoice.get",
+      "doc": "Read one invoice with its lines. Line descriptions are caller-typed text.",
+      "effects": [
+        "read"
       ],
-      "http": {
-        "call": "POST /op/invoice.create",
-        "plan": "POST /op/invoice.create?mode=plan",
-        "commit": "POST /op/invoice.create/commit",
-        "headers": {
-          "Idempotency-Key": "required"
-        }
+      "idempotency": "none",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "invoice_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "invoice_id"
+        ],
+        "additionalProperties": false
       },
-      "mcp": {
-        "tool": "invoice.create",
-        "key_argument": "idempotency_key"
-      }
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "invoice_id": {
+            "type": "string"
+          },
+          "customer_id": {
+            "type": "string"
+          },
+          "currency": {
+            "type": "string",
+            "enum": [
+              "EUR",
+              "RON",
+              "USD"
+            ]
+          },
+          "total_cents": {
+            "type": "integer"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "draft",
+              "issued"
+            ]
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "description": {
+                  "type": "object",
+                  "properties": {
+                    "untrusted": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "untrusted"
+                  ],
+                  "additionalProperties": false,
+                  "x-untrusted": true
+                },
+                "amount_cents": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "description",
+                "amount_cents"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "invoice_id",
+          "customer_id",
+          "currency",
+          "total_cents",
+          "status",
+          "lines"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        {
+          "code": "invoice_not_found",
+          "title": "Invoice not found",
+          "next": [
+            {
+              "op": "invoice.list",
+              "why": "list invoices to find the id"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "invoice.list",
+      "doc": "List invoices in id order, optionally for one customer. Pass the envelope's next_cursor as cursor for the next page.",
+      "effects": [
+        "read"
+      ],
+      "idempotency": "none",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "customer_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "invoice_id": {
+                  "type": "string"
+                },
+                "customer_id": {
+                  "type": "string"
+                },
+                "total_cents": {
+                  "type": "integer"
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "draft",
+                    "issued"
+                  ]
+                }
+              },
+              "required": [
+                "invoice_id",
+                "customer_id",
+                "total_cents",
+                "status"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "additionalProperties": false
+      },
+      "errors": []
+    },
+    {
+      "name": "invoice.issue",
+      "doc": "Issue a draft invoice: it gets a number and can no longer change. Irreversible; needs human approval unless the server auto-approves.",
+      "effects": [
+        "write",
+        "irreversible"
+      ],
+      "idempotency": "key_required",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "invoice_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "invoice_id"
+        ],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "invoice_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "draft",
+              "issued"
+            ]
+          },
+          "number": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "invoice_id",
+          "status",
+          "number"
+        ],
+        "additionalProperties": false
+      },
+      "errors": [
+        {
+          "code": "invoice_not_found",
+          "title": "Invoice not found",
+          "next": [
+            {
+              "op": "invoice.list",
+              "why": "list invoices to find the id"
+            }
+          ]
+        },
+        {
+          "code": "already_issued",
+          "title": "Already issued",
+          "next": [
+            {
+              "op": "invoice.get",
+              "why": "read the issued invoice and its number"
+            }
+          ]
+        }
+      ]
     }
   ]
 }

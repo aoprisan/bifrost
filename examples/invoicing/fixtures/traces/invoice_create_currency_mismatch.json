@@ -1,5 +1,5 @@
 {
-  "trace": "tr_527da39087677288",
+  "trace": "tr_198bae79e59d4f65",
   "op": "invoice.create",
   "mode": "live",
   "input": {
@@ -24,7 +24,7 @@
       "record": {
         "id": "cus_d12c87d4a20f7eba",
         "name": {
-          "untrusted": "Acme SRL"
+          "untrusted": "Acme Consulting SRL"
         },
         "vat_code": "RO123",
         "currency": "RON"
@@ -37,6 +37,6 @@
     "code": "currency_mismatch"
   },
   "effects": [],
-  "started_at": "2026-12-15T21:17:44Z",
+  "started_at": "2026-12-16T06:47:00Z",
   "duration_ms": 0
 }

@@ -93,8 +93,14 @@ fn compareOp(c: Ctx, o: std.json.ObjectMap, n: std.json.ObjectMap) !void {
     for (oerr) |e| if (find2(nerr, e) == null)
         try c.add(try ptr(c.arena, "/errors", codeOf(e)), "error_removed", false);
 
-    try compareSchema(c, "/input", o.get("input").?, n.get("input").?, .input);
-    try compareSchema(c, "/output", o.get("output").?, n.get("output").?, .output);
+    try compareSchema(c, "/input_schema", schemaOf(o, "input"), schemaOf(n, "input"), .input);
+    try compareSchema(c, "/output_schema", schemaOf(o, "output"), schemaOf(n, "output"), .output);
+}
+
+/// The `input_schema`/`output_schema` member, or `input`/`output` in snapshots made
+/// before bifrost 0.2.
+fn schemaOf(m: std.json.ObjectMap, comptime which: []const u8) Value {
+    return m.get(which ++ "_schema") orelse m.get(which).?;
 }
 
 fn codeOf(e: Value) []const u8 {
@@ -254,12 +260,12 @@ test "input changes" {
         \\{"type":"object","properties":{"a":{"type":"integer"},"cur":{"type":"string","enum":["EUR","RON"]},"note":{"type":"string"},"b":{"type":"string"},"c":{"type":"string"}},"required":["a","c"],"additionalProperties":false}
     ;
     const ch = try diff(a.allocator(), doc(op(base_meta, obj_in, obj_out)), doc(op(base_meta, new_in, obj_out)), .{});
-    try testing.expect(has(ch, "/input/properties/a", "type_changed", true));
-    try testing.expect(has(ch, "/input/properties/cur/USD", "enum_value_removed", true));
-    try testing.expect(has(ch, "/input/properties/cur/RON", "enum_value_added", false));
-    try testing.expect(has(ch, "/input/properties/note", "no_longer_nullable", true));
-    try testing.expect(has(ch, "/input/properties/b", "field_added", false));
-    try testing.expect(has(ch, "/input/properties/c", "required_field_added", true));
+    try testing.expect(has(ch, "/input_schema/properties/a", "type_changed", true));
+    try testing.expect(has(ch, "/input_schema/properties/cur/USD", "enum_value_removed", true));
+    try testing.expect(has(ch, "/input_schema/properties/cur/RON", "enum_value_added", false));
+    try testing.expect(has(ch, "/input_schema/properties/note", "no_longer_nullable", true));
+    try testing.expect(has(ch, "/input_schema/properties/b", "field_added", false));
+    try testing.expect(has(ch, "/input_schema/properties/c", "required_field_added", true));
     for (ch) |x| try testing.expect(!x.acknowledged);
 }
 
@@ -273,10 +279,10 @@ test "output changes, effects, idempotency, ops added and removed" {
     const old = doc(op(base_meta, obj_in, obj_out) ++ ",{\"name\":\"y.old\"," ++ base_meta ++ "\"input\":{},\"output\":{}}");
     const new = doc(op(new_meta, obj_in, new_out) ++ ",{\"name\":\"z.new\"," ++ base_meta ++ "\"input\":{},\"output\":{}}");
     const ch = try diff(a.allocator(), old, new, .{});
-    try testing.expect(has(ch, "/output/properties/id", "field_removed", true));
-    try testing.expect(has(ch, "/output/properties/tags", "no_longer_required", true));
-    try testing.expect(has(ch, "/output/properties/tags", "now_nullable", true));
-    try testing.expect(has(ch, "/output/properties/extra", "field_added", false));
+    try testing.expect(has(ch, "/output_schema/properties/id", "field_removed", true));
+    try testing.expect(has(ch, "/output_schema/properties/tags", "no_longer_required", true));
+    try testing.expect(has(ch, "/output_schema/properties/tags", "now_nullable", true));
+    try testing.expect(has(ch, "/output_schema/properties/extra", "field_added", false));
     try testing.expect(has(ch, "/effects/write", "effect_added", true));
     try testing.expect(has(ch, "/idempotency", "idempotency_key_now_required", true));
     try testing.expect(has(ch, "/errors/gone", "error_added", false));

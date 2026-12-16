@@ -5,13 +5,14 @@ const m = @import("../model.zig");
 
 pub const Op = bf.op(.{
     .name = "invoice.create",
-    .doc = "Create a draft invoice for an existing customer. Amounts are integer cents.",
+    .doc = "Create a draft invoice for an existing customer, in the customer's currency. Amounts are integer cents; total_cents is the sum of the lines.",
     .effects = &.{.write},
     .idempotency = .key_required,
     .Input = struct {
         customer_id: []const u8,
         lines: []const m.Line,
         currency: m.Currency = .EUR,
+        pub const constraints = .{ .lines = .{ .min_items = 1, .max_items = 100 } };
     },
     .Output = struct { invoice_id: []const u8, total_cents: u64 },
     .Errors = error{ CustomerNotFound, CurrencyMismatch },
@@ -44,7 +45,7 @@ const app = @import("../ops.zig");
 test "invoice.create: unknown customer points to customer.search" {
     var h = try bf.testing.Harness(app.all).init(std.testing.allocator);
     defer h.deinit();
-    const r = try h.call("invoice.create", .{ .customer_id = "cus_nope", .lines = .{} }, .{ .key = "t1" });
+    const r = try h.call("invoice.create", .{ .customer_id = "cus_nope", .lines = .{.{ .description = "x", .amount_cents = 1 }} }, .{ .key = "t1" });
     try std.testing.expectEqual(@as(u16, 422), r.status);
     try std.testing.expectEqualStrings("customer_not_found", r.errorCode().?);
 }

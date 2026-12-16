@@ -50,6 +50,19 @@ pub fn handle(app: *const root.App, arena: std.mem.Allocator, req: root.Request,
     return rpcError(arena, 200, id, -32601, "Method not found");
 }
 
+/// The route whose tool name (`toolName`) or op name is `tool`.
+fn findTool(app: *const root.App, tool: []const u8) ?root.Route {
+    for (app.routes) |r| if (std.mem.eql(u8, r.name, tool) or isToolOf(r.name, tool)) return r;
+    return null;
+}
+
+/// `tool` is `op` with each `.` written as `_`.
+fn isToolOf(op: []const u8, tool: []const u8) bool {
+    if (op.len != tool.len) return false;
+    for (op, tool) |o, t| if (o != t and !(o == '.' and t == '_')) return false;
+    return true;
+}
+
 /// The operation a tool name refers to: tools are named after operations with each
 /// `.` replaced by `_` (contract section 2.3), e.g. `invoice_create` → `invoice.create`.
 /// Ambiguous only if an op name itself contains `_`; the dotted form is tried first.
@@ -101,7 +114,7 @@ fn callTool(app: *const root.App, arena: std.mem.Allocator, id: Value, params: s
         .string => |n| n,
         else => return rpcError(arena, 200, id, -32602, "tools/call needs a string name"),
     };
-    const r = app.find(name) orelse app.find(try opName(arena, name)) orelse
+    const r = findTool(app, name) orelse
         return rpcError(arena, 200, id, -32602, try std.fmt.allocPrint(arena, "Unknown tool: {s}", .{name}));
     var args: std.json.ObjectMap = switch (params.get("arguments") orelse Value{ .object = .empty }) {
         .object => |o| o,
