@@ -55,6 +55,7 @@ const Adapter = struct {
         res.header("Content-Type", out.content_type);
         if (out.replayed) res.header("Idempotent-Replayed", "true");
         if (out.mcp_session) |sid| res.header("Mcp-Session-Id", sid);
+        for (out.headers) |h| res.header(h.name, h.value);
         res.body = out.body;
     }
 };
@@ -63,7 +64,12 @@ fn toHost(req: *httpz.Request) host.Request {
     return .{
         .method = switch (req.method) {
             .GET => .GET,
+            .HEAD => .HEAD,
             .POST => .POST,
+            .PUT => .PUT,
+            .PATCH => .PATCH,
+            .DELETE => .DELETE,
+            .OPTIONS => .OPTIONS,
             else => .other,
         },
         .path = req.url.path,
@@ -164,4 +170,32 @@ test "adapter hands the request's headers to App.caller_of" {
     again.body("{}");
     adapter.handle(again.req, again.res);
     try again.expectStatus(429);
+}
+
+test "adapter writes a REST route's status and headers" {
+    const testing = std.testing;
+    const routes = [_]host.Route{.{
+        .name = "test.get",
+        .http = .{ .method = .GET, .path = "/things/{id}", .fields = &.{.{ .name = "id", .kind = .string }} },
+        .call = struct {
+            fn call(c: *const host.Call) host.Outcome {
+                return .{ .ok = .{ .data = c.body } };
+            }
+        }.call,
+    }};
+    var store = try host.Store.open(":memory:");
+    defer store.close();
+    const app: host.App = .{ .io = testing.io, .routes = &routes, .store = &store };
+    var adapter: Adapter = .{ .app = &app, .gpa = testing.allocator };
+
+    var ht = httpz.testing.init(.{});
+    defer ht.deinit();
+    ht.req.method = .GET;
+    ht.url("/things/t9");
+    adapter.handle(ht.req, ht.res);
+    try ht.expectStatus(200);
+    try ht.expectHeader("Content-Type", "application/json");
+    try testing.expect(ht.res.headers.get("X-Trace-Id") != null);
+    const v = try ht.getJson();
+    try testing.expectEqualStrings("t9", v.object.get("id").?.string);
 }

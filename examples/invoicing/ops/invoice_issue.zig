@@ -17,6 +17,7 @@ pub const Op = bf.op(.{
         .AlreadyIssued = .{ .op = "invoice.get", .why = "read the issued invoice and its number" },
     },
     .paths = .{ .InvoiceNotFound = "/invoice_id", .AlreadyIssued = "/invoice_id" },
+    .http = .{ .method = .POST, .path = "/invoices/{invoice_id}/issue", .errors = .{ .InvoiceNotFound = 404, .AlreadyIssued = 409 } },
 });
 
 pub fn handle(ctx: *bf.Ctx, in: Op.Input) Op.Result {

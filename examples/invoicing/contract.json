@@ -66,6 +66,14 @@
           ]
         }
       ],
+      "route": {
+        "method": "POST",
+        "path": "/customers",
+        "status": 201,
+        "errors": {
+          "duplicate_vat_code": 409
+        }
+      },
       "breaking": "currency is now required (agent-contract reference app)"
     },
     {
@@ -243,7 +251,13 @@
             }
           ]
         }
-      ]
+      ],
+      "route": {
+        "method": "POST",
+        "path": "/invoices",
+        "status": 201,
+        "errors": {}
+      }
     },
     {
       "name": "invoice.get",
@@ -342,7 +356,15 @@
             }
           ]
         }
-      ]
+      ],
+      "route": {
+        "method": "GET",
+        "path": "/invoices/{invoice_id}",
+        "status": 200,
+        "errors": {
+          "invoice_not_found": 404
+        }
+      }
     },
     {
       "name": "invoice.list",
@@ -423,7 +445,13 @@
         ],
         "additionalProperties": false
       },
-      "errors": []
+      "errors": [],
+      "route": {
+        "method": "GET",
+        "path": "/invoices",
+        "status": 200,
+        "errors": {}
+      }
     },
     {
       "name": "invoice.issue",
@@ -490,7 +518,16 @@
             }
           ]
         }
-      ]
+      ],
+      "route": {
+        "method": "POST",
+        "path": "/invoices/{invoice_id}/issue",
+        "status": 200,
+        "errors": {
+          "invoice_not_found": 404,
+          "already_issued": 409
+        }
+      }
     },
     {
       "name": "invoice.totals",
@@ -602,7 +639,16 @@
             }
           ]
         }
-      ]
+      ],
+      "route": {
+        "method": "DELETE",
+        "path": "/invoices/{invoice_id}",
+        "status": 200,
+        "errors": {
+          "invoice_not_found": 404,
+          "already_issued": 409
+        }
+      }
     },
     {
       "name": "invoice.export",

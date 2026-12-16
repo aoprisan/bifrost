@@ -101,8 +101,61 @@ pub fn descriptor(comptime O: type) []const u8 {
 
 /// One entry of the `<app> contract` snapshot: the descriptor plus the op's
 /// `breaking` text, which `bifrost contract diff` reads to accept a breaking change.
+/// With a REST binding it also has `route: {method, path, status, errors}` (not in the
+/// served descriptor, which the contract keeps closed), so a changed route is a diff.
 pub fn contractEntry(comptime O: type) []const u8 {
-    return comptime descriptorOpen(O) ++ (if (O.breaking) |b| ",\"breaking\":" ++ str(b) else "") ++ "}";
+    return comptime descriptorOpen(O) ++ (if (O.http) |b| ",\"route\":" ++ routeJson(b) else "") ++
+        (if (O.breaking) |b| ",\"breaking\":" ++ str(b) else "") ++ "}";
+}
+
+/// `{"method","path","status","errors":{code:status}}` for a binding.
+fn routeJson(comptime b: host.rest.Binding) []const u8 {
+    comptime {
+        var errs: []const u8 = "{";
+        for (b.errors, 0..) |e, i| errs = errs ++ (if (i > 0) "," else "") ++ str(e.code) ++ std.fmt.comptimePrint(":{d}", .{e.status});
+        return "{\"method\":\"" ++ @tagName(b.method) ++ "\",\"path\":" ++ str(b.path) ++
+            std.fmt.comptimePrint(",\"status\":{d}", .{b.status}) ++ ",\"errors\":" ++ errs ++ "}}";
+    }
+}
+
+/// `text` with `{` and `}` doubled, for a format string (`agentsMd` splices rows into one).
+fn fmtEscaped(comptime text: []const u8) []const u8 {
+    comptime {
+        var out: []const u8 = "";
+        for (text) |c| out = out ++ (if (c == '{') "{{" else if (c == '}') "}}" else &[_]u8{c});
+        return out;
+    }
+}
+
+/// `GET /invoices/{invoice_id}` for a bound op, else "".
+fn routeText(comptime O: type) []const u8 {
+    return if (O.http) |b| @tagName(b.method) ++ " " ++ b.path else "";
+}
+
+/// The `host.rest.OpDoc`s of the bound ops in `ops` (for `/openapi.json`).
+pub fn restDocs(comptime ops: anytype) []const host.rest.OpDoc {
+    comptime {
+        var out: []const host.rest.OpDoc = &.{};
+        for (ops) |entry| {
+            const O = opOf(entry);
+            const b = O.http orelse continue;
+            var codes: []const []const u8 = &.{};
+            for (errorNames(O)) |n| codes = codes ++ &[_][]const u8{host.errorCode(n)};
+            out = out ++ &[_]host.rest.OpDoc{.{
+                .name = O.name,
+                .doc = O.doc,
+                .binding = b,
+                .input_schema = O.input_schema,
+                .output_schema = O.output_schema,
+                .key_required = O.idempotency_mode == .key_required,
+                .error_codes = codes,
+                .pages = O.has_cursor,
+                .may_accept = O.job or has(O, .money) or has(O, .irreversible),
+            }};
+        }
+        const final = out;
+        return final;
+    }
 }
 
 /// The MCP tool name of op `O`: its name with each `.` written as `_` (contract 2.3).
@@ -185,7 +238,8 @@ pub fn llmsLine(comptime O: type) []const u8 {
         const flat = doc;
         return "- [" ++ O.name ++ "](/_agent/ops/" ++ O.name ++ "): " ++ &flat ++
             (if (O.job) " Runs as a job: answers 202 `job_started` with a `job` URL." else "") ++
-            (if (O.cost) |c| std.fmt.comptimePrint(" Costs {d} units per call.", .{c}) else "") ++ "\n";
+            (if (O.cost) |c| std.fmt.comptimePrint(" Costs {d} units per call.", .{c}) else "") ++
+            (if (O.http != null) " Also served as `" ++ routeText(O) ++ "`." else "") ++ "\n";
     }
 }
 
@@ -213,7 +267,7 @@ fn agentsMdRow(comptime O: type) []const u8 {
         for (O.declared_effects, 0..) |e, i| effects = effects ++ (if (i > 0) ", " else "") ++ @tagName(e);
         if (O.job) effects = effects ++ " (job)";
         return "| `" ++ O.name ++ "` | " ++ effects ++ " | " ++ @tagName(O.idempotency_mode) ++ " | " ++
-            (if (errs.len > 0) errs else "none") ++ " |\n";
+            (if (errs.len > 0) errs else "none") ++ " | " ++ (if (O.http != null) "`" ++ fmtEscaped(routeText(O)) ++ "`" else "") ++ " |\n";
     }
 }
 
@@ -227,7 +281,7 @@ pub fn agentsMd(arena: std.mem.Allocator, comptime ops: anytype, info: host.Info
     return std.fmt.allocPrint(arena, agents_md_begin ++ "\n" ++
         "<!-- Generated from the op declarations by `<app> agents-md`; edit the ops, not this section. -->\n\n" ++
         "## {s}: operations\n\n{s}{s}" ++
-        "| Operation | Effects | Idempotency | Errors → next |\n| --- | --- | --- | --- |\n" ++ rows ++
+        "| Operation | Effects | Idempotency | Errors → next | HTTP route |\n| --- | --- | --- | --- | --- |\n" ++ rows ++
         \\
         \\## Rules for changing this app
         \\
@@ -262,6 +316,10 @@ pub fn agentsMd(arena: std.mem.Allocator, comptime ops: anytype, info: host.Info
         \\  (rule `untrusted-in-input`).
         \\- `.next` hints must name declared errors and served ops; `.paths` must point into
         \\  the input (rules `next-unknown-error`, `next-unknown-op`, `path-unknown-field`).
+        \\- `.http = .{{ .method = .GET, .path = "/things/{{id}}" }}` also serves an op as a plain
+        \\  HTTP route (REST binding) for clients that are not agents: input from the path,
+        \\  query and body, the output itself as the answer, errors as problem+json with the
+        \\  statuses in `.errors` (else 422). Rules `http-*`; test with `Harness.request`.
         \\- A breaking change to a published op needs `.breaking = "why"` in its declaration,
         \\  or `bifrost contract diff` fails; removing an op needs `--allow-removal`.
         \\- Replay fixtures live in `fixtures/<op>.json` and run with `Harness.replay`. Traces
@@ -343,7 +401,14 @@ pub fn build(gpa: std.mem.Allocator, comptime ops: anytype, info: host.Info, des
     try std.json.Stringify.value(info.version, .{}, w);
     try w.writeAll(",\"description\":");
     try std.json.Stringify.value(info.description, .{}, w);
-    try w.writeAll("},\"paths\":{" ++ paths ++ "}," ++ components ++ "}");
+    try w.writeAll("},\"paths\":{" ++ paths);
+    const rest_paths = try host.rest.openapiPaths(gpa, comptime restDocs(ops));
+    defer gpa.free(rest_paths);
+    if (rest_paths.len > 0) {
+        try w.writeAll(",");
+        try w.writeAll(rest_paths);
+    }
+    try w.writeAll("}," ++ components ++ "}");
     const openapi = try aw.toOwnedSlice();
 
     try w.writeAll("{\"protocolVersion\":\"0.3.0\",\"name\":");

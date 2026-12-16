@@ -93,18 +93,29 @@ fn handleOne(gpa: std.mem.Allocator, arena: std.mem.Allocator, app: *const host.
     });
     const method: host.Request.Method = switch (req.head.method) {
         .GET => .GET,
+        .HEAD => .HEAD,
         .POST => .POST,
+        .PUT => .PUT,
+        .PATCH => .PATCH,
+        .DELETE => .DELETE,
+        .OPTIONS => .OPTIONS,
         else => .other,
     };
 
     var body: []const u8 = "";
-    if (req.head.method.requestHasBody()) {
+    // RFC 9112 6.3: without Content-Length or chunked encoding a request has no body
+    // (std.http would otherwise read a PUT or POST until the peer closes).
+    if ((req.head.content_length orelse 0) > 0 or req.head.transfer_encoding == .chunked) {
         var tbuf: [256]u8 = undefined;
         const r = try req.readerExpectContinue(&tbuf);
         body = r.allocRemaining(arena, .limited(max_body)) catch |err| switch (err) {
             error.StreamTooLong => return req.respond("request body too large\n", .{ .status = .payload_too_large, .keep_alive = false }),
             else => |e| return e,
         };
+    } else if (req.server.reader.state == .received_head) {
+        // No body to read or discard: the next request on the connection comes next
+        // (std.http asserts a POST or PUT has a length before discarding one).
+        req.server.reader.state = .ready;
     }
 
     const q = std.mem.indexOfScalar(u8, target, '?');
@@ -148,7 +159,7 @@ fn handleOne(gpa: std.mem.Allocator, arena: std.mem.Allocator, app: *const host.
         return bw.end();
     }
 
-    var extra: [3]http.Header = undefined;
+    const extra = try arena.alloc(http.Header, 3 + out.headers.len);
     var n: usize = 0;
     extra[n] = .{ .name = "content-type", .value = out.content_type };
     n += 1;
@@ -158,6 +169,10 @@ fn handleOne(gpa: std.mem.Allocator, arena: std.mem.Allocator, app: *const host.
     }
     if (out.mcp_session) |sid| {
         extra[n] = .{ .name = "mcp-session-id", .value = sid };
+        n += 1;
+    }
+    for (out.headers) |h| {
+        extra[n] = .{ .name = h.name, .value = h.value };
         n += 1;
     }
     try req.respond(out.body, .{ .status = status, .extra_headers = extra[0..n] });
@@ -258,4 +273,40 @@ test "std.Io transport: a repeated Idempotency-Key is answered with Idempotent-R
     const second = std.mem.indexOfPos(u8, out, 1, "HTTP/1.1 ") orelse return error.TestExpectedSecondResponse;
     try std.testing.expect(std.mem.indexOf(u8, out[0..second], "idempotent-replayed") == null);
     try std.testing.expect(std.mem.indexOf(u8, out[second..], "idempotent-replayed: true\r\n") != null);
+}
+
+const rest_routes = [_]host.Route{.{
+    .name = "test.put",
+    .idempotency_key_required = true,
+    .http = .{ .method = .PUT, .path = "/things/{id}", .status = 201, .location = "/things/{id}", .key = .optional, .fields = &.{.{ .name = "id", .kind = .string }} },
+    .call = struct {
+        fn call(c: *const host.Call) host.Outcome {
+            return .{ .ok = .{ .data = c.body } };
+        }
+    }.call,
+}};
+
+test "std.Io transport: REST routes get their status, headers and a DELETE answers 405 with Allow" {
+    const gpa = std.testing.allocator;
+    const out = try roundTrip(gpa, &rest_routes, "PUT /things/t1 HTTP/1.1\r\nHost: t\r\nContent-Length: 13\r\n\r\n{\"name\":\"n\"}\n" ++
+        "DELETE /things/t1 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    defer gpa.free(out);
+    const second = std.mem.indexOfPos(u8, out, 1, "HTTP/1.1 ") orelse return error.TestExpectedSecondResponse;
+    const first = out[0..second];
+    try std.testing.expect(std.mem.startsWith(u8, first, "HTTP/1.1 201 Created\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, first, "Location: /things/t1\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "X-Trace-Id: tr_") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "{\"id\":\"t1\",\"name\":\"n\"}") != null);
+    try std.testing.expect(std.mem.startsWith(u8, out[second..], "HTTP/1.1 405 "));
+    try std.testing.expect(std.mem.indexOf(u8, out[second..], "Allow: PUT\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out[second..], "application/problem+json") != null);
+}
+
+test "std.Io transport: a PUT without Content-Length has no body and does not hang" {
+    const gpa = std.testing.allocator;
+    // Kept alive first: the reader must be ready for the next request on the connection.
+    const out = try roundTrip(gpa, &rest_routes, "PUT /things/t1 HTTP/1.1\r\nHost: t\r\n\r\nPUT /things/t2 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    defer gpa.free(out);
+    try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 201 Created\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, out, "{\"id\":\"t2\"}") != null);
 }

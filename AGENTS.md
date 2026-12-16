@@ -12,6 +12,7 @@ src/schema.zig      comptime JSON Schema generation from Zig types
 src/contract.zig    op descriptors, OpenAPI, MCP tools, agent card, llms.txt (generated)
 src/host/mcp.zig    MCP JSON-RPC over Streamable HTTP; tools/call runs through App.run
 src/host/root.zig   bifrost_host: App.handle (routing, envelope, plan/commit, idempotency, approvals, jobs)
+src/host/rest.zig   REST bindings: rules, route matching, input assembly, REST responses, OpenAPI
 src/host/store.zig  SQLite records, Tx (reads, writes, derived ids), plans, idempotency rows
 src/host/sqlite.zig hand-declared SQLite binding (amalgamation compiled by build.zig)
 src/host/http.zig   host.Transport on http.zig; the only file that imports httpz
@@ -55,7 +56,8 @@ sim/norn            separate package: a bifrost server and clients in a norn wor
 | `just drift` | Regenerates `examples/invoicing/AGENTS.md`; fails if it changed. |
 | `just contract-diff` | `bifrost contract diff` against `examples/invoicing/contract.json`. |
 | `just example` | Runs the invoicing reference app on :8080. |
-| `just conformance` | Runs the agent-contract Hurl suite against the example (`just conformance std_io` on the std.Io transport). |
+| `just conformance` | Runs the agent-contract Hurl suite against the example (`just conformance std_io` on the std.Io transport), then `tests/rest.hurl`. |
+| `just rest` | `tests/rest.hurl` (the example's REST routes) on a fresh server (`just rest std_io`). |
 | `just test-norn` | `sim/norn`: a bifrost server and its clients under norn, through partitions and swarm faults. |
 
 Run `just check && just test` after every change. Never declare a milestone done with
@@ -158,6 +160,14 @@ either failing.
       commit) runs an unchanged `main` calling `bf.run` on it with three clients through
       partitions and swarm faults: exactly-once orders, stable ids across retries, one
       trace hash per seed. Checked 2026-12-16.
+
+- [x] **REST routes (v0.6.0).** `.http` on an op binds a plain HTTP route
+      (`host.Route.http`, `src/host/rest.zig`): input from path, query and body, REST
+      answers (status, `Location`, `Link`, problem+json with per-error statuses), the
+      same runAs pipeline. Rules `http-*` at comptime, OpenAPI path items, contract
+      snapshot `route` and diff, `Harness.request`, `bifrost new op --http`. Example
+      routes and `tests/rest.hurl` (`just rest`, and in `just conformance`) pass on
+      both transports with the contract suite still 13/13 (checked 2026-12-16).
 
 ## Definition of done
 

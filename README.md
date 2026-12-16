@@ -51,6 +51,7 @@ pub fn handle(ctx: *bf.Ctx, in: Op.Input) Op.Result { ... }
 | Traces | Every call (HTTP and MCP) records a trace at `/_agent/trace/{id}`. `bf.testing.Harness.replayTrace` reruns it. |
 | Untrusted text | `bf.Untrusted([]const u8)` serialises as `{"untrusted": …}`, with `x-untrusted` in the schema, so callers treat it as data. |
 | MCP | Streamable HTTP: `initialize`, `ping`, `tools/list`, `tools/call`. The Origin header is checked. |
+| REST routes | `.http = .{ .method = .GET, .path = "/invoices/{invoice_id}" }` also serves an op as a plain HTTP route for clients that are not agents: input from the path, query and body, the output itself as the answer (`201` + `Location`, `204`, `Link: rel="next"`), errors as `application/problem+json` with per-error statuses. Same idempotency, plans, approvals, jobs, budgets and traces. See `docs/rest-bindings.md`. |
 | Transports | http.zig by default. `ServeOptions.transport = .std_io` (or `<app> serve --transport std_io`) serves on `std.Io.net` and `std.http.Server` alone, so the server runs under a simulated `Io`. Both pass the conformance suite. |
 
 bifrost implements [agent-contract](https://github.com/aoprisan/agents-web-framework) v0.3.0
@@ -209,6 +210,24 @@ An agent can also connect over MCP at `http://localhost:8080/mcp`. Other command
 writes your app's agent guide, and `-- approvals` and `-- jobs` manage pending
 approvals and jobs.
 
+To serve an op to ordinary HTTP clients as well, give it a route:
+
+```zig
+pub const Op = bf.op(.{
+    .name = "todo.add",
+    // ...
+    .http = .{ .method = .POST, .path = "/todos", .status = 201 },
+});
+```
+
+```bash
+curl -s localhost:8080/todos -H 'Idempotency-Key: k3' -d '{"title":"bread"}'
+```
+
+The answer is the output itself; errors are `application/problem+json`. Tests call
+routes with `h.request(.POST, "/todos", .{ .body = ..., .key = ... })`, and
+`bifrost new op todo.get --http "GET /todos/{todo_id}"` scaffolds a bound op.
+
 `examples/invoicing` is the full reference app. It shows reads with paging, `.next`
 hints, approvals, jobs with progress, costs and an outside service.
 
@@ -227,7 +246,7 @@ the rules and the milestones.
 
 ## Status
 
-v0.5.0. All milestones in `AGENTS.md` are done. Public API names are kept stable, and
+0.6.0 (REST routes; not tagged yet, the latest tag is v0.5.0). All milestones in `AGENTS.md` are done. Public API names are kept stable, and
 any change is recorded in `docs/DECISIONS.md`. Op tests run on `host.Sim`. `sim/norn`
 runs a bifrost server on the `std_io` transport and its clients in a
 [norn](https://github.com/aoprisan/norn) world, through partitions and swarm faults

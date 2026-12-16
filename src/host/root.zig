@@ -124,6 +124,8 @@ pub const Externals = struct {
 };
 
 const store_mod = @import("store.zig");
+/// REST bindings: plain HTTP routes into ops (`Route.http`, docs/rest-bindings.md).
+pub const rest = @import("rest.zig");
 const mcp = @import("mcp.zig");
 /// A simulated, deterministic `std.Io` for tests: see `sim.zig`.
 pub const Sim = @import("sim.zig").Sim;
@@ -160,7 +162,7 @@ pub const Request = struct {
     /// The request's headers, for `App.caller_of`; null when the transport offers none.
     headers: ?Headers = null,
 
-    pub const Method = enum { GET, POST, other };
+    pub const Method = enum { GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS, other };
 };
 
 /// Header lookup a transport hands to `App.caller_of`: `get(ctx, name)` returns the
@@ -269,7 +271,13 @@ pub const Response = struct {
     /// Set (with an empty `body`) when the answer is the job with this id as server-sent
     /// events: the transport sends the headers and then calls `App.streamJob`.
     job_stream: ?[]const u8 = null,
+    /// More headers the transport sends verbatim (REST routes: `Location`, `Link`,
+    /// `X-Trace-Id`, `Allow`, `Retry-After`, ...).
+    headers: []const Header = &.{},
 };
+
+/// One response header.
+pub const Header = struct { name: []const u8, value: []const u8 };
 
 /// One help hint in a problem: an operation that can fix the error, and why.
 pub const Next = struct { op: []const u8, why: []const u8 };
@@ -341,6 +349,9 @@ pub const Route = struct {
     /// Cost units one call spends from the caller's budget (the op's declared `cost`;
     /// 0 is free). Published in the envelope as `cost: {units, remaining}`.
     cost: u32 = 0,
+    /// A plain HTTP route into the op besides `POST /op/{name}` (`rest.Binding`); null
+    /// for none. Check it with `rest.check`, and the table with `rest.duplicate`.
+    http: ?rest.Binding = null,
 };
 
 /// A cost budget (contract sections 3 and 4): each caller (`Request.caller`) may spend
@@ -400,6 +411,7 @@ pub const App = struct {
         }
         const prefix = "/op/";
         if (!std.mem.startsWith(u8, req.path, prefix)) {
+            if (try app.restRoute(arena, req, trace)) |res| return res;
             var p = Problem.framework(404, "not_found", "No such endpoint");
             p.detail = "operations are at POST /op/{name}; see GET /llms.txt or /_agent/ops";
             return problemResponse(arena, trace, p);
@@ -437,15 +449,69 @@ pub const App = struct {
         return shape(arena, req, try app.runAs(arena, r, mode, req.body, key, trace, req.caller));
     }
 
+    /// A request on a REST binding (`Route.http`), or null when no binding has its path.
+    /// The input comes from the path, query and body (`rest.assemble`); the call is
+    /// `runAs` like at `/op`, and the stored envelope becomes a REST answer
+    /// (`rest.respond`).
+    fn restRoute(app: *const App, arena: std.mem.Allocator, req: Request, trace: []const u8) !?Response {
+        const head = req.method == .HEAD;
+        const found = switch (try rest.match(arena, app.routes, if (head) .GET else req.method, req.path)) {
+            .none => return null,
+            .wrong_method => |allow| {
+                if (req.method == .OPTIONS) {
+                    const hs = try arena.dupe(Header, &.{.{ .name = "Allow", .value = try std.mem.concat(arena, u8, &.{ allow, ", OPTIONS" }) }});
+                    return .{ .status = 204, .body = "", .headers = hs };
+                }
+                return try rest.methodNotAllowed(arena, trace, allow);
+            },
+            .found => |f| f,
+        };
+        const r = found.route;
+        const b = r.http.?;
+        const in: rest.Incoming = .{ .op = r.name, .binding = b, .path = req.path, .query = req.query, .head = head };
+        const call: HttpCall = .{ .method = if (head) "HEAD" else @tagName(req.method), .path = req.path };
+        const input = switch (try rest.assemble(arena, b, found.args, req.query, req.body)) {
+            .ok => |text| text,
+            .err => |p| return try rest.respond(arena, in, try app.refuseHttp(arena, trace, r.name, req.body, p, call)),
+        };
+        var key: ?[]const u8 = if (req.idempotency_key) |k| (if (k.len > 0) k else null) else null;
+        if (r.idempotency_key_required and key == null) {
+            if (b.key == .optional) {
+                // One call, under a key nobody else has: ids stay derived and unique.
+                key = trace;
+            } else {
+                var p = Problem.framework(428, "idempotency_key_required", "Idempotency-Key header required");
+                p.detail = try std.fmt.allocPrint(arena, "\"{s}\" has side effects; send a unique Idempotency-Key header and reuse it on retries", .{r.name});
+                return try rest.respond(arena, in, try app.refuseHttp(arena, trace, r.name, input, p, call));
+            }
+        }
+        const mode = parseMode(req.query) orelse {
+            var p = Problem.framework(400, "invalid_input", "mode must be live or plan");
+            p.path = "?mode";
+            return try rest.respond(arena, in, try app.refuseHttp(arena, trace, r.name, input, p, call));
+        };
+        const res = try app.runTraced(arena, r, mode, input, key, trace, req.caller, call);
+        return try rest.respond(arena, in, try shape(arena, req, res));
+    }
+
     /// Answer an `/op` request refused before its operation ran (unknown op, wrong
     /// method, missing Idempotency-Key, bad mode), and trace it: every response's
     /// trace id resolves (contract section 9).
     fn refuse(app: *const App, arena: std.mem.Allocator, trace: []const u8, op: []const u8, is_commit: bool, body: []const u8, p: Problem) !Response {
+        return app.refuseAs(arena, trace, op, if (is_commit) "commit" else "live", body, p, null);
+    }
+
+    /// `refuse` for a REST call, traced with its method and path.
+    fn refuseHttp(app: *const App, arena: std.mem.Allocator, trace: []const u8, op: []const u8, body: []const u8, p: Problem, call: HttpCall) !Response {
+        return app.refuseAs(arena, trace, op, "live", body, p, call);
+    }
+
+    fn refuseAs(app: *const App, arena: std.mem.Allocator, trace: []const u8, op: []const u8, mode: []const u8, body: []const u8, p: Problem, http: ?HttpCall) !Response {
         const started = std.Io.Clock.real.now(app.io).nanoseconds;
         const res = try problemResponse(arena, trace, p);
         app.store.mutex.lockUncancelable(app.io);
         defer app.store.mutex.unlock(app.io);
-        app.record(arena, trace, op, if (is_commit) "commit" else "live", body, null, started, res, .{});
+        app.record(arena, trace, op, mode, body, null, started, res, .{}, http);
         return res;
     }
 
@@ -459,6 +525,11 @@ pub const App = struct {
 
     /// `run`, charging the call's cost to `caller` (see `CostBudget`).
     pub fn runAs(app: *const App, arena: std.mem.Allocator, r: Route, mode: Mode, body: []const u8, key: ?[]const u8, trace: []const u8, caller: ?[]const u8) !Response {
+        return app.runTraced(arena, r, mode, body, key, trace, caller, null);
+    }
+
+    /// `runAs`, tracing the REST method and path the call came in on (`http`).
+    fn runTraced(app: *const App, arena: std.mem.Allocator, r: Route, mode: Mode, body: []const u8, key: ?[]const u8, trace: []const u8, caller: ?[]const u8, http: ?HttpCall) !Response {
         const started = std.Io.Clock.real.now(app.io).nanoseconds;
         app.store.mutex.lockUncancelable(app.io);
         defer app.store.mutex.unlock(app.io);
@@ -467,7 +538,7 @@ pub const App = struct {
             refused
         else
             try app.charge(arena, r, caller, try app.dispatch(arena, r, mode, body, key, trace, &rec));
-        app.record(arena, trace, r.name, @tagName(mode), body, key, started, res, rec);
+        app.record(arena, trace, r.name, @tagName(mode), body, key, started, res, rec, http);
         return res;
     }
 
@@ -628,7 +699,7 @@ pub const App = struct {
                 try app.enqueueJob(arena, r.name, a.input, a.idem_key, null, trace, now)
             else
                 try app.execute(arena, r, .live, a.input, a.idem_key, trace, null, null, null, &rec);
-            app.record(arena, trace, r.name, "live", a.input, a.idem_key, started, res, rec);
+            app.record(arena, trace, r.name, "live", a.input, a.idem_key, started, res, rec, null);
             a.status = "approved";
             a.response = res.body;
         } else {
@@ -683,7 +754,7 @@ pub const App = struct {
                 break :blk try problemResponse(arena, trace, p);
             };
         } else try problemResponse(arena, trace, Problem.framework(500, "internal", "The job's operation is no longer served"));
-        app.record(arena, trace, j.op, if (j.commit_token != null) "commit" else "live", body, key, started, res, rec);
+        app.record(arena, trace, j.op, if (j.commit_token != null) "commit" else "live", body, key, started, res, rec, null);
         j.status = if (res.status == 200) "succeeded" else "failed";
         j.response = res.body;
         j.response_status = res.status;
@@ -815,6 +886,9 @@ pub const App = struct {
         return @intCast(std.Io.Clock.real.now(app.io).nanoseconds);
     }
 
+    /// The REST route a call came in on, for its trace (`http: {method, path}`).
+    pub const HttpCall = struct { method: []const u8, path: []const u8 };
+
     /// What a call leaves behind for its trace.
     const Recording = struct {
         id_seed: ?[]const u8 = null,
@@ -920,7 +994,7 @@ pub const App = struct {
             refused
         else
             try app.charge(arena, r, caller, try app.commitLocked(arena, body, key, trace, r, &rec, false));
-        app.record(arena, trace, r.name, "commit", body, key, started, res, rec);
+        app.record(arena, trace, r.name, "commit", body, key, started, res, rec, null);
         return res;
     }
 
@@ -1017,8 +1091,9 @@ pub const App = struct {
     /// Store the trace of one operation call. Called with the store lock held, after
     /// the call's own transaction ended; a failure here is logged, never surfaced,
     /// because the call's outcome already stands.
-    fn record(app: *const App, arena: std.mem.Allocator, trace: []const u8, op: []const u8, mode: []const u8, body: []const u8, key: ?[]const u8, started: i96, res: Response, rec: Recording) void {
+    fn record(app: *const App, arena: std.mem.Allocator, trace: []const u8, op: []const u8, mode: []const u8, body: []const u8, key: ?[]const u8, started: i96, res: Response, rec: Recording, http: ?HttpCall) void {
         const t: TraceInput = .{
+            .http = http,
             .trace = trace,
             .op = op,
             .mode = mode,
@@ -1195,6 +1270,8 @@ const TraceInput = struct {
     ended_ns: i96,
     res: Response,
     rec: App.Recording,
+    /// Set for a call through a REST binding.
+    http: ?App.HttpCall = null,
 };
 
 /// The replay record of a call, served at `/_agent/trace/{id}/replay` and read by
@@ -1217,6 +1294,10 @@ fn traceJson(arena: std.mem.Allocator, t: TraceInput) ![]const u8 {
     try w.write(t.op);
     try w.objectField("mode");
     try w.write(t.mode);
+    if (t.http) |h| {
+        try w.objectField("http");
+        try w.write(h);
+    }
     if (std.json.parseFromSliceLeaky(std.json.Value, arena, t.body, .{})) |v| {
         try w.objectField("input");
         try w.write(v);
@@ -1304,6 +1385,10 @@ fn contractTraceJson(arena: std.mem.Allocator, t: TraceInput) ![]const u8 {
     try w.write(t.op);
     try w.objectField("mode");
     try w.write(if (std.mem.eql(u8, t.mode, "live")) "call" else t.mode);
+    if (t.http) |h| {
+        try w.objectField("http");
+        try w.write(h);
+    }
     try w.objectField("input");
     const input = t.rec.input orelse t.body;
     if (std.json.parseFromSliceLeaky(std.json.Value, arena, input, .{})) |v| try w.write(v) else |_| try w.write(input);
@@ -1967,6 +2052,7 @@ test "App.handle: wrong method, bad mode, other paths" {
 
 test {
     _ = Transport;
+    _ = rest;
     _ = IoTransport;
     _ = sqlite;
     _ = store_mod;
@@ -2656,4 +2742,135 @@ test "externals: a failed or unavailable service fails the call and applies noth
 
     const none: App = .{ .io = testing.io, .routes = &ext_test.routes, .store = &store };
     try testing.expectEqual(@as(u16, 500), none.handle(arena, .{ .method = .POST, .path = "/op/test.ext", .body = "{}", .idempotency_key = "g" }).status);
+}
+
+// REST bindings through App.handle (docs/rest-bindings.md).
+
+const rest_test = struct {
+    const thing_fields = [_]rest.Field{ .{ .name = "thing_id", .kind = .string }, .{ .name = "n", .kind = .integer }, .{ .name = "name", .kind = .string } };
+    /// Echoes its input; a write: the input with an id derived from the key.
+    fn create(c: *const Call) Outcome {
+        const id = c.tx.newId("thg") catch return .{ .err = Problem.framework(500, "internal", "oom") };
+        const data = std.fmt.allocPrint(c.arena, "{{\"thing_id\":\"{s}\",\"input\":{s}}}", .{ id, c.body }) catch
+            return .{ .err = Problem.framework(500, "internal", "oom") };
+        return .{ .ok = .{ .data = data } };
+    }
+    fn get(c: *const Call) Outcome {
+        if (std.mem.indexOf(u8, c.body, "\"missing\"") != null) return test_routes.fail(c);
+        return .{ .ok = .{ .data = c.body, .next_cursor = if (std.mem.indexOf(u8, c.body, "\"n\":") != null) "next/1" else null } };
+    }
+    const all = [_]Route{
+        .{ .name = "thing.get", .call = get, .http = .{ .method = .GET, .path = "/things/{thing_id}", .fields = &thing_fields, .errors = &.{.{ .code = "customer_not_found", .status = 404 }} } },
+        .{ .name = "thing.create", .call = create, .idempotency_key_required = true, .http = .{ .method = .POST, .path = "/things", .status = 201, .location = "/things/{thing_id}", .fields = &thing_fields } },
+        .{ .name = "thing.put", .call = create, .idempotency_key_required = true, .http = .{ .method = .PUT, .path = "/things/{thing_id}", .key = .optional, .fields = &thing_fields } },
+        .{ .name = "thing.drop", .call = create, .idempotency_key_required = true, .gated_effects = &.{.irreversible}, .http = .{ .method = .DELETE, .path = "/things/{thing_id}", .status = 204, .fields = &thing_fields } },
+    };
+
+    fn header(res: Response, name: []const u8) ?[]const u8 {
+        for (res.headers) |h| if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
+        return null;
+    }
+};
+
+test "REST: GET binds path and query, maps errors, links the trace and the next page" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try Store.open(":memory:");
+    defer store.close();
+    const app: App = .{ .io = testing.io, .routes = &rest_test.all, .store = &store };
+    try testing.expect(rest.duplicate(&rest_test.all) == null);
+
+    const ok = app.handle(arena, .{ .method = .GET, .path = "/things/a%2Fb", .query = "n=3" });
+    try testing.expectEqual(@as(u16, 200), ok.status);
+    try testing.expectEqualStrings("{\"thing_id\":\"a/b\",\"n\":3,\"next_cursor\":\"next/1\"}", ok.body);
+    const trace = rest_test.header(ok, "X-Trace-Id").?;
+    try testing.expect(std.mem.indexOf(u8, rest_test.header(ok, "Link").?, "rel=\"next\"") != null);
+    // The trace names the route the call came in on.
+    const t = app.handle(arena, .{ .method = .GET, .path = try std.fmt.allocPrint(arena, "/_agent/trace/{s}", .{trace}) });
+    try testing.expect(std.mem.indexOf(u8, t.body, "\"http\":{\"method\":\"GET\",\"path\":\"/things/a%2Fb\"}") != null);
+
+    const missing = app.handle(arena, .{ .method = .GET, .path = "/things/missing" });
+    try testing.expectEqual(@as(u16, 404), missing.status);
+    try testing.expectEqualStrings("application/problem+json", missing.content_type);
+
+    const bad = app.handle(arena, .{ .method = .GET, .path = "/things/x", .query = "n=many" });
+    try testing.expectEqual(@as(u16, 400), bad.status);
+    try testing.expect(std.mem.indexOf(u8, bad.body, "\"path\":\"/n\"") != null);
+
+    const head = app.handle(arena, .{ .method = .HEAD, .path = "/things/x" });
+    try testing.expectEqual(@as(u16, 200), head.status);
+    try testing.expectEqualStrings("", head.body);
+
+    const wrong = app.handle(arena, .{ .method = .POST, .path = "/things/x" });
+    try testing.expectEqual(@as(u16, 405), wrong.status);
+    try testing.expectEqualStrings("GET, PUT, DELETE, HEAD", rest_test.header(wrong, "Allow").?);
+    const options = app.handle(arena, .{ .method = .OPTIONS, .path = "/things/x" });
+    try testing.expectEqual(@as(u16, 204), options.status);
+
+    // Unbound paths keep the agent 404.
+    try testing.expectEqual(@as(u16, 404), app.handle(arena, .{ .method = .GET, .path = "/nothing" }).status);
+}
+
+test "REST: POST creates with 201 and Location, replays across both front doors" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try Store.open(":memory:");
+    defer store.close();
+    const app: App = .{ .io = testing.io, .routes = &rest_test.all, .store = &store };
+
+    const no_key = app.handle(arena, .{ .method = .POST, .path = "/things", .body = "{\"name\":\"a\"}" });
+    try testing.expectEqual(@as(u16, 428), no_key.status);
+
+    const made = app.handle(arena, .{ .method = .POST, .path = "/things", .body = "{\"name\":\"a\"}", .idempotency_key = "k1" });
+    try testing.expectEqual(@as(u16, 201), made.status);
+    const id = (try std.json.parseFromSliceLeaky(std.json.Value, arena, made.body, .{})).object.get("thing_id").?.string;
+    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "/things/{s}", .{id}), rest_test.header(made, "Location").?);
+
+    // The same key at POST /op/thing.create replays the call as an envelope ...
+    const env = app.handle(arena, .{ .method = .POST, .path = "/op/thing.create", .body = "{\"name\":\"a\"}", .idempotency_key = "k1" });
+    try testing.expect(env.replayed);
+    try testing.expect(std.mem.indexOf(u8, env.body, id) != null);
+    // ... and REST replays it as REST.
+    const again = app.handle(arena, .{ .method = .POST, .path = "/things", .body = "{\"name\":\"a\"}", .idempotency_key = "k1" });
+    try testing.expect(again.replayed);
+    try testing.expectEqual(@as(u16, 201), again.status);
+
+    // A plan: nothing applied, a commit token for /op/{name}/commit.
+    const plan = app.handle(arena, .{ .method = .POST, .path = "/things", .query = "mode=plan", .body = "{\"name\":\"b\"}", .idempotency_key = "k2" });
+    try testing.expectEqual(@as(u16, 200), plan.status);
+    try testing.expect(std.mem.indexOf(u8, plan.body, "\"commit\":\"/op/thing.create/commit\"") != null);
+}
+
+test "REST: optional keys, body conflicts, the approval gate" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try Store.open(":memory:");
+    defer store.close();
+    const app: App = .{ .io = testing.io, .routes = &rest_test.all, .store = &store };
+
+    // Without a key each PUT is its own call, with its own derived id.
+    const a = app.handle(arena, .{ .method = .PUT, .path = "/things/t1", .body = "{\"name\":\"x\"}" });
+    const b = app.handle(arena, .{ .method = .PUT, .path = "/things/t1", .body = "{\"name\":\"x\"}" });
+    try testing.expectEqual(@as(u16, 200), a.status);
+    try testing.expect(!std.mem.eql(u8, a.body, b.body));
+
+    const clash = app.handle(arena, .{ .method = .PUT, .path = "/things/t1", .body = "{\"thing_id\":\"t2\"}" });
+    try testing.expectEqual(@as(u16, 400), clash.status);
+    try testing.expect(std.mem.indexOf(u8, clash.body, "\"path\":\"/thing_id\"") != null);
+
+    const gated = app.handle(arena, .{ .method = .DELETE, .path = "/things/t1", .idempotency_key = "d1" });
+    try testing.expectEqual(@as(u16, 202), gated.status);
+    try testing.expect(std.mem.startsWith(u8, rest_test.header(gated, "Location").?, "/_agent/approvals/ap_"));
+    const id = rest_test.header(gated, "Location").?["/_agent/approvals/".len..];
+    _ = try app.decide(arena, id, true, null);
+    const done = app.handle(arena, .{ .method = .DELETE, .path = "/things/t1", .idempotency_key = "d1" });
+    try testing.expectEqual(@as(u16, 204), done.status);
+    try testing.expect(done.replayed);
+    try testing.expectEqualStrings("", done.body);
+
+    const with_body = app.handle(arena, .{ .method = .DELETE, .path = "/things/t1", .body = "{}", .idempotency_key = "d2" });
+    try testing.expectEqual(@as(u16, 400), with_body.status);
 }

@@ -100,6 +100,14 @@ fn compareOp(c: Ctx, o: std.json.ObjectMap, n: std.json.ObjectMap) !void {
     if (nc > oc) try c.add("/cost", if (oc == 0) "cost_added" else "cost_raised", true);
     if (nc < oc) try c.add("/cost", if (nc == 0) "cost_removed" else "cost_lowered", false);
 
+    // A REST route (`route`): adding one is safe; moving, removing or changing its
+    // statuses breaks the clients that use it.
+    const or_ = o.get("route");
+    const nr = n.get("route");
+    if (or_ != null and nr == null) try c.add("/route", "route_removed", true);
+    if (or_ == null and nr != null) try c.add("/route", "route_added", false);
+    if (or_ != null and nr != null and !try sameJson(c.arena, or_.?, nr.?)) try c.add("/route", "route_changed", true);
+
     const oerr = o.get("errors").?.array.items;
     const nerr = n.get("errors").?.array.items;
     for (nerr) |e| if (find2(oerr, e) == null)
@@ -409,4 +417,16 @@ test "breaking text acknowledges an op's breaking changes once" {
     // The same text again does not cover a new breaking change.
     const again = try diff(a.allocator(), doc(op(marked, new_in, obj_out)), doc(op(marked, old_in, obj_out)), .{});
     try testing.expect(!again[0].acknowledged);
+}
+
+test "a new REST route is safe; a changed or removed one is breaking" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const plain = doc(op(base_meta, obj_in, obj_out));
+    const get = doc(op(base_meta ++ "\"route\":{\"method\":\"GET\",\"path\":\"/x/{a}\",\"status\":200,\"errors\":{}},", obj_in, obj_out));
+    const moved = doc(op(base_meta ++ "\"route\":{\"method\":\"GET\",\"path\":\"/y/{a}\",\"status\":200,\"errors\":{}},", obj_in, obj_out));
+    try testing.expect(has(try diff(a.allocator(), plain, get, .{}), "/route", "route_added", false));
+    try testing.expect(has(try diff(a.allocator(), get, plain, .{}), "/route", "route_removed", true));
+    try testing.expect(has(try diff(a.allocator(), get, moved, .{}), "/route", "route_changed", true));
+    try testing.expectEqual(@as(usize, 0), (try diff(a.allocator(), get, get, .{})).len);
 }
