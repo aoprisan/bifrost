@@ -15,6 +15,8 @@ pub const info: bf.host.Info = .{
 pub fn main(init: std.process.Init) !void {
     const auto_approve = if (init.environ_map.get("AGENT_CONTRACT_AUTO_APPROVE")) |v| std.mem.eql(u8, v, "1") else false;
     return bf.run(init, ops.all, .{
+        .port = if (@import("example_options").ledger) 18127 else 8080,
+        .site = if (@import("example_options").ledger) @import("web/site.zig").ledger(bf.host) else null,
         .auto_approve = auto_approve,
         // invoice.delete always waits for a human, so the suite can see a pending approval.
         .auto_approve_except = &.{"invoice.delete"},

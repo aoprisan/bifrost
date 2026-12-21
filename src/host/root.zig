@@ -32,6 +32,7 @@ pub const TransportKind = enum {
 /// channel's hub is made here when `live` is set and the app has none.
 pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const App, options: ServeOptions) !void {
     var a = app.*;
+    if (a.site == null) a.site = options.site;
     if (a.cors == null) a.cors = options.cors;
     if (a.live == null) a.live = options.live;
     if (options.trace != .all) a.trace = options.trace;
@@ -186,6 +187,8 @@ pub const Docs = struct {
 };
 
 pub const ServeOptions = struct {
+    /// Optional public files on a dedicated URL prefix.
+    site: ?Site = null,
     /// IPv4 or IPv6 literal to bind.
     address: []const u8 = "127.0.0.1",
     port: u16 = 8080,
@@ -588,6 +591,8 @@ pub const approval_ttl_ns: i64 = 24 * std.time.ns_per_hour;
 
 /// The host application: a route table plus the services handlers reach through `Ctx`.
 pub const App = struct {
+    /// See ServeOptions.site.
+    site: ?Site = null,
     io: std.Io,
     routes: []const Route,
     store: *Store,
@@ -889,6 +894,11 @@ pub const App = struct {
         const prefix = "/op/";
         if (!std.mem.startsWith(u8, req.path, prefix)) {
             if (try app.restRoute(arena, req, trace)) |res| return res;
+            if (req.method == .GET) {
+                if (app.site) |site| {
+                    if (site.lookup(req.path, headerOf(req, "accept") orelse "")) |res| return res;
+                }
+            }
             var p = Problem.framework(404, "not_found", "No such endpoint");
             if (app.not_found == .rest) {
                 p.detail = try std.fmt.allocPrint(arena, "no route {s} {s}", .{ @tagName(req.method), req.path });
@@ -3615,3 +3625,6 @@ test "credentials: issued, required, injected as _caller, redacted in traces; no
     hub.leave(c1);
     hub.leave(c2);
 }
+
+/// Trusted public files served after API routing.
+pub const Site = @import("site.zig").Site;

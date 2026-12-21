@@ -6,3 +6,5 @@ zig-out/
 zig-pkg/
 *.sqlite-wal
 *.sqlite-shm
+examples/invoicing/web/elm-stuff/
+examples/invoicing/web/app.js

@@ -249,12 +249,42 @@ the rules and the milestones.
 
 ## Status
 
-0.8.1 (0.8.0's app tasks and feeds, memory records, live topics, quiet reads and
-shutdown on SIGINT/SIGTERM, `examples/quotes`, `docs/feeds.md`; 0.8.1 keeps live-channel
-commands out of `unknown_op` suggestions); v0.8.0 is the latest tag. All
-milestones in `AGENTS.md` are done. Public API names are kept stable, and any change is recorded in
+0.9.0 adds [embedded sites and the Elm ledger](#embed-a-browser-app). Public API names are kept stable, and any change is recorded in
 `docs/DECISIONS.md`. Op tests run on `host.Sim`. `sim/norn` runs a bifrost server on the
 `std_io` transport and its clients in a
 [norn](https://github.com/aoprisan/norn) world, through partitions and swarm faults
 (`just test-norn`). SQLite does its own I/O, which norn cannot see, so that test keeps
 the database in memory and does not crash the server.
+
+## Embed a browser app
+
+Run `just ledger` with Elm 0.19.1 and Zig 0.17, then open
+[the ledger](http://127.0.0.1:18127/ui). Use `just ledger std_io` for the
+second transport. The invoicing executable includes the compiled JavaScript
+and HTML. Plain `zig build` leaves them out and needs no Elm installation.
+The ledger reads real invoices through `POST /op/invoice.list`. A fresh
+database starts empty. Choose **New invoice** to find or create a customer and save a draft.
+Amounts are displayed in cents because this operation omits currency.
+
+To mount your own public frontend, pass this field to `bf.run` or `bf.serve`:
+
+```zig
+.site = .{
+    .prefix = "/ui",
+    .spa = true,
+    .files = &.{
+        .{ .path = "index.html", .body = @embedFile("web/index.html") },
+        .{ .path = "app.js", .body = @embedFile("web/app.js") },
+    },
+},
+```
+
+Use a dedicated prefix without a trailing slash and absolute asset URLs
+such as `/ui/app.js`. GET requests to the prefix (with or without a slash)
+serve index.html. Other paths match relative file names literally. With
+`.spa = true`, extensionless paths with a bare `text/html` entry in Accept
+also serve index.html. API routes take precedence. Files are public and
+held in memory. Only embed trusted build outputs. Unknown extensions use
+application/octet-stream unless the file supplies `.content_type`.
+Run `hurl --test --variable base=http://127.0.0.1:18127 tests/ledger.hurl`
+against the running ledger to verify routing.

@@ -219,3 +219,7 @@ Design and the spike that motivated it: `docs/feeds.md`.
 
 `just check`, `just test` and `just conformance` pass; new public API has a doc comment
 written for an agent reader; `docs/DECISIONS.md` notes any deviation from the contract.
+
+- [x] **Embedded sites (v0.9.0).** Optional `ServeOptions.site` serves public files
+      and scoped SPA navigation after API routing. `just ledger` builds the Elm
+      invoicing example on port 18127. See `tests/ledger.hurl` and `src/host/site.zig`.

@@ -54,6 +54,9 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "bifrost", .module = bifrost }},
         }),
     });
+    const options = b.addOptions();
+    options.addOption(bool, "ledger", b.option(bool, "ledger", "Embed the prebuilt Elm ledger") orelse false);
+    example.root_module.addOptions("example_options", options);
     b.installArtifact(example);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = example.root_module })).step);
 

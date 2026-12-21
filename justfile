@@ -123,3 +123,9 @@ rest transport="httpz":
     trap 'kill $pid 2>/dev/null; rm -rf "$dir"' EXIT
     for _ in $(seq 50); do curl -sf --noproxy '*' http://localhost:8080/llms.txt >/dev/null && break; sleep 0.1; done
     hurl --test --noproxy '*' --variable base=http://localhost:8080 --variable run_id=$(date +%s%N) tests/rest.hurl
+
+# Build the optional Elm ledger and serve it at /ui.
+ledger transport="httpz":
+    cd examples/invoicing/web && elm make Main.elm --optimize --output=app.js
+    zig build -Dledger=true
+    ./zig-out/bin/invoicing serve --transport {{transport}}

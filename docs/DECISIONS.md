@@ -438,3 +438,12 @@ here, newest first, one short entry each: date, decision, why.
   `Io` can drive the server. (Superseded by 0.17.1, above.)
 - 2026-12-15: Contract violations in op declarations are compile errors that name a rule
   (`rule idempotency-required`), so author agents can map them to fixes.
+
+## 2026-12-21 — Public embedded sites
+
+`host.ServeOptions.site` and `host.App.site` opt into serving an in-memory
+file list after live, discovery, operation and REST routing. The mount
+requires a dedicated prefix so an SPA cannot replace unrelated 404s.
+Only unmatched GETs participate. Static responses bypass operation
+execution and carry no operation envelope or trace. Both transports use
+the same lookup. No contract endpoints change.

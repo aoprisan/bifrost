@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Invoices · Ledger</title>
+<link rel="icon" href="data:,">
+<style>
+:root { --ink:#0b3021; --line:#cccac4; color:var(--ink); background:#fbf8f1; font:18px Georgia,serif }
+body { margin:0 }
+header,section { display:flex; align-items:center; justify-content:space-between }
+header { background:white; border-bottom:1px solid var(--line); padding:20px 4% }
+strong { font-size:1.75rem; letter-spacing:-.05em }
+strong:before { content:""; display:inline-block; width:1em; height:.18em; border-radius:1em; background:currentColor; margin:0 .5em .3em 0; box-shadow:0 .32em,0 -.32em }
+header span:before { content:""; display:inline-block; width:.7em; height:.7em; border-radius:50%; background:#aaa; margin-right:.6em }
+.Connected:before { background:#1cab29 }
+.failed:before { background:#bd401e }
+main { width:92%; max-width:960px; margin:auto }
+h1 { font-size:clamp(40px,6vw,64px); letter-spacing:-.045em }
+button { font:inherit; border:none; color:inherit; padding:.7em 1.4em; border-radius:8px; background:transparent; cursor:pointer }
+.primary { color:white; background:var(--ink) }
+button:disabled { opacity:.45; cursor:default }
+button:enabled:hover { text-decoration:underline }
+table { border:1px solid #b4b4ae; border-radius:8px; border-spacing:0; overflow:hidden; background:white; width:100%; text-align:left }
+th,td { padding:16px; overflow-wrap:anywhere }
+th { background:#efeee8 }
+td { font: .88rem monospace; border-top:1px solid var(--line); color:#191c19 }
+:last-child:is(th,td) { text-align:right }
+td[colspan] { text-align:center!important; height:140px; font:inherit }
+td span { display:inline-block; padding:.25em .65em; background:#e7e7e7; border-radius:.5em; font:1rem Georgia,serif }
+.issued { background:#d6fab4; color:var(--ink) }
+nav { text-align:center; margin:20px auto }
+fieldset { border:1px solid #99a69f; border-radius:9px; margin:0 0 24px; padding:0 22px 20px; background:white; min-width:0 }
+.fields,footer { display:flex; align-items:flex-end; gap:12px; margin:12px 0 }
+form.fields { flex:1; margin:0 }
+label { font-weight:bold; flex:1; min-width:0 }
+label:first-child { flex:2 }
+input,select { display:block; width:100%; font:400 16px Georgia,serif; border:1px solid #9ea8a2; border-radius:6px; padding:12px; margin-top:6px; box-sizing:border-box; color:inherit; background:white }
+.chosen,.match { display:block; background:#e5f5d8; padding:12px; border-radius:6px; overflow-wrap:anywhere; margin:8px 0 }
+footer { border-top:1px solid var(--line); justify-content:flex-end; padding-top:15px; align-items:center }
+[role=alert] { color:#a2261a; margin-top:10px }
+@media(max-width:700px) {
+  main>section { flex-wrap:wrap; margin:18px auto }
+  h1 { margin:0 }
+  button { padding:.7em }
+  .fields,footer { flex-wrap:wrap }
+  .fields label,.fields form { flex:1 0 100% }
+  fieldset { padding:0 12px 12px }
+  :root { font-size:15px }
+  th,td { padding:12px 5px }
+  td { font-size:12px }
+  td span { padding:.25em; font-size:13px }
+  table { table-layout:fixed }
+  th:nth-child(3) { width:18% }
+}
+</style>
+<div id="ledger"></div>
+<script src="/ui/app.js"></script>
+<script>Elm.Main.init({flags:crypto.randomUUID(),node:document.getElementById("ledger")})</script>
+</html>
