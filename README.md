@@ -47,6 +47,7 @@ pub fn handle(ctx: *bf.Ctx, in: Op.Input) Op.Result { ... }
 | Jobs | Ops declared with `.job = true` answer 202 `job_started`. Their status is at `/_agent/jobs/{id}`, as JSON or server-sent events. Handlers report progress with `ctx.progress`. |
 | Approvals | Ops with `money` or `irreversible` effects wait for a human: 202 `approval_required`, then `<app> approvals approve ID`. |
 | Cost budgets | An op declares `.cost = N`, and `ServeOptions.cost_budget` caps what each caller spends per window (429 `budget_exceeded`). `caller_of` decides who the caller is. |
+| Metrics and health | `.metrics = .{ .token = ... }` serves Prometheus metrics; `GET /_agent/health` says whether calls can use the database. See [docs/deployment.md](docs/deployment.md) for running a server. |
 | Migrations | `bf.migration("2027-01 cents", InvoiceV1, Invoice, toCents)` in `ServeOptions.migrations` turns stored records into a changed type before the server starts, all or nothing. `<app> migrate --dry-run` tries it. See [docs/migrations.md](docs/migrations.md). |
 | Outside services | `bf.external` declares a service and `ctx.external` calls it. In plan mode the call is planned, not made; on replay it gets the recorded response; in tests it is stubbed. Other requests go on while a service answers; calls on the same records wait for each other. |
 | Money | `ctx.money(E, request)` moves money through an outside service the same way, listed as a `money` effect; ops declare `.money`, so a human approves first. |

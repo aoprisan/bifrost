@@ -1,0 +1,160 @@
+# Deployment
+
+One process and one SQLite file on one machine. A second server process on the same file is
+not supported: calls that wait for outside services claim their records in memory
+([DECISIONS.md](DECISIONS.md), 2026-12-22). The stop, kill, backup, restore and empty-root
+steps below were run on 2026-12-22 on both transports. The systemd and Caddy files are
+examples that were not run.
+
+## Build
+
+```bash
+zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl
+```
+
+The result is one static file (about 14 MB with debug info). It runs in an empty root
+directory, so a container image can be `FROM scratch` with the binary and a volume for the
+database. Add CA certificates if the app calls HTTPS services. Keep ReleaseSafe: its checks
+turn a bug into a crash instead of wrong data.
+
+The app decides its options in `main`. The ones a deployment sets:
+
+| Option | Set it to |
+| --- | --- |
+| `address` | `0.0.0.0` in a container. The default, `127.0.0.1`, suits a proxy on the same machine. |
+| `db_path` | A file on a local disk, not a network share: SQLite's write-ahead log needs shared memory. |
+| `info.public_url` | The address clients use. It appears in `/llms.txt`, OpenAPI and the agent card. |
+| `caller_of` | Behind a proxy with `cost_budget`: `host.callers.forwardedFor(&.{"127.0.0.1"})` or `host.callers.credential`. Otherwise all callers share the proxy's budget. |
+| `trusted_proxies` | The proxy's address when it is not on this machine. |
+| `metrics` | `.{ .token = ... }`, see below. |
+| `auto_approve` | Never in production. |
+
+## Run
+
+```ini
+[Service]
+ExecStart=/opt/app/app serve
+WorkingDirectory=/var/lib/app
+User=app
+StateDirectory=app
+Restart=always
+RestartSec=2
+TimeoutStopSec=60
+NoNewPrivileges=yes
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target
+```
+
+**Stopping.** On SIGTERM the server stops accepting and exits with 0.
+
+- `.httpz` finishes the calls it has, outside calls included: give it longer than the slowest
+  service may take (`TimeoutStopSec`).
+- `.std_io` stops at once. A call that was waiting for a service answers a retryable 500 and
+  nothing is applied. The service may have acted: a retry sends it the same key.
+- Killing it loses no committed call. A job that was running starts again, with the same key
+  for its outside calls.
+
+**A job that crashes the process** runs again at every start and crashes it again. There is
+no limit on attempts yet. Until there is, stop the server and end the job by hand:
+`sqlite3 app.sqlite "UPDATE jobs SET status='failed' WHERE id='job_...'"`.
+
+## TLS and what to expose
+
+The server speaks plain HTTP. Put a proxy in front, for example Caddy:
+
+```
+app.example.com {
+    @private path /metrics /_agent/health
+    respond @private 404
+    reverse_proxy 127.0.0.1:8080 {
+        flush_interval -1
+    }
+}
+```
+
+`flush_interval -1` passes job events on as they come.
+
+| Path | Who can use it |
+| --- | --- |
+| `/op/*`, REST routes, `/mcp` | Everybody. Ops with `.auth` need a credential; the app decides what each subject may do. |
+| `/_agent/ops`, `/openapi.json`, `/llms.txt`, `/.well-known/agent-card.json` | Everybody: they publish the contract. |
+| `/_agent/trace/*`, `/_agent/jobs/*`, approvals | Whoever knows the id, or only the caller when the call had a credential. Traces hold inputs and outputs. |
+| The live channel | Everybody, or credentials only with `live.auth`. |
+| `/_agent/health` | Everybody. It says only whether the database can be used. |
+| `/metrics` | Off by default; everybody unless it has a token. |
+| `<app> approvals`, `call`, `jobs`, `migrate` | Whoever can run the binary and write the database file. Not reachable over HTTP. |
+
+## Watch
+
+`GET /_agent/health` answers 200 when a call could use the database and 503 when not, for
+instance after another version migrated it. It waits for the store like a call, so give the
+check a timeout.
+
+`ServeOptions.metrics` serves Prometheus metrics at `/metrics`, counted since the start:
+
+```zig
+.metrics = .{ .token = init.environ_map.get("METRICS_TOKEN") orelse return error.NoMetricsToken },
+```
+
+| Metric | Look at it when |
+| --- | --- |
+| `bifrost_calls_total{op,mode,status}` | `status="5xx"` grows. `mode="job"` is a job's run. |
+| `bifrost_call_seconds{op}` | An op got slow. Waiting and outside calls are included. |
+| `bifrost_store_wait_seconds` | Everything got slow: calls queue for the store, usually behind one op that scans a big table. Declare an index. |
+| `bifrost_outside_calls_total{service,outcome}`, `bifrost_outside_call_seconds{service}` | A service fails or is slow. |
+| `bifrost_jobs{status}`, `bifrost_oldest_queued_job_seconds` | Jobs pile up. They run one at a time. |
+| `bifrost_approvals_pending` | Calls wait for a human. |
+| `bifrost_database_bytes` | The disk fills. |
+| `bifrost_http_responses_total{status}`, `bifrost_live_connections`, `bifrost_start_time_seconds` | Traffic, open live connections, restarts. |
+
+A first set of alerts: health failing for a minute, any 5xx rate, the oldest queued job over
+your limit, and a restart you did not make.
+
+Logs go to standard error.
+
+## Back up and restore
+
+```bash
+sqlite3 app.sqlite ".backup backup.sqlite"
+```
+
+This is safe while the server runs and takes writes. Do not copy the file with `cp`: recent
+commits may still be in `app.sqlite-wal`. Copy backups to another machine.
+
+To restore: stop the server, move `app.sqlite`, `app.sqlite-wal` and `app.sqlite-shm` away,
+put the backup in place as `app.sqlite`, start. Records, retry keys, plans, approvals and jobs
+are as they were at the backup. Two consequences:
+
+- Calls made after the backup are gone, but services outside still acted on them. A client
+  that retries with its old key runs the call again, with the same key for the service.
+- Records in memory (`durability = .memory`) are empty after any restart.
+
+**Durability.** A killed process loses nothing committed. A power loss or a kernel crash can
+lose the last commits without damaging the file, because SQLite does not flush each one to disk
+in the mode used here (WAL, `synchronous = NORMAL`; see
+[SQLite's documentation](https://www.sqlite.org/pragma.html#pragma_synchronous)). A lost commit
+may include a payment's record: the retry then sends the same key.
+
+## Upgrade
+
+1. Back up.
+2. If the version has [migrations](migrations.md), try them: `<app> migrate --dry-run`.
+3. Compare the contract with the last release: `bifrost contract diff`.
+4. Replace the binary and restart. There is a short gap: two versions must not run on one
+   database.
+5. To go back after a migration, restore the backup.
+
+## Capacity and retention
+
+- Writes run one at a time. [bench.md](bench.md) has latencies at a modest rate; the highest
+  rate was not measured, so measure your own ops.
+- A call that waits for a service occupies a thread. `.httpz` has 256: beyond that many slow
+  calls at once, every other request waits, the health check too. `.std_io` starts a thread
+  per connection.
+- Request bodies are limited to 1 MiB (`max_body`).
+- Finished calls, jobs and approvals are kept 30 days (`retry_window_ns`) and the last
+  10,000 traces. Traces are written for reads too; `.trace = .writes` saves that work.
+- Records are kept until an op deletes them. Deleting frees space for reuse inside the file;
+  the file does not shrink.

@@ -16,6 +16,7 @@ src/host/rest.zig   REST bindings: rules, route matching, input assembly, REST r
 src/host/live.zig   the live channel: WebSocket hub, presence, notices after commit
 src/host/store.zig  SQLite records, Tx (reads, writes, derived ids), plans, idempotency rows
 src/host/query.zig  filters, order, cursors and indexes behind Tx.select and Ctx.query
+src/host/metrics.zig Prometheus metrics (`ServeOptions.metrics`)
 src/host/migrate.zig migrations: changing stored records once, before the server starts
 src/host/claims.zig what calls hold while an outside service answers and the lock is free
 src/host/sqlite.zig hand-declared SQLite binding (amalgamation compiled by build.zig)
@@ -242,6 +243,11 @@ Design and the spike that motivated it: `docs/feeds.md`.
       `<app> migrate [--dry-run]`, rule migration-memory (`docs/migrations.md`). Checked
       2026-12-22 by host and framework tests, and by a second version of an app taking
       over the database of a running first one.
+
+- [x] **Operations.** `ServeOptions.metrics` (`src/host/metrics.zig`), `/_agent/health`,
+      `docs/deployment.md`. Checked 2026-12-22 by host tests and, on both transports, by
+      stopping a server during an outside call, killing it during a job, backing it up under
+      writes, restoring, and running a static build in an empty root.
 
 ## Definition of done
 

@@ -3,6 +3,16 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-22: Operating a server (`docs/deployment.md`).
+  - `ServeOptions.metrics` serves Prometheus text (`src/host/metrics.zig`). Off by default,
+    with an optional token, because it tells who reads it which ops are used. Labels take
+    only values the app declares: an unknown op name in a request creates no series.
+  - `GET /_agent/health` is always served. It begins a transaction, so it also fails after
+    another version migrated the database. It is not in the agent contract.
+  - http.zig runs 256 request threads instead of its default 32. A call occupies one while
+    a service answers: with 40 such calls the health check took 1.1 s, with 200 it took
+    8.5 s, and now neither delays it. 256 threads used about 41 MB in that test.
+
 - 2026-12-22: Migrations (`src/host/migrate.zig`, `docs/migrations.md`).
   - A migration maps one record to one record (or none) and sees nothing else, so it can
     be tested as a function and works the same in galdr. Changes across tables are admin
