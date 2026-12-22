@@ -63,6 +63,13 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const App, options: Serve
         a.hub = &hub;
     }
     defer if (own_hub) hub.deinit();
+    var counted: metrics.Metrics = undefined;
+    if (options.metrics) |m| {
+        counted = try .init(io, gpa, a.routes);
+        a.metrics = &counted;
+        a.metrics_options = m;
+    }
+    defer if (options.metrics != null) counted.deinit();
     var o = options;
     o.max_body = a.max_body;
 
@@ -261,6 +268,9 @@ pub const ServeOptions = struct {
     /// lacks are applied before the server answers anything; if one fails, nothing
     /// changed and the server does not start (`error.MigrationRefused`).
     migrations: []const migrate.Migration = &.{},
+    /// Serve metrics for Prometheus (`metrics.zig` lists them), e.g.
+    /// `.{ .token = "..." }`; null: not served.
+    metrics: ?metrics.Options = null,
     /// Which calls keep a trace (`TraceMode`); `Route.trace` overrides it per op.
     trace: TraceMode = .all,
     /// How unbound paths are answered (`NotFound`).
@@ -277,6 +287,7 @@ pub const live = live_mod;
 const live_mod = @import("live.zig");
 const claims_mod = @import("claims.zig");
 pub const migrate = @import("migrate.zig");
+pub const metrics = @import("metrics.zig");
 
 /// The answer to a cursor `Tx.select` cannot use: the caller's mistake.
 pub fn invalidCursor() Problem {
@@ -678,6 +689,9 @@ pub const App = struct {
     /// beside the server (`<app> approvals approve`): the server cannot see its claims,
     /// but the database lock it then keeps stops the server's writes.
     hold_lock: bool = false,
+    /// Counts calls when set; served at `metrics_options.path`. `serve` sets both.
+    metrics: ?*metrics.Metrics = null,
+    metrics_options: metrics.Options = .{},
     /// Outside services reachable through `Tx.external`.
     externals: ?Externals = null,
     /// Cross-origin calls allowed (`Cors`); null: no CORS headers are sent.
@@ -711,6 +725,12 @@ pub const App = struct {
 
     /// Answer one request. Never fails: an internal failure becomes a 500 envelope.
     pub fn handle(app: *const App, arena: std.mem.Allocator, req: Request) Response {
+        const res = app.handleCors(arena, req);
+        if (app.metrics) |m| m.answered(app.io, res.status);
+        return res;
+    }
+
+    fn handleCors(app: *const App, arena: std.mem.Allocator, req: Request) Response {
         const allowed: ?[]const u8 = if (app.cors) |c| (if (req.origin) |o| c.allow(o) else null) else null;
         if (allowed) |origin| if (req.method == .OPTIONS and headerOf(req, "access-control-request-method") != null)
             return preflight(arena, app.cors.?, origin) catch Response{ .status = 500, .body = oom_body };
@@ -722,6 +742,12 @@ pub const App = struct {
     fn answer(app: *const App, arena: std.mem.Allocator, req: Request) Response {
         var trace_buf: [trace_len]u8 = undefined;
         const trace = app.newTraceId(&trace_buf);
+        // Before the credential: neither needs one, and both must answer when calls fail.
+        if (req.method == .GET) {
+            if (std.mem.eql(u8, req.path, health_path)) return app.health();
+            if (app.metrics) |m| if (std.mem.eql(u8, req.path, app.metrics_options.path))
+                return app.metricsPage(arena, req, m, trace) catch Response{ .status = 500, .body = oom_body };
+        }
         var who = req;
         who.peer = req.caller;
         if (app.caller_of) |f| who.caller = f(.{ .arena = arena, .peer = req.caller, .headers = req.headers });
@@ -733,6 +759,42 @@ pub const App = struct {
             p.retryable = true;
             return problemResponse(arena, trace, p) catch Response{ .status = 500, .body = oom_body };
         };
+    }
+
+    /// For load balancers and process managers: 200 when a call could use the database now,
+    /// else 503. Waits for the store lock like a call.
+    pub const health_path = "/_agent/health";
+
+    fn health(app: *const App) Response {
+        app.store.mutex.lockUncancelable(app.io);
+        defer app.store.mutex.unlock(app.io);
+        app.store.begin() catch return .{ .status = 503, .body = "{\"status\":\"unavailable\"}" };
+        app.store.rollback();
+        return .{ .status = 200, .body = "{\"status\":\"ok\"}" };
+    }
+
+    fn metricsPage(app: *const App, arena: std.mem.Allocator, req: Request, m: *metrics.Metrics, trace: []const u8) !Response {
+        if (!app.metrics_options.allows(headerOf(req, "authorization"))) {
+            var p = Problem.framework(401, "unauthorized", "Metrics need their token");
+            p.detail = "send Authorization: Bearer <the token the server was given for metrics>";
+            return problemResponse(arena, trace, p);
+        }
+        const state = blk: {
+            app.store.mutex.lockUncancelable(app.io);
+            defer app.store.mutex.unlock(app.io);
+            break :blk try metrics.State.read(app.store, app.nowNs());
+        };
+        var aw: std.Io.Writer.Allocating = .init(arena);
+        try m.write(app.io, &aw.writer, state, if (app.hub) |h| h.online() else null);
+        return .{ .status = 200, .body = aw.written(), .content_type = "text/plain; version=0.0.4; charset=utf-8" };
+    }
+
+    /// Take the store lock for a call, counting the wait.
+    fn lockForCall(app: *const App) void {
+        const m = app.metrics orelse return app.store.mutex.lockUncancelable(app.io);
+        const from = std.Io.Clock.awake.now(app.io).nanoseconds;
+        app.store.mutex.lockUncancelable(app.io);
+        m.waited(app.io, std.Io.Clock.awake.now(app.io).nanoseconds - from);
     }
 
     /// Resolve the credential a request carries (`Authorization: Bearer <token>`, or
@@ -1099,7 +1161,7 @@ pub const App = struct {
     /// `runAs`, tracing the REST method and path the call came in on (`http`).
     fn runTraced(app: *const App, arena: std.mem.Allocator, r: Route, mode: Mode, body: []const u8, key: ?[]const u8, trace: []const u8, caller: ?[]const u8, http: ?HttpCall) !Response {
         const started = std.Io.Clock.real.now(app.io).nanoseconds;
-        app.store.mutex.lockUncancelable(app.io);
+        app.lockForCall();
         defer app.store.mutex.unlock(app.io);
         var rec: Recording = .{ .budget = app.awaitBudget(r, caller) };
         const res = if (try app.overBudget(arena, r, caller, trace)) |refused|
@@ -1594,7 +1656,10 @@ pub const App = struct {
                         app.store.mutex.unlock(app.io);
                         defer app.store.mutex.lockUncancelable(app.io);
                         const ext = app.externals.?;
-                        break :blk ext.call(ext.ctx, out.request) catch null;
+                        const from = std.Io.Clock.awake.now(app.io).nanoseconds;
+                        const got = ext.call(ext.ctx, out.request) catch null;
+                        if (app.metrics) |m| m.outside(app.io, out.request.service, got != null, std.Io.Clock.awake.now(app.io).nanoseconds - from);
+                        break :blk got;
                     };
                     try tx.attempts.append(arena, .{ .service = out.request.service, .request = out.request.request, .money = out.money, .response = response });
                 },
@@ -1693,7 +1758,7 @@ pub const App = struct {
     fn commitPlan(app: *const App, arena: std.mem.Allocator, body: []const u8, key: ?[]const u8, trace: []const u8, r: Route, req: Request) !Response {
         const caller = req.caller;
         const started = std.Io.Clock.real.now(app.io).nanoseconds;
-        app.store.mutex.lockUncancelable(app.io);
+        app.lockForCall();
         defer app.store.mutex.unlock(app.io);
         var rec: Recording = .{ .budget = app.awaitBudget(r, caller) };
         const res = if (try app.overBudget(arena, r, caller, trace)) |refused|
@@ -1833,6 +1898,10 @@ pub const App = struct {
     /// the call's own transaction ended; a failure here is logged, never surfaced,
     /// because the call's outcome already stands.
     fn record(app: *const App, arena: std.mem.Allocator, trace: []const u8, op: []const u8, mode: []const u8, body_in: []const u8, key: ?[]const u8, started: i96, res_in: Response, rec_in: Recording, http: ?HttpCall) void {
+        if (app.metrics) |m| {
+            const how: metrics.Mode = if (rec_in.job_id != null) .job else std.meta.stringToEnum(metrics.Mode, mode) orelse .live;
+            m.call(app.io, op, how, res_in.status, std.Io.Clock.real.now(app.io).nanoseconds - started);
+        }
         if (!app.keepsTrace(op, res_in.status)) return;
         // Issued tokens never reach a trace; big inputs (uploads) are kept as a hash.
         var res = res_in;
@@ -2966,6 +3035,7 @@ test {
     _ = @import("sim.zig");
     _ = claims_mod;
     _ = migrate;
+    _ = metrics;
 }
 
 test "rfc3339" {
@@ -4441,4 +4511,39 @@ test "migrations: a plan made before one is not applied after it, by its caller 
     try testing.expectEqual(@as(u16, 410), app.handle(arena, queued).status);
     try testing.expectEqual(@as(usize, 0), svc.calls);
     try testing.expectEqual(@as(usize, 0), try store.recordCount());
+}
+
+test "metrics and health: counted by op, outside call and job; the token; a database migrated away" {
+    var w = try outside_test.World.init();
+    defer w.deinit();
+    const arena = w.arena_state.allocator();
+    w.svc.answer = .{ .permits = 10 };
+    var m = try metrics.Metrics.init(testing.io, testing.allocator, &outside_test.routes);
+    defer m.deinit();
+    var app = w.app();
+    app.metrics = &m;
+    app.metrics_options = .{ .token = "t" };
+    _ = app.handle(arena, .{ .method = .POST, .path = "/op/pay", .body = "{\"id\":\"a\"}", .idempotency_key = "1" });
+    _ = app.handle(arena, .{ .method = .POST, .path = "/op/pay", .body = "{\"id\":\"a\"}", .idempotency_key = "2" });
+    _ = app.handle(arena, .{ .method = .POST, .path = "/op/made.up", .body = "{}" });
+    try testing.expectEqual(@as(u16, 401), app.handle(arena, .{ .method = .GET, .path = "/metrics" }).status);
+    app.metrics_options = .{};
+    const page = app.handle(arena, .{ .method = .GET, .path = "/metrics" }).body;
+    for ([_][]const u8{
+        "bifrost_calls_total{op=\"pay\",mode=\"live\",status=\"2xx\"} 1\n",
+        "bifrost_calls_total{op=\"pay\",mode=\"live\",status=\"4xx\"} 1\n",
+        "bifrost_outside_calls_total{service=\"pay\",outcome=\"ok\"} 1\n",
+        "bifrost_store_wait_seconds_count 2\n",
+        "bifrost_http_responses_total{status=\"404\"} 1\n",
+        "bifrost_http_responses_total{status=\"401\"} 1\n",
+        "bifrost_approvals_pending 0\n",
+    }) |line| if (std.mem.indexOf(u8, page, line) == null) {
+        std.debug.print("no {s} in\n{s}", .{ line, page });
+        return error.TestUnexpectedResult;
+    };
+    try testing.expect(std.mem.indexOf(u8, page, "made.up") == null);
+
+    try testing.expectEqual(@as(u16, 200), app.handle(arena, .{ .method = .GET, .path = App.health_path }).status);
+    w.store.migrations = 7;
+    try testing.expectEqual(@as(u16, 503), app.handle(arena, .{ .method = .GET, .path = App.health_path }).status);
 }

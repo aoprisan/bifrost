@@ -53,7 +53,7 @@ Run alongside step 2.
 
 ## 5. Publish operating guidance
 
-- [ ] Combine steps 2–4 into a single-server deployment guide covering capacity, endpoint exposure, retention, durability, graceful shutdown, backup and recovery.
+- [x] Combine steps 2–4 into a single-server deployment guide covering capacity, endpoint exposure, retention, durability, graceful shutdown, backup and recovery.
 - [ ] Document compatibility expectations for Zig declarations, generated contracts and stored data. Run the README walkthrough in a fresh app and verify generated guidance and contract snapshots.
 - [ ] Pin the candidate in galdr, which runs on the same `bifrost_host`, and pass its `just check` and `just test`.
 

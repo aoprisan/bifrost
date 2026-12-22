@@ -55,4 +55,5 @@ After, with the lock released and claims held instead:
 | std_io | reads during a job | 32 | 200 | 200 | 1.1 | 1.7 | 1.8 | 7.9 | 0 |
 
 Not measured yet: the highest rate the server sustains, larger databases, lock wait and hold
-times, and many outside calls at once (each occupies a transport thread or task).
+times. Many outside calls at once: see
+`docs/DECISIONS.md`, 2026-12-22, operating a server.

@@ -19,6 +19,9 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const host.App, options: 
     var server = try httpz.Server(*Adapter).init(io, gpa, .{
         .address = .{ .ip = ip },
         .request = .{ .max_body_size = app.readLimit() },
+        // A call occupies its thread while an outside service answers, and http.zig's
+        // default of 32 let that many slow calls stop every other request.
+        .thread_pool = .{ .count = 256 },
         .websocket = .{ .max_message_size = max_message },
     }, &adapter);
     defer server.deinit();
