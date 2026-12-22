@@ -3,6 +3,22 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-22: Migrations (`src/host/migrate.zig`, `docs/migrations.md`).
+  - A migration maps one record to one record (or none) and sees nothing else, so it can
+    be tested as a function and works the same in galdr. Changes across tables are admin
+    ops.
+  - All pending ones run in one transaction before the server starts. A failure undoes
+    them all and the server does not start, so the previous version can go on.
+  - The database keeps the names it had. A version that does not know the newest refuses
+    to start, and a process that was running when another migrated gets no more
+    transactions (`Store.begin` compares a count): otherwise it would write old records
+    among the new. This costs one small query per call.
+  - Uncommitted plans expire (410 `plan_expired`), including those a queued job was to
+    commit, because they hold records in the old shape. Queued live calls and pending
+    approvals keep only their input and run on the new version. Trace replays use the
+    records as they were, so a trace from before a migration may no longer replay.
+  - There is no migration back: restore a backup.
+
 - 2026-12-22: A live call releases the store lock while an outside service answers.
   Measured first (`docs/bench.md`): with one outside call of a second always under way, the
   median read took 3.5 s instead of 1 ms. Now it takes 1.2 ms.

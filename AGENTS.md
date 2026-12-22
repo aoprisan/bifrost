@@ -16,6 +16,7 @@ src/host/rest.zig   REST bindings: rules, route matching, input assembly, REST r
 src/host/live.zig   the live channel: WebSocket hub, presence, notices after commit
 src/host/store.zig  SQLite records, Tx (reads, writes, derived ids), plans, idempotency rows
 src/host/query.zig  filters, order, cursors and indexes behind Tx.select and Ctx.query
+src/host/migrate.zig migrations: changing stored records once, before the server starts
 src/host/claims.zig what calls hold while an outside service answers and the lock is free
 src/host/sqlite.zig hand-declared SQLite binding (amalgamation compiled by build.zig)
 src/host/http.zig   host.Transport on http.zig; the only file that imports httpz
@@ -236,6 +237,11 @@ Design and the spike that motivated it: `docs/feeds.md`.
       again with the answer. `App.hold_lock` keeps the lock (the CLI). Checked 2026-12-22
       by concurrency tests (one charge per invoice, waiting retries, deadlock, budget),
       `just bench`, the contract suite and `just test-norn`.
+
+- [x] **Migrations.** `bf.migration` / `ServeOptions.migrations` (`src/host/migrate.zig`),
+      `<app> migrate [--dry-run]`, rule migration-memory (`docs/migrations.md`). Checked
+      2026-12-22 by host and framework tests, and by a second version of an app taking
+      over the database of a running first one.
 
 ## Definition of done
 

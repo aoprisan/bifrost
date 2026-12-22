@@ -25,6 +25,18 @@ pub const TransportKind = enum {
     std_io,
 };
 
+fn migrateStore(gpa: std.mem.Allocator, store: *Store, list: []const migrate.Migration, now_ns: i64) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    switch (try migrate.run(store, gpa, arena_state.allocator(), list, now_ns, false)) {
+        .refused => |why| {
+            log.err("not starting: {s}", .{why});
+            return error.MigrationRefused;
+        },
+        .applied => |all| for (all) |m| log.info("migration \"{s}\": {d} {s} records read, {d} changed, {d} deleted", .{ m.name, m.read, m.table, m.changed, m.deleted }),
+    }
+}
+
 /// Serve `app` on the transport `options.transport` names, until canceled or the
 /// server fails.
 /// `options.cors`, `options.live`, `options.max_body`, `options.trusted_proxies` and
@@ -40,6 +52,7 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const App, options: Serve
     if (options.not_found != .agent) a.not_found = options.not_found;
     for (options.memory_tables) |t| a.store.markMemory(t);
     for (options.indexes) |t| a.store.declareIndexes(t.table, t.indexes);
+    try migrateStore(gpa, a.store, options.migrations, a.nowNs());
     if (options.max_body != (ServeOptions{}).max_body) a.max_body = options.max_body;
     if (a.context_headers.len == 0) a.context_headers = options.context_headers;
     if (options.trusted_proxies.ptr != (ServeOptions{}).trusted_proxies.ptr) a.trusted_proxies = options.trusted_proxies;
@@ -244,6 +257,10 @@ pub const ServeOptions = struct {
     /// Indexes of tables (`Store.declareIndexes`), created in the background after the
     /// start. bifrost apps declare `indexes` on the record type instead.
     indexes: []const queries.TableIndexes = &.{},
+    /// Changes to stored records, oldest first (`bf.migration`). The ones the database
+    /// lacks are applied before the server answers anything; if one fails, nothing
+    /// changed and the server does not start (`error.MigrationRefused`).
+    migrations: []const migrate.Migration = &.{},
     /// Which calls keep a trace (`TraceMode`); `Route.trace` overrides it per op.
     trace: TraceMode = .all,
     /// How unbound paths are answered (`NotFound`).
@@ -259,6 +276,7 @@ pub const ServeOptions = struct {
 pub const live = live_mod;
 const live_mod = @import("live.zig");
 const claims_mod = @import("claims.zig");
+pub const migrate = @import("migrate.zig");
 
 /// The answer to a cursor `Tx.select` cannot use: the caller's mistake.
 pub fn invalidCursor() Problem {
@@ -656,11 +674,11 @@ pub const App = struct {
     cost_budget: ?CostBudget = null,
     /// Who a caller is for `cost_budget` (`Request.caller` when null).
     caller_of: ?CallerFn = null,
-    /// Outside services reachable through `Tx.external`.
     /// Hold the store lock while outside services answer, as before 0.10. For a process
     /// beside the server (`<app> approvals approve`): the server cannot see its claims,
     /// but the database lock it then keeps stops the server's writes.
     hold_lock: bool = false,
+    /// Outside services reachable through `Tx.external`.
     externals: ?Externals = null,
     /// Cross-origin calls allowed (`Cors`); null: no CORS headers are sent.
     cors: ?Cors = null,
@@ -1753,9 +1771,10 @@ pub const App = struct {
             }
             return .{ .status = 200, .body = try okEnvelope(arena, trace, plan.data, null), .replayed = true };
         }
-        if (plan.used or (!in_job and std.Io.Clock.real.now(app.io).nanoseconds >= plan.expires_ns)) {
+        const migrated = plan.expires_ns < 0; // migrate.zig
+        if (plan.used or migrated or (!in_job and std.Io.Clock.real.now(app.io).nanoseconds >= plan.expires_ns)) {
             var p = expired;
-            p.detail = if (plan.used) "this plan was already committed" else "this plan expired";
+            p.detail = if (plan.used) "this plan was already committed" else if (migrated) "the stored records were migrated since the plan was made; nothing was applied" else "this plan expired";
             p.next = try replan(arena, r.name);
             return problemResponse(arena, trace, p);
         }
@@ -2945,6 +2964,8 @@ test {
     _ = store_mod;
     _ = mcp;
     _ = @import("sim.zig");
+    _ = claims_mod;
+    _ = migrate;
 }
 
 test "rfc3339" {
@@ -4392,4 +4413,32 @@ test "outside calls: a token and random bytes are the same after the call, and t
     const r = try replay(testing.io, &outside_test.routes, arena, (try app.traceDoc(arena, trace, .replay)).?);
     try testing.expect(r.same);
     try testing.expectEqual(@as(usize, 2), w.svc.calls.load(.monotonic));
+}
+
+test "migrations: a plan made before one is not applied after it, by its caller or by a job" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try Store.open(":memory:");
+    defer store.close();
+    var svc: ext_test.Service = .{};
+    const app: App = .{ .io = testing.io, .routes = &resume_test.routes, .store = &store, .externals = svc.externals() };
+    const queued = try resume_test.commit(&app, arena, "test.send");
+    const planned = app.handle(arena, .{ .method = .POST, .path = "/op/test.send", .query = "mode=plan", .body = "{\"n\":2}", .idempotency_key = "later" });
+    const token = (try std.json.parseFromSliceLeaky(std.json.Value, arena, planned.body, .{})).object.get("plan").?.object.get("commit_token").?.string;
+
+    const same = struct {
+        fn f(_: ?*const anyopaque, _: std.mem.Allocator, _: []const u8, record: []const u8) anyerror!?[]const u8 {
+            return record;
+        }
+    }.f;
+    try migrateStore(testing.allocator, &store, &.{.{ .name = "m", .table = "things", .change = same }}, 1);
+
+    const late = app.handle(arena, .{ .method = .POST, .path = "/op/test.send/commit", .body = try std.fmt.allocPrint(arena, "{{\"commit_token\":\"{s}\"}}", .{token}), .idempotency_key = "later" });
+    try testing.expectEqual(@as(u16, 410), late.status);
+    try testing.expect(std.mem.indexOf(u8, late.body, "were migrated") != null);
+    _ = try app.runJobs(testing.allocator);
+    try testing.expectEqual(@as(u16, 410), app.handle(arena, queued).status);
+    try testing.expectEqual(@as(usize, 0), svc.calls);
+    try testing.expectEqual(@as(usize, 0), try store.recordCount());
 }
