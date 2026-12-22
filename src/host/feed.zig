@@ -67,6 +67,9 @@ pub const Feed = struct {
     pub fn batch(f: *const Feed) store_mod.Error!Batch {
         f.store.mutex.lockUncancelable(f.io);
         errdefer f.store.mutex.unlock(f.io);
+        // Its source sends newer values anyway, so it does not wait for the disk.
+        f.store.sync(false);
+        errdefer f.store.sync(true);
         try f.store.begin();
         return .{ .feed = f.* };
     }
@@ -152,6 +155,7 @@ pub const Batch = struct {
     /// Roll back unless committed, free the queue and release the store lock.
     pub fn deinit(b: *Batch) void {
         if (!b.done) b.feed.store.rollback();
+        b.feed.store.sync(true);
         const gpa = b.feed.gpa;
         for (b.queued.items) |q| {
             gpa.free(q.message);

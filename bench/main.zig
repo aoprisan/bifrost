@@ -93,6 +93,7 @@ pub fn main(init: std.process.Init) !void {
         .port = 8099,
         .db_path = "bench.sqlite",
         .externals = bf.externals(.{.{ Slow, slow }}),
+        .durable_writes = init.environ_map.get("BENCH_NOT_DURABLE") == null,
         .trace = if (quiet) .writes else .all,
         .metrics = if (init.environ_map.get("BENCH_METRICS") != null) .{} else null,
     });

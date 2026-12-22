@@ -121,6 +121,10 @@ pub const Store = struct {
     /// and close connections. `error.Canceled` is delivered to a task only once, so whoever
     /// takes it sets this for the rest. `host.serve` clears it.
     stopping: std.atomic.Value(bool) = .init(false),
+    /// `ServeOptions.durable_writes`.
+    durable: bool = true,
+    /// What `sync` last asked of SQLite.
+    syncing: bool = false,
     /// Tables kept in memory (`markMemory`): in the attached in-memory database `mem`,
     /// never written to disk, empty after a restart.
     memory: [max_memory_tables][]const u8 = undefined,
@@ -144,7 +148,7 @@ pub const Store = struct {
     pub fn open(path: [:0]const u8) Error!Store {
         const db = sqlite.Db.open(path) catch return error.StoreFailed;
         errdefer db.close();
-        db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;") catch return error.StoreFailed;
+        db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;") catch return error.StoreFailed;
         db.exec(schema) catch return error.StoreFailed;
         for (added_columns) |c| {
             const has = hasColumn(db, c.table, c.column) catch return error.StoreFailed;
@@ -152,7 +156,7 @@ pub const Store = struct {
         }
         db.exec(later_indexes) catch return error.StoreFailed;
         db.exec(memory_schema) catch return error.StoreFailed;
-        var s: Store = .{ .db = db };
+        var s: Store = .{ .db = db, .syncing = true };
         s.mem_version = (try s.diskVersion()) + (1 << 40);
         s.migrations = try s.migrationCount();
         return s;
@@ -295,7 +299,7 @@ pub const Store = struct {
     /// simulations (norn), where the server's tasks are dropped mid-call but the store
     /// lives on in the test, standing in for the file on disk. Call it after the server
     /// is gone and before the next one starts. It does not model a power loss, which can
-    /// also undo the last commits (`synchronous = NORMAL`).
+    /// also undo the last commits made without `sync`.
     pub fn afterCrash(s: *Store) Error!void {
         s.db.exec("ROLLBACK") catch {}; // fails when no transaction was open
         s.db.exec("DELETE FROM mem.records") catch return error.StoreFailed;
@@ -316,6 +320,17 @@ pub const Store = struct {
 
     /// Fails when another process migrated the database since this one opened it: this
     /// version of the app would read and write records in the old shape.
+    /// Whether the next transactions reach the disk before they count as done
+    /// (`synchronous = FULL`), which a power loss cannot undo, or some time later. For
+    /// calls yes, unless the app chose otherwise (`durable`); no for what may be lost:
+    /// traces, budgets, when a caller was last seen, feeds. Not inside a transaction.
+    pub fn sync(s: *Store, on: bool) void {
+        const want = on and s.durable;
+        if (want == s.syncing) return;
+        s.db.exec(if (want) "PRAGMA synchronous = FULL" else "PRAGMA synchronous = NORMAL") catch return;
+        s.syncing = want;
+    }
+
     pub fn begin(s: *Store) Error!void {
         s.db.exec("BEGIN IMMEDIATE") catch return error.StoreFailed;
         errdefer s.rollback();
@@ -391,6 +406,8 @@ pub const Store = struct {
     pub const TraceDoc = enum { contract, replay };
 
     pub fn saveTrace(s: *Store, id: []const u8, owner: []const u8, body: []const u8, replay: []const u8) Error!void {
+        s.sync(false);
+        defer s.sync(true);
         s.db.run("INSERT OR REPLACE INTO traces (id, owner, body, replay) VALUES (?, ?, ?, ?)", .{ id, owner, body, replay }) catch return error.StoreFailed;
         s.db.run("DELETE FROM traces WHERE seq <= (SELECT max(seq) FROM traces) - ?", .{@as(i64, trace_retention)}) catch return error.StoreFailed;
     }
@@ -579,6 +596,8 @@ pub const Store = struct {
         st.bindAll(.{hash}) catch return error.StoreFailed;
         if (!(st.step() catch return error.StoreFailed)) return null;
         const subject = (try st.text(arena, 0)) orelse return null;
+        s.sync(false);
+        defer s.sync(true);
         s.db.run("UPDATE credentials SET seen_ns = ? WHERE hash = ?", .{ now_ns, hash }) catch return error.StoreFailed;
         try s.markSeen(subject, now_ns);
         return subject;
@@ -618,6 +637,8 @@ pub const Store = struct {
     }
 
     pub fn saveUsage(s: *Store, caller: []const u8, u: Usage) Error!void {
+        s.sync(false);
+        defer s.sync(true);
         s.db.run("INSERT OR REPLACE INTO budgets (caller, window_start_ns, used) VALUES (?, ?, ?)", .{
             caller, u.window_start_ns, u.used,
         }) catch return error.StoreFailed;
@@ -900,11 +921,12 @@ pub fn nextApproving(s: *Store, arena: std.mem.Allocator) Error!?Approval {
     return try approvalRow(st, arena);
 }
 
-/// Hand calls whose run was cut off by the end of the process back to a human; how many.
-pub fn returnRunningApprovals(s: *Store) Error!usize {
-    const why = "{\"ok\":false,\"error\":{\"code\":\"internal\",\"title\":\"The server died during the call\",\"retryable\":true}}";
-    s.db.run("UPDATE approvals SET status = 'pending', decided_ns = 0, reason = NULL, response = ? WHERE status = 'running'", .{why}) catch return error.StoreFailed;
-    return @intCast(s.db.changes());
+/// The next approval whose run was cut off by the end of the process, or null.
+pub fn nextCutApproval(s: *Store, arena: std.mem.Allocator) Error!?Approval {
+    var st = s.db.prepare("SELECT " ++ approval_columns ++ " FROM approvals WHERE status = 'running' LIMIT 1") catch return error.StoreFailed;
+    defer st.deinit();
+    if (!(st.step() catch return error.StoreFailed)) return null;
+    return try approvalRow(st, arena);
 }
 
 /// The newest job started for `op` with Idempotency-Key `key`.

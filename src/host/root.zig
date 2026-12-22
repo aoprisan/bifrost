@@ -51,12 +51,14 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const App, options: Serve
     if (a.cors == null) a.cors = options.cors;
     if (a.live == null) a.live = options.live;
     if (options.trace != .all) a.trace = options.trace;
+    a.store.durable = options.durable_writes;
+    a.store.sync(true);
     if (options.retry_window_ns != default_retry_window_ns) a.retry_window_ns = options.retry_window_ns;
     if (options.not_found != .agent) a.not_found = options.not_found;
     for (options.memory_tables) |t| a.store.markMemory(t);
     for (options.indexes) |t| a.store.declareIndexes(t.table, t.indexes);
     try migrateStore(gpa, a.store, options.migrations, a.nowNs());
-    const cut = try store_mod.returnRunningApprovals(a.store);
+    const cut = try a.settleCutApprovals(gpa);
     if (cut > 0) log.warn("{d} approved calls were cut off when the server died; they wait for approval again", .{cut});
     if (options.max_body != (ServeOptions{}).max_body) a.max_body = options.max_body;
     if (a.context_headers.len == 0) a.context_headers = options.context_headers;
@@ -312,6 +314,10 @@ pub const ServeOptions = struct {
     /// or approval can be read. After that the same key makes a new call. 0: forever,
     /// and the database keeps growing.
     retry_window_ns: i64 = default_retry_window_ns,
+    /// Answer a call only once its writes are on the disk. False is faster on a slow disk,
+    /// but a power loss or a crash of the system can then undo the last calls after they
+    /// were answered; a crash of the server alone never does.
+    durable_writes: bool = true,
 };
 
 /// The live channel (`ServeOptions.live`, `Tx.notify`).
@@ -1374,7 +1380,6 @@ pub const App = struct {
     /// call, because only it knows which records its other calls hold, and this waits for
     /// the end. Without one the call runs here.
     pub fn decideBeside(app: *const App, arena: std.mem.Allocator, id: []const u8, approve: bool, reason: ?[]const u8) ![]const u8 {
-        if (!approve) return app.decide(arena, id, false, reason);
         var handed = false;
         var alone_since: ?i96 = null;
         while (true) {
@@ -1393,8 +1398,12 @@ pub const App = struct {
                     a.decided_ns = app.nowNs();
                     try app.runApproval(arena, &a);
                     return approvalJson(arena, a, app.nowNs());
-                } else return app.decide(arena, id, true, reason);
+                } else {
+                    _ = try app.settleCutApprovals(arena);
+                    return app.decide(arena, id, approve, reason);
+                }
             } else alone_since = null;
+            if (!approve) return app.decide(arena, id, false, reason);
             if (!handed) {
                 app.store.mutex.lockUncancelable(app.io);
                 defer app.store.mutex.unlock(app.io);
@@ -1438,8 +1447,6 @@ pub const App = struct {
             app.store.mutex.lockUncancelable(app.io);
             defer app.store.mutex.unlock(app.io);
             var a = (try store_mod.nextApproving(app.store, arena)) orelse return n;
-            a.status = "running";
-            try store_mod.saveApproval(app.store, a);
             try app.runApproval(arena, &a);
         }
         return n;
@@ -1457,11 +1464,13 @@ pub const App = struct {
         const trace = app.newTraceId(&trace_buf);
         const started = std.Io.Clock.real.now(app.io).nanoseconds;
         var rec: Recording = .{};
+        a.status = "running"; // see settleCutApprovals
+        try store_mod.saveApproval(app.store, a.*);
         const res: Response = if (app.find(a.op)) |r| blk: {
             // A job op's approval starts its job (contract 2.1); the approval's response
             // is then the 202 job_started envelope.
             const out = if (r.job)
-                app.enqueueJob(arena, r.name, a.input, a.idem_key, null, trace, app.nowNs())
+                app.startApprovedJob(arena, a, trace)
             else
                 app.execute(arena, r, .live, a.input, a.idem_key, trace, null, null, null, &rec);
             break :blk out catch |err| {
@@ -1485,6 +1494,47 @@ pub const App = struct {
             }
         }
         try store_mod.saveApproval(app.store, a.*);
+    }
+
+    /// Queue an approved call's job. In one transaction with the approval's end, or a
+    /// crash in between would leave a job running whose call a human could still reject.
+    fn startApprovedJob(app: *const App, arena: std.mem.Allocator, a: *store_mod.Approval, trace: []const u8) !Response {
+        try app.store.begin();
+        errdefer app.store.rollback();
+        const res = try app.enqueueJob(arena, a.op, a.input, a.idem_key, null, trace, app.nowNs());
+        var ended = a.*;
+        ended.status = "approved";
+        ended.response = res.body;
+        try store_mod.saveApproval(app.store, ended);
+        try app.store.commit();
+        return res;
+    }
+
+    /// Approved calls cut off by the end of a process: those whose writes were applied are
+    /// `approved` with their answer; the rest go back to a human, and this returns how
+    /// many. Only for the process that holds the `ServerLock`.
+    fn settleCutApprovals(app: *const App, gpa: std.mem.Allocator) !usize {
+        app.store.mutex.lockUncancelable(app.io);
+        defer app.store.mutex.unlock(app.io);
+        var state: std.heap.ArenaAllocator = .init(gpa);
+        defer state.deinit();
+        const arena = state.allocator();
+        var back: usize = 0;
+        while (try store_mod.nextCutApproval(app.store, arena)) |cut| {
+            var a = cut;
+            if (try app.store.recall(arena, a.op, a.idem_key)) |m| {
+                a.status = "approved";
+                a.response = m.response;
+            } else {
+                a.status = "pending";
+                a.decided_ns = 0;
+                a.reason = null;
+                a.response = "{\"ok\":false,\"error\":{\"code\":\"internal\",\"title\":\"The process died during the call\",\"retryable\":true}}";
+                back += 1;
+            }
+            try store_mod.saveApproval(app.store, a);
+        }
+        return back;
     }
 
     fn isRetryable(arena: std.mem.Allocator, envelope: []const u8) !bool {
@@ -1639,6 +1689,8 @@ pub const App = struct {
         defer app.store.mutex.unlock(app.io);
         const now = app.nowNs();
         const budget_window = @max(if (app.cost_budget) |b| b.window_ns else 0, std.time.ns_per_day);
+        app.store.sync(false);
+        defer app.store.sync(true);
         try app.store.begin();
         errdefer app.store.rollback();
         const more = try app.store.prune(now, app.retry_window_ns, now - budget_window);
@@ -2029,6 +2081,22 @@ pub const App = struct {
                 return res;
             }
             return .{ .status = 200, .body = try okEnvelope(arena, trace, plan.data, null), .replayed = true };
+        }
+        if (plan.used and !in_job and plan.idem_key.len > 0 and std.mem.eql(u8, plan.idem_key, key orelse "")) {
+            // The commit sent again with its key: its caller did not get the answer, and
+            // must learn what became of it, or finish it when the server died during an
+            // outside call. As with a live call's retry (contract section 6).
+            app.store.rollback();
+            done = true;
+            if (app.gates(r)) return app.gate(arena, r, plan.input, plan.idem_key, trace, rec);
+            if (try app.store.recall(arena, r.name, plan.idem_key)) |m| if (std.mem.eql(u8, m.input_hash, plan.input_hash))
+                return .{ .status = m.status, .body = try retrace(arena, m.response, trace), .replayed = true };
+            if (plan.externals.len > 0 and !r.job) {
+                const res = try app.execute(arena, r, .live, plan.input, plan.idem_key, trace, null, null, null, rec);
+                rec.input = plan.input;
+                rec.plan_reads = plan.reads;
+                return res;
+            }
         }
         const migrated = plan.expires_ns < 0; // migrate.zig
         if (plan.used or migrated or (!in_job and std.Io.Clock.real.now(app.io).nanoseconds >= plan.expires_ns)) {
@@ -4929,7 +4997,64 @@ test "approvals: the server runs what a shell approved; a passing failure can be
     var a = (try store_mod.loadApproval(&served, arena, second)).?;
     a.status = "running";
     try store_mod.saveApproval(&served, a);
-    try testing.expectEqual(@as(usize, 1), try store_mod.returnRunningApprovals(&served));
+    try testing.expectEqual(@as(usize, 0), try server.settleCutApprovals(testing.allocator)); // its writes were applied
+    try H.has((try server.approval(arena, second)).?, "\"status\":\"approved\"");
+    try served.db.run("DELETE FROM idempotency WHERE idem_key = '2'", .{});
+    try store_mod.saveApproval(&served, a);
+    try testing.expectEqual(@as(usize, 1), try server.settleCutApprovals(testing.allocator));
     try testing.expectEqualStrings("pending", (try store_mod.loadApproval(&served, arena, second)).?.status);
     try H.has((try shell.approvalFailure(arena, second)).?, "died during the call");
+}
+
+test "outside calls: a commit cut short or refused outside can be sent again with its key; the service sees one key" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try Store.open(":memory:");
+    defer store.close();
+    try store.put("invoice", "a", outside_test.unpaid);
+    var svc: outside_test.Service = .{ .fail = true };
+    const app: App = .{ .io = testing.io, .routes = &outside_test.routes, .store = &store, .externals = .{ .ctx = &svc, .call = outside_test.Service.call } };
+    const planned = app.handle(arena, .{ .method = .POST, .path = "/op/pay", .query = "mode=plan", .body = "{\"id\":\"a\"}", .idempotency_key = "1" });
+    const token = (try std.json.parseFromSliceLeaky(std.json.Value, arena, planned.body, .{})).object.get("plan").?.object.get("commit_token").?.string;
+    const commit: Request = .{ .method = .POST, .path = "/op/pay/commit", .body = try std.fmt.allocPrint(arena, "{{\"commit_token\":\"{s}\"}}", .{token}), .idempotency_key = "1" };
+
+    svc.answer.post(testing.io);
+    try testing.expectEqual(@as(u16, 500), app.handle(arena, commit).status);
+    svc.fail = false;
+    svc.answer.post(testing.io);
+    const done = app.handle(arena, commit);
+    try testing.expectEqual(@as(u16, 200), done.status);
+    try testing.expect(!done.replayed);
+    const again = app.handle(arena, commit);
+    try testing.expectEqual(@as(u16, 200), again.status);
+    try testing.expect(again.replayed);
+    try testing.expectEqual(@as(usize, 2), svc.calls.load(.monotonic));
+    var other = commit;
+    other.idempotency_key = "2";
+    try testing.expectEqual(@as(u16, 410), app.handle(arena, other).status);
+}
+
+test "durable writes: on for calls, off for traces and feeds, and an app can turn them off" {
+    var store = try Store.open(":memory:");
+    defer store.close();
+    const level = struct {
+        fn f(s: *Store) !i64 {
+            var st = try s.db.prepare("PRAGMA synchronous");
+            defer st.deinit();
+            _ = try st.step();
+            return st.int(0);
+        }
+    }.f;
+    try testing.expectEqual(@as(i64, 2), try level(&store));
+    const fd: Feed = .{ .io = testing.io, .gpa = testing.allocator, .store = &store };
+    var b = try fd.batch();
+    try testing.expectEqual(@as(i64, 1), try level(&store));
+    b.deinit();
+    try testing.expectEqual(@as(i64, 2), try level(&store));
+    try store.saveTrace("tr_1", "", "{}", "{}");
+    try testing.expectEqual(@as(i64, 2), try level(&store));
+    store.durable = false;
+    store.sync(true);
+    try testing.expectEqual(@as(i64, 1), try level(&store));
 }

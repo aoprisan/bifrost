@@ -65,3 +65,5 @@ jobs:
           sudo apt-get install -y ./hurl_8.1.0_amd64.deb
       - run: just conformance
       - run: just conformance std_io
+      - run: just crash
+      - run: just crash std_io
