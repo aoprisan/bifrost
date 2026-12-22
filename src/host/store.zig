@@ -1111,14 +1111,18 @@ pub const Tx = struct {
     /// The records of `table` that `sel` selects, one page. Read like `list` (committed
     /// records and this call's own writes in live mode, recorded for the trace, not
     /// re-checked at commit). `error.InvalidCursor` when `sel.after` is not a cursor of
-    /// this order.
+    /// this order. The text `sel` points to must live as long as `tx.arena`.
     pub fn select(tx: *Tx, table: []const u8, sel: queries.Select) queries.Error!Rows {
         // One more than asked tells whether there is a next page. It is recorded too, so
         // a replay, which has only recorded records, comes to the same answer.
         var more = sel;
         more.limit = sel.limit +| 1;
+        // The trace is written after the handler returned, so it cannot point into the
+        // caller's list.
+        var asked = sel;
+        asked.where = try tx.arena.dupe(queries.Where, sel.where);
         const rows = try tx.store.select(tx.arena, table, more);
-        try tx.observed.append(tx.arena, .{ .kind = .list, .table = table, .limit = more.limit, .select = sel, .records = try tx.notOwn(table, rows) });
+        try tx.observed.append(tx.arena, .{ .kind = .list, .table = table, .limit = more.limit, .select = asked, .records = try tx.notOwn(table, rows) });
         const page = rows[0..@min(rows.len, sel.limit)];
         const next = if (rows.len > sel.limit and page.len > 0) try queries.Cursor.encode(tx.arena, sel, page[page.len - 1].record, page[page.len - 1].id) else null;
         return .{ .bodies = try bodiesOf(tx.arena, page), .next = next };
@@ -1611,6 +1615,18 @@ test "select: pages match a model, with and without indexes, on disk and in memo
             try testing.expectEqual(want.items.len, at);
         }
     };
+}
+
+test "select: the recorded query does not point into the caller's list" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var store = try Store.open(":memory:");
+    defer store.close();
+    var tx: Tx = .{ .store = &store, .arena = arena_state.allocator(), .mode = .live, .op = "a.b", .id_seed = "k" };
+    var where = [_]queries.Where{.{ .field = "n", .value = "1" }};
+    _ = try tx.select("t", .{ .where = &where, .limit = 1 });
+    where[0] = .{ .field = "other", .value = "2" };
+    try testing.expectEqualStrings("n", tx.observed.items[0].select.?.where[0].field);
 }
 
 test "declared indexes are used, kept in the database, and dropped when no longer declared" {
