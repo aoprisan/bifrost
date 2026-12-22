@@ -39,6 +39,7 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const App, options: Serve
     if (options.retry_window_ns != default_retry_window_ns) a.retry_window_ns = options.retry_window_ns;
     if (options.not_found != .agent) a.not_found = options.not_found;
     for (options.memory_tables) |t| a.store.markMemory(t);
+    for (options.indexes) |t| a.store.declareIndexes(t.table, t.indexes);
     if (options.max_body != (ServeOptions{}).max_body) a.max_body = options.max_body;
     if (a.context_headers.len == 0) a.context_headers = options.context_headers;
     if (options.trusted_proxies.ptr != (ServeOptions{}).trusted_proxies.ptr) a.trusted_proxies = options.trusted_proxies;
@@ -240,6 +241,9 @@ pub const ServeOptions = struct {
     /// Tables kept in memory (`Store.markMemory`): never on disk, empty after a
     /// restart. bifrost apps declare `durability = .memory` on the record type instead.
     memory_tables: []const []const u8 = &.{},
+    /// Indexes of tables (`Store.declareIndexes`), created in the background after the
+    /// start. bifrost apps declare `indexes` on the record type instead.
+    indexes: []const queries.TableIndexes = &.{},
     /// Which calls keep a trace (`TraceMode`); `Route.trace` overrides it per op.
     trace: TraceMode = .all,
     /// How unbound paths are answered (`NotFound`).
@@ -254,6 +258,17 @@ pub const ServeOptions = struct {
 /// The live channel (`ServeOptions.live`, `Tx.notify`).
 pub const live = live_mod;
 const live_mod = @import("live.zig");
+
+/// The answer to a cursor `Tx.select` cannot use: the caller's mistake.
+pub fn invalidCursor() Problem {
+    var p = Problem.framework(400, "invalid_input", "Invalid cursor");
+    p.path = "/cursor";
+    p.detail = "not a next_cursor of this list in this order; leave it out to start from the first page";
+    return p;
+}
+
+/// Queries and indexes (`Tx.select`, `Store.declareIndexes`).
+pub const queries = @import("query.zig");
 
 /// Who may call a route: anyone (`none`, the default), anyone with the caller known
 /// when a credential comes with the call (`optional`), or only callers with a valid
@@ -604,6 +619,7 @@ pub fn runWorker(io: std.Io, gpa: std.mem.Allocator, app: *const App) std.Io.Can
     var next_prune = std.Io.Clock.awake.now(io).nanoseconds;
     while (true) {
         _ = app.runJobs(gpa) catch |err| log.err("running jobs failed: {s}", .{@errorName(err)});
+        if (app.store.index_work.load(.acquire)) app.buildIndexes(gpa) catch |err| log.err("building an index failed, its queries scan: {s}", .{@errorName(err)});
         const now = std.Io.Clock.awake.now(io).nanoseconds;
         if (now >= next_prune) {
             const more = app.prune() catch |err| blk: {
@@ -1337,6 +1353,18 @@ pub const App = struct {
         var out: std.ArrayList([]const u8) = .empty;
         for (try store_mod.listJobs(app.store, arena, active_only, 1000)) |j| try out.append(arena, try jobJson(arena, j));
         return out.items;
+    }
+
+    /// Create the indexes tables declared (`Store.buildIndexes`), one table per lock, so
+    /// requests run in between. The transport's worker calls it (`runWorker`).
+    pub fn buildIndexes(app: *const App, gpa: std.mem.Allocator) !void {
+        while (true) {
+            var state: std.heap.ArenaAllocator = .init(gpa);
+            defer state.deinit();
+            app.store.mutex.lockUncancelable(app.io);
+            defer app.store.mutex.unlock(app.io);
+            if (!try app.store.buildIndexes(state.allocator())) return;
+        }
     }
 
     /// Forget a batch of the calls that ended before `retry_window_ns`, and expired plans

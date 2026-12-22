@@ -8,6 +8,7 @@
 const std = @import("std");
 const sqlite = @import("sqlite.zig");
 const root = @import("root.zig");
+const queries = @import("query.zig");
 const live_mod = @import("live.zig");
 
 pub const Error = error{ StoreFailed, OutOfMemory };
@@ -118,7 +119,14 @@ pub const Store = struct {
     /// must not write the disk's counter. Starts far above the disk counter at open.
     mem_version: i64 = 0,
 
+    /// Indexes tables declare (`declareIndexes`), and whether `buildIndexes` has work.
+    indexed: [max_indexed_tables]TableIndexes = undefined,
+    indexed_len: usize = 0,
+    index_work: std.atomic.Value(bool) = .init(false),
+
     pub const max_memory_tables = 32;
+    pub const max_indexed_tables = 128;
+    const TableIndexes = struct { table: []const u8, indexes: []const queries.Index, built: bool = false };
 
     /// Open or create the database at `path` (`":memory:"` for tests) and its tables.
     pub fn open(path: [:0]const u8) Error!Store {
@@ -155,6 +163,94 @@ pub const Store = struct {
         }
         s.memory[s.memory_len] = table;
         s.memory_len += 1;
+    }
+
+    /// Say which indexes `table` has (all of them: others it had are dropped). `table`
+    /// and `indexes` must outlive the store. `buildIndexes` creates them; until then
+    /// queries scan. Only the first declaration of a table counts, so declaring again
+    /// is cheap. Call it with the store lock held.
+    pub fn declareIndexes(s: *Store, table: []const u8, indexes: []const queries.Index) void {
+        for (s.indexed[0..s.indexed_len]) |t| if (std.mem.eql(u8, t.table, table)) return;
+        if (s.indexed_len == max_indexed_tables) return;
+        for (indexes) |ix| for (ix) |f| if (!queries.validName(f) or !queries.validName(table)) {
+            std.log.scoped(.bifrost).err("table \"{s}\" cannot be indexed by \"{s}\": a name with quotes, backslashes or control characters", .{ table, f });
+            return;
+        };
+        s.indexed[s.indexed_len] = .{ .table = table, .indexes = indexes };
+        s.indexed_len += 1;
+        s.index_work.store(true, .release);
+    }
+
+    /// Create the declared indexes of one table that lacks them, and drop indexes the
+    /// table no longer declares. Returns whether there may be more tables to do. On a
+    /// big table this takes seconds, once: indexes are kept in the database. The
+    /// transports' worker calls it; call it with the store lock held and no transaction.
+    pub fn buildIndexes(s: *Store, arena: std.mem.Allocator) Error!bool {
+        for (s.indexed[0..s.indexed_len]) |*t| if (!t.built) {
+            // Marked first: one that fails is not tried again, and its queries scan.
+            t.built = true;
+            errdefer t.indexes = &.{};
+            const schema_name: []const u8 = if (s.isMemory(t.table)) "mem" else "main";
+            try s.begin();
+            errdefer s.rollback();
+            for (t.indexes) |ix| s.db.exec(try queries.createIndex(arena, schema_name, t.table, ix)) catch return error.StoreFailed;
+            for (try s.indexNames(arena, schema_name, t.table)) |name| {
+                const wanted = for (t.indexes) |ix| {
+                    if (std.mem.eql(u8, name, try queries.indexName(arena, t.table, ix))) break true;
+                } else false;
+                if (!wanted) s.db.exec(try std.fmt.allocPrintSentinel(arena, "DROP INDEX {s}.\"{s}\"", .{ schema_name, name }, 0)) catch return error.StoreFailed;
+            }
+            try s.commit();
+            return true;
+        };
+        s.index_work.store(false, .release);
+        return false;
+    }
+
+    fn indexNames(s: *Store, arena: std.mem.Allocator, schema_name: []const u8, table: []const u8) Error![]const []const u8 {
+        const prefix = try queries.indexPrefix(arena, table);
+        var st = s.db.prepare(try std.fmt.allocPrint(arena, "SELECT name FROM {s}.sqlite_master WHERE type = 'index' AND substr(name, 1, length(?1)) = ?1", .{schema_name})) catch return error.StoreFailed;
+        defer st.deinit();
+        st.bindAll(.{prefix}) catch return error.StoreFailed;
+        var out: std.ArrayList([]const u8) = .empty;
+        while (st.step() catch return error.StoreFailed) try out.append(arena, (try st.text(arena, 0)).?);
+        return out.items;
+    }
+
+    /// The index `sel` runs on, by name; null for a scan by id.
+    fn indexFor(s: *const Store, arena: std.mem.Allocator, table: []const u8, sel: queries.Select) Error!?[]const u8 {
+        for (s.indexed[0..s.indexed_len]) |t| if (t.built and std.mem.eql(u8, t.table, table)) {
+            const i = queries.chooseIndex(t.indexes, sel) orelse return null;
+            return try queries.indexName(arena, table, t.indexes[i]);
+        };
+        return null;
+    }
+
+    /// The records `sel` selects after its cursor, at most `sel.limit`.
+    fn select(s: *Store, arena: std.mem.Allocator, table: []const u8, sel: queries.Select) queries.Error![]const Listed {
+        const cursor: ?queries.Cursor = if (sel.after) |a| try queries.Cursor.decode(arena, sel, a) else null;
+        const index = try s.indexFor(arena, table, sel);
+        var out: std.ArrayList(Listed) = .empty;
+        for (queries.parts(sel, cursor)) |part| {
+            if (out.items.len >= sel.limit) break;
+            const from = if (s.isMemory(table)) "mem.records" else "records";
+            var q = try queries.statement(arena, from, table, index, sel, part, cursor);
+            var st = s.db.prepare(q.sql) catch blk: {
+                if (index == null) return error.StoreFailed;
+                // Another process on this database may have dropped the index.
+                q = try queries.statement(arena, from, table, null, sel, part, cursor);
+                break :blk s.db.prepare(q.sql) catch return error.StoreFailed;
+            };
+            defer st.deinit();
+            for (q.args, 1..) |a, i| st.bind(i, a) catch return error.StoreFailed;
+            st.bind(q.args.len + 1, sel.limit - out.items.len) catch return error.StoreFailed;
+            while (st.step() catch return error.StoreFailed) try out.append(arena, .{
+                .id = (try st.text(arena, 0)) orelse "",
+                .version = st.int(1),
+                .record = (try st.text(arena, 2)) orelse "",
+            });
+        }
+        return out.items;
     }
 
     /// Whether `table` is kept in memory (`markMemory`).
@@ -216,20 +312,6 @@ pub const Store = struct {
         st.bindAll(.{ table, id }) catch return error.StoreFailed;
         if (!(st.step() catch return error.StoreFailed)) return null;
         return .{ .version = st.int(0), .body = (try st.text(arena, 1)) orelse "" };
-    }
-
-    fn find(s: *Store, arena: std.mem.Allocator, table: []const u8, field: []const u8, value_json: []const u8, limit: usize) Error![]const Listed {
-        var st = s.db.prepare(s.sqlOf(table, "SELECT id, version, body FROM records WHERE tbl = ?1 AND json_extract(body, ?2) IS json_extract(?3, '$') ORDER BY id LIMIT ?4")) catch return error.StoreFailed;
-        defer st.deinit();
-        const path = try std.fmt.allocPrint(arena, "$.\"{s}\"", .{field});
-        st.bindAll(.{ table, path, value_json, limit }) catch return error.StoreFailed;
-        var out: std.ArrayList(Listed) = .empty;
-        while (st.step() catch return error.StoreFailed) try out.append(arena, .{
-            .id = (try st.text(arena, 0)) orelse "",
-            .version = st.int(1),
-            .record = (try st.text(arena, 2)) orelse "",
-        });
-        return out.items;
     }
 
     fn list(s: *Store, arena: std.mem.Allocator, table: []const u8, after: ?[]const u8, limit: usize) Error![]const Listed {
@@ -826,6 +908,8 @@ pub const Observed = struct {
     after: ?[]const u8 = null,
     /// For `list` by `Tx.find`: the member and its value (JSON) the records matched.
     where: ?struct { field: []const u8, value: []const u8 } = null,
+    /// For `list` by `Tx.select`: what was asked.
+    select: ?queries.Select = null,
     records: ?[]const Listed = null,
 
     /// Absent members are omitted; `record` is embedded as JSON (null when the record
@@ -859,6 +943,32 @@ pub const Observed = struct {
                     try jw.write(w.field);
                     try jw.objectField("value");
                     try writeRaw(jw, w.value);
+                    try jw.endObject();
+                }
+                if (o.select) |sel| {
+                    try jw.objectField("select");
+                    try jw.beginObject();
+                    try jw.objectField("where");
+                    try jw.beginArray();
+                    for (sel.where) |c| {
+                        try jw.beginObject();
+                        try jw.objectField("field");
+                        try jw.write(c.field);
+                        try jw.objectField("compare");
+                        try jw.write(@tagName(c.compare));
+                        try jw.objectField("value");
+                        try writeRaw(jw, c.value);
+                        try jw.endObject();
+                    }
+                    try jw.endArray();
+                    try jw.objectField("order_by");
+                    try jw.write(sel.order_by orelse "id");
+                    try jw.objectField("desc");
+                    try jw.write(sel.desc);
+                    if (sel.after) |a| {
+                        try jw.objectField("after");
+                        try jw.write(a);
+                    }
                     try jw.endObject();
                 }
                 try jw.objectField("records");
@@ -978,30 +1088,57 @@ pub const Tx = struct {
     /// `list` starting after id `after` (exclusive): the next page of a cursor walk.
     pub fn listAfter(tx: *Tx, table: []const u8, after: ?[]const u8, limit: usize) Error![]const []const u8 {
         const rows = try tx.store.list(tx.arena, table, after, limit);
-        const bodies = try tx.arena.alloc([]const u8, rows.len);
-        // Records this call wrote itself (live mode) are its own doing, not input:
-        // replay recreates them, so the trace leaves them out.
-        var seen: std.ArrayList(Listed) = .empty;
-        for (rows, bodies) |r, *b| {
-            b.* = r.record;
-            if (tx.pending(table, r.id) == null) try seen.append(tx.arena, r);
-        }
-        try tx.observed.append(tx.arena, .{ .kind = .list, .table = table, .limit = limit, .after = after, .records = seen.items });
-        return bodies;
+        try tx.observed.append(tx.arena, .{ .kind = .list, .table = table, .limit = limit, .after = after, .records = try tx.notOwn(table, rows) });
+        return bodiesOf(tx.arena, rows);
     }
 
     /// Up to `limit` record bodies of `table` whose top-level member `field` equals
     /// `value_json` (a JSON value: `"\"RO\""`, `3`, `true`), ordered by id. Read like
     /// `list` (committed records, recorded for the trace).
     pub fn find(tx: *Tx, table: []const u8, field: []const u8, value_json: []const u8, limit: usize) Error![]const []const u8 {
-        const rows = try tx.store.find(tx.arena, table, field, value_json, limit);
-        const bodies = try tx.arena.alloc([]const u8, rows.len);
+        const rows = tx.store.select(tx.arena, table, .{ .where = &.{.{ .field = field, .value = value_json }}, .limit = limit }) catch |err| switch (err) {
+            error.InvalidCursor => unreachable, // no cursor
+            else => |e| return e,
+        };
+        try tx.observed.append(tx.arena, .{ .kind = .list, .table = table, .limit = limit, .where = .{ .field = field, .value = value_json }, .records = try tx.notOwn(table, rows) });
+        return bodiesOf(tx.arena, rows);
+    }
+
+    /// One page of `select`: record bodies, and the cursor of the next page or null when
+    /// this is the last.
+    pub const Rows = struct { bodies: []const []const u8, next: ?[]const u8 };
+
+    /// The records of `table` that `sel` selects, one page. Read like `list` (committed
+    /// records and this call's own writes in live mode, recorded for the trace, not
+    /// re-checked at commit). `error.InvalidCursor` when `sel.after` is not a cursor of
+    /// this order. The text `sel` points to must live as long as `tx.arena`.
+    pub fn select(tx: *Tx, table: []const u8, sel: queries.Select) queries.Error!Rows {
+        // One more than asked tells whether there is a next page. It is recorded too, so
+        // a replay, which has only recorded records, comes to the same answer.
+        var more = sel;
+        more.limit = sel.limit +| 1;
+        // The trace is written after the handler returned, so it cannot point into the
+        // caller's list.
+        var asked = sel;
+        asked.where = try tx.arena.dupe(queries.Where, sel.where);
+        const rows = try tx.store.select(tx.arena, table, more);
+        try tx.observed.append(tx.arena, .{ .kind = .list, .table = table, .limit = more.limit, .select = asked, .records = try tx.notOwn(table, rows) });
+        const page = rows[0..@min(rows.len, sel.limit)];
+        const next = if (rows.len > sel.limit and page.len > 0) try queries.Cursor.encode(tx.arena, sel, page[page.len - 1].record, page[page.len - 1].id) else null;
+        return .{ .bodies = try bodiesOf(tx.arena, page), .next = next };
+    }
+
+    /// `rows` without the records this call wrote itself (live mode): they are its own
+    /// doing, not input, and replay recreates them, so the trace leaves them out.
+    fn notOwn(tx: *Tx, table: []const u8, rows: []const Listed) Error![]const Listed {
         var seen: std.ArrayList(Listed) = .empty;
-        for (rows, bodies) |r, *b| {
-            b.* = r.record;
-            if (tx.pending(table, r.id) == null) try seen.append(tx.arena, r);
-        }
-        try tx.observed.append(tx.arena, .{ .kind = .list, .table = table, .limit = limit, .where = .{ .field = field, .value = value_json }, .records = seen.items });
+        for (rows) |r| if (tx.pending(table, r.id) == null) try seen.append(tx.arena, r);
+        return seen.items;
+    }
+
+    fn bodiesOf(arena: std.mem.Allocator, rows: []const Listed) Error![]const []const u8 {
+        const bodies = try arena.alloc([]const u8, rows.len);
+        for (rows, bodies) |r, *b| b.* = r.record;
         return bodies;
     }
 
@@ -1397,4 +1534,157 @@ test "afterCrash: committed records stay; an open transaction, memory tables and
     try std.testing.expectEqual(@as(usize, 1), try s.recordCount());
     try s.begin();
     try s.commit();
+}
+
+test "select: pages match a model, with and without indexes, on disk and in memory" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Rec = struct { id: []const u8, n: ?i64, state: []const u8 };
+    const n_records = 120;
+    const Model = struct {
+        fn less(sel: queries.Select, a: Rec, b: Rec) bool {
+            if (sel.order_by != null) {
+                const x = a.n orelse std.math.minInt(i64);
+                const y = b.n orelse std.math.minInt(i64);
+                if (x != y) return (x < y) != sel.desc;
+            }
+            return std.mem.lessThan(u8, a.id, b.id) != sel.desc;
+        }
+    };
+    for ([_]bool{ false, true }) |memory| for ([_][]const queries.Index{
+        &.{},
+        &.{ &.{"state"}, &.{"n"} },
+        &.{&.{ "state", "n" }},
+    }) |indexes| {
+        var prng = std.Random.DefaultPrng.init(7);
+        const rnd = prng.random();
+        var store = try Store.open(":memory:");
+        defer store.close();
+        if (memory) store.markMemory("t");
+        store.declareIndexes("t", indexes);
+        var tx: Tx = .{ .store = &store, .arena = arena, .mode = .live, .op = "a.b", .id_seed = "k" };
+        var recs: [n_records]Rec = undefined;
+        for (&recs, 0..) |*rec, i| {
+            // Few distinct values, so order ties and page ends inside a tie are common.
+            const n: ?i64 = if (rnd.uintLessThan(u8, 4) == 0) null else rnd.intRangeAtMost(i64, -3, 3);
+            rec.* = .{ .id = try std.fmt.allocPrint(arena, "r{x:0>3}", .{(i * 37) % 4096}), .n = n, .state = if (rnd.boolean()) "open" else "it's" };
+            // A null member is either written or absent.
+            const body = if (n == null and rnd.boolean())
+                try std.fmt.allocPrint(arena, "{{\"state\":\"{s}\"}}", .{rec.state})
+            else
+                try std.json.Stringify.valueAlloc(arena, .{ .n = n, .state = rec.state }, .{});
+            try store.put("t", rec.id, body);
+            // Another table's records never show.
+            try store.put("u", rec.id, body);
+            if (i == n_records / 2) while (try store.buildIndexes(arena)) {};
+        }
+        for (0..60) |_| {
+            var where: std.ArrayList(queries.Where) = .empty;
+            const state: ?[]const u8 = if (rnd.boolean()) (if (rnd.boolean()) "open" else "it's") else null;
+            if (state) |v| try where.append(arena, .{ .field = "state", .value = try std.json.Stringify.valueAlloc(arena, v, .{}) });
+            const min: ?i64 = if (rnd.uintLessThan(u8, 3) == 0) rnd.intRangeAtMost(i64, -3, 3) else null;
+            if (min) |v| try where.append(arena, .{ .field = "n", .compare = .gte, .value = try std.fmt.allocPrint(arena, "{d}", .{v}) });
+            const only_null = min == null and rnd.uintLessThan(u8, 5) == 0;
+            if (only_null) try where.append(arena, .{ .field = "n", .value = "null" });
+            var sel: queries.Select = .{
+                .where = where.items,
+                .order_by = if (rnd.uintLessThan(u8, 4) == 0) null else "n",
+                .desc = rnd.boolean(),
+                .limit = rnd.intRangeAtMost(usize, 1, 25),
+            };
+            var want: std.ArrayList(Rec) = .empty;
+            for (recs) |rec| {
+                if (state) |v| if (!std.mem.eql(u8, v, rec.state)) continue;
+                if (min) |v| if (rec.n == null or rec.n.? < v) continue;
+                if (only_null and rec.n != null) continue;
+                try want.append(arena, rec);
+            }
+            std.mem.sort(Rec, want.items, sel, Model.less);
+            var at: usize = 0;
+            while (true) {
+                const page = try tx.select("t", sel);
+                const seen = tx.observed.items[tx.observed.items.len - 1].records.?;
+                for (seen[0..page.bodies.len]) |l| {
+                    try testing.expectEqualStrings(want.items[at].id, l.id);
+                    at += 1;
+                }
+                try testing.expect(page.bodies.len <= sel.limit);
+                sel.after = page.next orelse break;
+            }
+            try testing.expectEqual(want.items.len, at);
+        }
+    };
+}
+
+test "select: the recorded query does not point into the caller's list" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var store = try Store.open(":memory:");
+    defer store.close();
+    var tx: Tx = .{ .store = &store, .arena = arena_state.allocator(), .mode = .live, .op = "a.b", .id_seed = "k" };
+    var where = [_]queries.Where{.{ .field = "n", .value = "1" }};
+    _ = try tx.select("t", .{ .where = &where, .limit = 1 });
+    where[0] = .{ .field = "other", .value = "2" };
+    try testing.expectEqualStrings("n", tx.observed.items[0].select.?.where[0].field);
+}
+
+test "declared indexes are used, kept in the database, and dropped when no longer declared" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try Store.open(":memory:");
+    defer store.close();
+    const plan = struct {
+        fn f(s: *Store, a: std.mem.Allocator, sel: queries.Select) ![]const u8 {
+            const cursor: ?queries.Cursor = if (sel.after) |t| try queries.Cursor.decode(a, sel, t) else null;
+            const q = try queries.statement(a, "records", "t", try s.indexFor(a, "t", sel), sel, queries.parts(sel, cursor)[0], cursor);
+            var st = try s.db.prepare(try std.mem.concat(a, u8, &.{ "EXPLAIN QUERY PLAN ", q.sql }));
+            defer st.deinit();
+            var out: std.ArrayList(u8) = .empty;
+            while (try st.step()) try out.print(a, "{s}\n", .{(try st.text(a, 3)).?});
+            return out.items;
+        }
+    }.f;
+    const open: queries.Where = .{ .field = "state", .value = "\"open\"" };
+    const newest: queries.Select = .{ .where = &.{open}, .order_by = "at", .desc = true, .limit = 5 };
+    try testing.expect(std.mem.indexOf(u8, try plan(&store, arena, newest), "TEMP B-TREE") != null);
+
+    store.declareIndexes("t", &.{ &.{ "state", "at" }, &.{"at"} });
+    try testing.expect(store.index_work.load(.acquire));
+    while (try store.buildIndexes(arena)) {}
+    try testing.expect(!store.index_work.load(.acquire));
+    var next = newest;
+    next.after = try queries.Cursor.encode(arena, newest, "{\"at\":5}", "x");
+    const by_at: queries.Select = .{ .order_by = "at", .limit = 5 };
+    const since: queries.Select = .{ .where = &.{.{ .field = "at", .compare = .gt, .value = "3" }}, .order_by = "at", .limit = 5 };
+    for ([_]struct { queries.Select, []const u8 }{
+        .{ newest, "USING INDEX ix:t:state,at (<expr>=?)" },
+        .{ next, "USING INDEX ix:t:state,at (<expr>=? AND <expr><?)" },
+        .{ by_at, "USING INDEX ix:t:at" },
+        .{ since, "USING INDEX ix:t:at (<expr>>?)" },
+    }) |c| {
+        const got = try plan(&store, arena, c[0]);
+        if (std.mem.indexOf(u8, got, c[1]) == null) std.debug.print("want {s}, got {s}\n", .{ c[1], got });
+        try testing.expect(std.mem.indexOf(u8, got, c[1]) != null);
+        try testing.expect(std.mem.indexOf(u8, got, "TEMP B-TREE") == null);
+    }
+    try testing.expectEqual(@as(usize, 2), (try store.indexNames(arena, "main", "t")).len);
+
+    // The next version of the app declares other indexes for the table.
+    store.indexed_len = 0;
+    store.declareIndexes("t", &.{&.{"at"}});
+    while (try store.buildIndexes(arena)) {}
+    const left = try store.indexNames(arena, "main", "t");
+    try testing.expectEqual(@as(usize, 1), left.len);
+    try testing.expectEqualStrings("ix:t:at", left[0]);
+
+    // An index another process dropped: the query still answers.
+    try store.db.exec("DROP INDEX \"ix:t:at\"");
+    try store.put("t", "a", "{\"at\":1}");
+    try testing.expectEqual(@as(usize, 1), (try store.select(arena, "t", by_at)).len);
+
+    // Names that cannot be quoted are refused, not run.
+    try testing.expectError(error.StoreFailed, store.select(arena, "t", .{ .order_by = "a\"b", .limit = 1 }));
+    try testing.expectError(error.StoreFailed, store.select(arena, "t' OR 1 --", .{ .limit = 1 }));
 }

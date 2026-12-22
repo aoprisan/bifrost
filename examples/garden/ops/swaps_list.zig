@@ -17,10 +17,8 @@ pub const Op = bf.op(.{
 pub fn handle(ctx: *bf.Ctx, in: Op.Input) Op.Result {
     const country = (try m.cleanCountry(ctx.arena, in.country)) orelse return .{ .swaps = &.{} };
     const limit: usize = @intCast(std.math.clamp(in.limit orelse 100, 1, 200));
-    var out: std.ArrayList(m.SwapOut) = .empty;
-    for (try ctx.find(m.Swap, "country", country, 1_000_000)) |w| {
-        if (out.items.len == limit) break;
-        if (std.mem.eql(u8, w.state, "open")) try out.append(ctx.arena, try m.swapOut(ctx, w));
-    }
-    return .{ .swaps = out.items };
+    const page = try ctx.query(m.Swap, .{ .where = .{ .country = country, .state = "open" }, .order_by = .at, .limit = limit });
+    const out = try ctx.arena.alloc(m.SwapOut, page.items.len);
+    for (page.items, out) |w, *o| o.* = try m.swapOut(ctx, w);
+    return .{ .swaps = out };
 }

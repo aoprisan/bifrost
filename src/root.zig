@@ -35,7 +35,7 @@ pub const Idempotency = enum { none, key_required };
 
 /// Errors any handler may return in addition to its declared domain errors.
 /// `EffectNotDeclared`: the handler wrote without declaring `.write` (a bug; 500).
-pub const FrameworkError = error{ OutOfMemory, StoreFailed, ExternalFailed, EffectNotDeclared };
+pub const FrameworkError = error{ OutOfMemory, StoreFailed, ExternalFailed, EffectNotDeclared, InvalidCursor };
 
 /// Declare an operation. `spec` fields:
 /// - `name`: dotted lowercase, e.g. `invoice.create` (rule op-name).
@@ -514,14 +514,92 @@ pub const Ctx = struct {
     }
 
     /// Records of `T` whose top-level member `field` equals `value` (any JSON value),
-    /// at most `limit`, oldest first. Read like `list`: a commit of a plan fails
-    /// `plan_stale` if the result changes.
+    /// at most `limit`, ordered by id. Read like `list`, so not re-checked at commit.
+    /// Fast when `T` declares an index that starts with `field` (see `query`).
     pub fn find(ctx: *Ctx, comptime T: type, comptime field: []const u8, value: anytype, limit: usize) FrameworkError![]T {
         comptime if (!@hasField(T, field)) @compileError("bifrost: find on " ++ @typeName(T) ++ " by \"" ++ field ++ "\", which is not a field of it");
         const bodies = try ctx.tx.find(tableIn(ctx.tx.store, T), field, try std.json.Stringify.valueAlloc(ctx.arena, value, .{}), limit);
         const out = try ctx.arena.alloc(T, bodies.len);
         for (bodies, out) |b, *o| o.* = try decodeRecord(T, ctx.arena, b);
         return out;
+    }
+
+    /// One page of the records of `T` that match, in order:
+    ///
+    /// ```
+    /// const page = try ctx.query(Order, .{
+    ///     .where = .{ .customer = in.customer, .state = .open, .total = .{ .gte = 100 } },
+    ///     .order_by = .created_ns,
+    ///     .desc = true,
+    ///     .after = in.cursor,
+    ///     .limit = in.limit,
+    /// });
+    /// return .{ .items = page.items, .next_cursor = page.next };
+    /// ```
+    ///
+    /// - `where` (optional): every member must equal its value (null matches a null or
+    ///   absent member), or lie in a range (`gt`, `gte`, `lt`, `lte`), or be a
+    ///   `bf.given(optional)`, which filters only when there is a value.
+    /// - `order_by` (optional): a member, then id; by id without it. Null members come
+    ///   first, or last with `.desc = true`.
+    /// - `after` (optional): `Page.next` of the page before. One that does not fit
+    ///   answers 400 `invalid_input` at `/cursor`.
+    /// - `limit`: records in a page.
+    ///
+    /// Without an index the whole table is read. Declare the ones an app's queries need
+    /// on the record type: the members compared for equality, then the one ordered by:
+    /// `pub const indexes = .{ .{ .customer, .state, .created_ns }, .{.email} };`. The
+    /// server builds them the first time the type is used, and drops those no longer
+    /// declared. Read like `list`: not re-checked at commit.
+    pub fn query(ctx: *Ctx, comptime T: type, options: anytype) FrameworkError!Page(T) {
+        const O = @TypeOf(options);
+        comptime {
+            for (std.meta.fieldNames(O)) |n| {
+                const known = for ([_][]const u8{ "where", "order_by", "desc", "after", "limit" }) |k| {
+                    if (std.mem.eql(u8, n, k)) break true;
+                } else false;
+                if (!known) @compileError("bifrost: ctx.query has no option \"" ++ n ++ "\"; it takes where, order_by, desc, after and limit (rule query-option)");
+            }
+            if (!@hasField(O, "limit")) @compileError("bifrost: ctx.query needs a limit (rule query-option)");
+        }
+        var where: std.ArrayList(host.queries.Where) = .empty;
+        if (@hasField(O, "where")) inline for (comptime std.meta.fieldNames(@TypeOf(options.where))) |f| {
+            comptime checkMember(T, f, "a query by");
+            const F = @FieldType(T, f);
+            const v = @field(options.where, f);
+            const V = @TypeOf(v);
+            if (comptime @typeInfo(V) != .@"struct") {
+                try where.append(ctx.arena, .{ .field = f, .value = try jsonOf(F, ctx.arena, v) });
+            } else if (comptime @hasField(V, "given")) {
+                if (v.given) |x| try where.append(ctx.arena, .{ .field = f, .value = try jsonOf(F, ctx.arena, x) });
+            } else inline for (comptime std.meta.fieldNames(V)) |cmp| {
+                const compare = comptime std.meta.stringToEnum(host.queries.Compare, cmp) orelse
+                    @compileError("bifrost: a range on \"" ++ f ++ "\" has \"" ++ cmp ++ "\"; use gt, gte, lt or lte (rule query-option)");
+                try where.append(ctx.arena, .{ .field = f, .compare = compare, .value = try jsonOf(F, ctx.arena, @field(v, cmp)) });
+            }
+        };
+        const order: ?[]const u8 = comptime if (!@hasField(O, "order_by")) null else blk: {
+            if (@TypeOf(options.order_by) != @TypeOf(.enum_literal)) @compileError("bifrost: order_by names a field, e.g. .created_ns (rule query-option)");
+            const name = @tagName(options.order_by);
+            if (std.mem.eql(u8, name, "id")) break :blk null;
+            checkMember(T, name, "a query ordered by");
+            break :blk name;
+        };
+        const rows = try ctx.tx.select(tableIn(ctx.tx.store, T), .{
+            .where = where.items,
+            .order_by = order,
+            .desc = if (@hasField(O, "desc")) options.desc else false,
+            .after = if (@hasField(O, "after")) options.after else null,
+            .limit = options.limit,
+        });
+        const items = try ctx.arena.alloc(T, rows.bodies.len);
+        for (rows.bodies, items) |b, *o| o.* = try decodeRecord(T, ctx.arena, b);
+        return .{ .items = items, .next = rows.next };
+    }
+
+    fn jsonOf(comptime F: type, arena: std.mem.Allocator, value: anytype) error{OutOfMemory}![]const u8 {
+        const v: F = value;
+        return std.json.Stringify.valueAlloc(arena, v, .{});
     }
 
     /// Insert `value` under an id the handler chooses (a client-chosen id, a natural
@@ -631,6 +709,7 @@ pub const Ctx = struct {
 fn tableIn(store: *host.Store, comptime T: type) []const u8 {
     const t = comptime tableOf(T);
     if (comptime isMemory(T)) store.markMemory(t);
+    store.declareIndexes(t, comptime indexesOf(T));
     return t;
 }
 
@@ -662,6 +741,60 @@ fn prefixOf(comptime T: type) []const u8 {
         if (@hasDecl(T, "id_prefix")) return T.id_prefix;
         const t = tableOf(T);
         return t[0..@min(3, t.len)];
+    }
+}
+
+/// One page of `Ctx.query`.
+pub fn Page(comptime T: type) type {
+    return struct {
+        items: []T,
+        /// Pass as `.after` for the next page; null on the last. Return it as the op's
+        /// `next_cursor`. Opaque, but not secret: it holds the last record's id and the
+        /// member the query orders by.
+        next: ?[]const u8,
+    };
+}
+
+/// A condition for `Ctx.query` that holds only when `value` is not null: an optional
+/// filter. `.where = .{ .customer_id = bf.given(in.customer_id) }`.
+pub fn given(value: anytype) Given(@TypeOf(value)) {
+    return .{ .given = value };
+}
+
+pub fn Given(comptime T: type) type {
+    if (@typeInfo(T) != .optional) @compileError("bifrost: bf.given takes an optional, not " ++ @typeName(T));
+    return struct { given: T };
+}
+
+/// Whether records can be compared and ordered by a member of type `F`.
+fn isScalar(comptime F: type) bool {
+    return switch (@typeInfo(F)) {
+        .int, .float, .bool, .@"enum" => true,
+        .optional => |o| isScalar(o.child),
+        else => F == []const u8,
+    };
+}
+
+fn checkMember(comptime T: type, comptime field: []const u8, comptime what: []const u8) void {
+    if (!@hasField(T, field)) @compileError("bifrost: " ++ what ++ " \"" ++ field ++ "\", which is not a field of " ++ @typeName(T) ++ " (rule query-unknown-field)");
+    if (!isScalar(@FieldType(T, field))) @compileError("bifrost: " ++ what ++ " \"" ++ field ++ "\" of " ++ @typeName(T) ++ ", which is not a string, number, boolean or enum (rule query-field-type)");
+}
+
+/// `T.indexes` as the store takes them.
+fn indexesOf(comptime T: type) []const host.queries.Index {
+    comptime {
+        if (!@hasDecl(T, "indexes")) return &.{};
+        var out: []const host.queries.Index = &.{};
+        for (T.indexes) |ix| {
+            var names: host.queries.Index = &.{};
+            for (ix) |f| {
+                checkMember(T, @tagName(f), "an index on");
+                names = names ++ .{@tagName(f)};
+            }
+            if (names.len == 0) @compileError("bifrost: " ++ @typeName(T) ++ " declares an index of no fields (rule query-unknown-field)");
+            out = out ++ .{names};
+        }
+        return out;
     }
 }
 
@@ -1408,12 +1541,14 @@ fn problemFor(comptime O: type, err: (O.Errors || FrameworkError)) host.Problem 
         error.OutOfMemory => internal("Out of memory", true),
         error.StoreFailed => internal("Store failed", true),
         error.ExternalFailed => internal("External call failed", true),
+        error.InvalidCursor => host.invalidCursor(),
         error.EffectNotDeclared => internal("Handler wrote without declaring .write", false),
     };
     return switch (err) {
         error.OutOfMemory => internal("Out of memory", true),
         error.StoreFailed => internal("Store failed", true),
         error.ExternalFailed => internal("External call failed", true),
+        error.InvalidCursor => host.invalidCursor(),
         error.EffectNotDeclared => internal("Handler wrote without declaring .write", false),
         inline else => |e| comptime blk: {
             const name = @errorName(e);
@@ -2454,6 +2589,89 @@ const accounts = struct {
     }
     const ops = .{ .{ Register, register }, .{ Me, me }, .{ Save, save } };
 };
+
+const query_test = struct {
+    const State = enum { open, done };
+    const Todo = struct {
+        pub const table = "task";
+        pub const indexes = .{ .{ .owner, .state, .due }, .{.due} };
+        id: []const u8 = "",
+        owner: []const u8,
+        state: State = .open,
+        due: ?i64 = null,
+    };
+    const Add = op(.{
+        .name = "task.add",
+        .doc = "Add a task.",
+        .effects = &.{.write},
+        .idempotency = .key_required,
+        .Input = struct { owner: []const u8, state: State = .open, due: ?i64 = null },
+        .Output = struct { task_id: []const u8 },
+        .Errors = error{},
+    });
+    fn add(ctx: *Ctx, in: Add.Input) Add.Result {
+        return .{ .task_id = try ctx.insert(Todo, .{ .owner = in.owner, .state = in.state, .due = in.due }) };
+    }
+    const List = op(.{
+        .name = "task.list",
+        .doc = "List tasks, the latest due first.",
+        .effects = &.{.read},
+        .Input = struct { owner: ?[]const u8 = null, before: ?i64 = null, cursor: ?[]const u8 = null, limit: u32 = 2 },
+        .Output = struct { due: []const ?i64, next_cursor: ?[]const u8 },
+        .Errors = error{},
+    });
+    fn list(ctx: *Ctx, in: List.Input) List.Result {
+        const page = if (in.before) |t|
+            try ctx.query(Todo, .{ .where = .{ .owner = given(in.owner), .due = .{ .gte = 1, .lt = t } }, .order_by = .due, .limit = in.limit })
+        else
+            try ctx.query(Todo, .{ .where = .{ .owner = given(in.owner), .state = .open }, .order_by = .due, .desc = true, .after = in.cursor, .limit = in.limit });
+        const due = try ctx.arena.alloc(?i64, page.items.len);
+        for (page.items, due) |t, *d| d.* = t.due;
+        return .{ .due = due, .next_cursor = page.next };
+    }
+    const ops = .{ .{ Add, add }, .{ List, list } };
+};
+
+test "query: filters, order, cursors, optional filters, replay" {
+    var h = try testing.Harness(query_test.ops).init(std.testing.allocator);
+    defer h.deinit();
+    for ([_]struct { []const u8, query_test.State, ?i64 }{
+        .{ "ann", .open, 5 }, .{ "ann", .open, 9 }, .{ "ann", .open, null }, .{ "ann", .done, 7 },
+        .{ "bob", .open, 6 }, .{ "ann", .open, 5 },
+    }, 0..) |t, i| {
+        const key = try std.fmt.allocPrint(h.arena(), "k{d}", .{i});
+        try expectEqual(@as(u16, 200), (try h.call("task.add", .{ .owner = t[0], .state = t[1], .due = t[2] }, .{ .key = key })).status);
+    }
+    const dues = struct {
+        fn f(r: anytype, want: []const ?i64) !void {
+            const got = r.envelope.get("data").?.object.get("due").?.array.items;
+            try expectEqual(want.len, got.len);
+            for (want, got) |w, g| try expectEqual(w, if (g == .null) null else g.integer);
+        }
+    }.f;
+    // The answers are the same before and after the indexes are built.
+    for (0..2) |_| {
+        const first = try h.call("task.list", .{ .owner = "ann" }, .{});
+        try dues(first, &.{ 9, 5 });
+        const cursor = first.envelope.get("next_cursor").?.string;
+        const second = try h.call("task.list", .{ .owner = "ann", .cursor = cursor }, .{});
+        try dues(second, &.{ 5, null });
+        try std.testing.expect(second.envelope.get("next_cursor") == null);
+        // Everyone's; the page's end is seen without reading past it.
+        const all = try h.call("task.list", .{ .limit = 5 }, .{});
+        try dues(all, &.{ 9, 6, 5, 5, null });
+        try std.testing.expect(all.envelope.get("next_cursor") == null);
+        try dues(try h.call("task.list", .{ .before = 7, .limit = 9 }, .{}), &.{ 5, 5, 6 });
+        // A replay holds only what was read, and still knows there is a next page.
+        try h.replayTrace((try h.replayRecord(first)).?.body);
+        try h.replayTrace((try h.replayRecord(second)).?.body);
+        const bad = try h.call("task.list", .{ .owner = "ann", .cursor = "nope" }, .{});
+        try expectEqual(@as(u16, 400), bad.status);
+        try expectEqualStrings("invalid_input", bad.errorCode().?);
+        try expectEqualStrings("/cursor", bad.envelope.get("error").?.object.get("path").?.string);
+        while (try h.store.buildIndexes(h.arena())) {}
+    }
+}
 
 test "accounts: insertAs, fail, credentials, caller, request, Json, Maybe, find" {
     var h = try testing.Harness(accounts.ops).init(std.testing.allocator);

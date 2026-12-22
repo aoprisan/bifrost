@@ -68,6 +68,7 @@ pub fn profile(g: Gardener) Profile {
 
 /// One seed put up for a swap, stored with who took it and what each side applied.
 pub const Swap = struct {
+    pub const indexes = .{ .{ .country, .state, .at }, .{.owner}, .{.taker} };
     pub const table = "swaps";
     pub const id_prefix = "swp";
     id: []const u8 = "",
@@ -273,6 +274,7 @@ pub fn speciesOk(ctx: *bf.Ctx, species: ?bf.Json) !bool {
 
 /// An offer as stored: who bought it and what each side has applied stay here.
 pub const Offer = struct {
+    pub const indexes = .{ .{ .state, .at }, .{.seller}, .{.buyer} };
     pub const table = "offers";
     pub const id_prefix = "off";
     id: []const u8 = "",
