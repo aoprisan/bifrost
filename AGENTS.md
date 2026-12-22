@@ -16,6 +16,7 @@ src/host/rest.zig   REST bindings: rules, route matching, input assembly, REST r
 src/host/live.zig   the live channel: WebSocket hub, presence, notices after commit
 src/host/store.zig  SQLite records, Tx (reads, writes, derived ids), plans, idempotency rows
 src/host/query.zig  filters, order, cursors and indexes behind Tx.select and Ctx.query
+src/host/claims.zig what calls hold while an outside service answers and the lock is free
 src/host/sqlite.zig hand-declared SQLite binding (amalgamation compiled by build.zig)
 src/host/http.zig   host.Transport on http.zig; the only file that imports httpz
 src/host/io_http.zig host.IoTransport on std.Io.net + std.http.Server (runs under norn)
@@ -66,6 +67,7 @@ sim/norn            separate package: a bifrost server and clients in a norn wor
 | `just quotes` | `examples/quotes` with its fake source: `tests/quotes.hurl`, `tests/quotes_live.py`, SIGTERM (`just quotes std_io`). |
 | `just rest` | `tests/rest.hurl` (the example's REST routes) on a fresh server (`just rest std_io`). |
 | `just test-norn` | `sim/norn`: a bifrost server and its clients under norn, through partitions and swarm faults. |
+| `just bench` | `bench/`: latency of reads and writes at a fixed rate, with and without slow outside calls (`docs/bench.md`). |
 
 Run `just check && just test` after every change. Never declare a milestone done with
 either failing.
@@ -228,6 +230,12 @@ Design and the spike that motivated it: `docs/feeds.md`.
       Checked 2026-12-22 by a randomized comparison with a model (with and without
       indexes, on disk and in memory), query plans, replays, and the examples on both
       transports.
+
+- [x] **Outside calls without the lock.** A live call releases the store lock while a
+      service answers and holds claims (`src/host/claims.zig`) meanwhile; its handler runs
+      again with the answer. `App.hold_lock` keeps the lock (the CLI). Checked 2026-12-22
+      by concurrency tests (one charge per invoice, waiting retries, deadlock, budget),
+      `just bench`, the contract suite and `just test-norn`.
 
 ## Definition of done
 

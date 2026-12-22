@@ -3,6 +3,29 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-22: A live call releases the store lock while an outside service answers.
+  Measured first (`docs/bench.md`): with one outside call of a second always under way, the
+  median read took 3.5 s instead of 1 ms. Now it takes 1.2 ms.
+  - The handler is stopped at the call, its transaction rolled back, and it runs again
+    from the start with the answer. It may run several times, so it must depend on
+    nothing but `ctx` and its input, which replay already asked of it. The clock, the ids,
+    issued tokens and random bytes are the same in each run, and the service is called
+    once. After 64 rounds the lock is kept, so a handler that asks something else each
+    time still ends.
+  - Releasing the lock alone would let two payments of one invoice both read "unpaid" and
+    both charge. So the call claims (`src/host/claims.zig`) the records it read and wrote,
+    its key and its caller's cost budget until it ends. Another call waits before writing
+    one of them, or before going outside having read one; reads never wait. `list`, `find`
+    and `query` claim their whole table, because a new record could change their result:
+    prefer `ctx.read` by id in ops that call services.
+  - Two calls that each need what the other holds would wait forever. One then answers a
+    retryable 500 with nothing applied; a retry sends the service the same key.
+  - Claims live in the server's memory. `<app> approvals approve` and `<app> call` are
+    another process, so they keep the lock (`App.hold_lock`), and the server's writes wait
+    for the database as before. The reverse is not covered: they do not see what a call on
+    the server has claimed. Feed writes (`host.Feed`) do not wait either; a call whose
+    record a feed changed meanwhile decides again on the new value.
+  - A waiting call and one that is outside each occupy a transport thread or task.
 - 2026-12-22: `ctx.query` filters, orders and pages records, and `pub const indexes` on a
   record type makes it fast. Records stay JSON in one table, so an index is a partial
   SQLite index on `json_extract` of its members. Without statistics SQLite often prefers

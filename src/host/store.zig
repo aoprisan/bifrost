@@ -9,6 +9,7 @@ const std = @import("std");
 const sqlite = @import("sqlite.zig");
 const root = @import("root.zig");
 const queries = @import("query.zig");
+const claims_mod = @import("claims.zig");
 const live_mod = @import("live.zig");
 
 pub const Error = error{ StoreFailed, OutOfMemory };
@@ -105,11 +106,13 @@ test "hasColumn: added columns are present on a fresh database" {
 }
 
 /// The application's database. Calls are serialised by `mutex`: one request runs its
-/// handler inside one SQLite transaction at a time.
+/// handler inside one SQLite transaction at a time. A live call releases it while an
+/// outside service answers, and holds `claims` instead.
 pub const Store = struct {
     db: sqlite.Db,
     mutex: std.Io.Mutex = .init,
-    /// Jobs being run, readable without `mutex` (a run holds it throughout).
+    claims: claims_mod.Claims = .{},
+    /// Jobs being run, readable without `mutex`.
     running: Running = .{},
     /// Tables kept in memory (`markMemory`): in the attached in-memory database `mem`,
     /// never written to disk, empty after a restart.
@@ -1040,6 +1043,18 @@ pub const Tx = struct {
     io: ?std.Io = null,
     /// Responses to hand back instead of calling out (trace replay), in call order.
     recorded_externals: ?[]const ExternalCall = null,
+    /// Set by `App.execute` for a live call that may leave the store lock while an
+    /// outside service answers: the handler is stopped (`halted`) before the call and
+    /// runs again with the answer in `known`.
+    leaves: bool = false,
+    /// The claims of this call, which its own writes do not wait for.
+    holder: ?*const claims_mod.Holder = null,
+    /// Answers from earlier runs of the handler, by attempt.
+    known: []const Attempt = &.{},
+    /// What this run tried, in order.
+    attempts: std.ArrayList(Attempt) = .empty,
+    /// Why the handler's result does not count: it was stopped and must run again.
+    halted: ?Halt = null,
     /// Outside calls made (or, in `.plan` mode, planned), in order.
     calls: std.ArrayList(ExternalCall) = .empty,
     /// The job this call runs as, if any: `progress` reports go to it.
@@ -1157,10 +1172,13 @@ pub const Tx = struct {
                 if (n >= recorded.len or !std.mem.eql(u8, recorded[n].service, credential_service)) return error.ExternalFailed;
                 break :blk std.json.parseFromSliceLeaky([]const u8, tx.arena, recorded[n].response, .{ .allocate = .alloc_always }) catch return error.ExternalFailed;
             } else blk: {
-                const io = tx.io orelse return error.ExternalFailed;
-                var raw: [32]u8 = undefined;
-                io.randomSecure(&raw) catch io.random(&raw);
-                const hex = try tx.arena.dupe(u8, &std.fmt.bytesToHex(raw, .lower));
+                const hex = if (try tx.again(credential_service, request, false)) |a| a.response.? else fresh: {
+                    const io = tx.io orelse return error.ExternalFailed;
+                    var raw: [32]u8 = undefined;
+                    io.randomSecure(&raw) catch io.random(&raw);
+                    break :fresh try tx.arena.dupe(u8, &std.fmt.bytesToHex(raw, .lower));
+                };
+                try tx.attempts.append(tx.arena, .{ .service = credential_service, .request = request, .response = hex });
                 try tx.store.saveCredential(tx.arena, hex, subject, tx.now_ns);
                 try tx.issued.append(tx.arena, hex);
                 break :blk hex;
@@ -1183,6 +1201,9 @@ pub const Tx = struct {
             .live => if (tx.recorded_externals) |recorded| blk: {
                 if (at >= recorded.len or !std.mem.eql(u8, recorded[at].service, random_service)) return error.ExternalFailed;
                 break :blk std.json.parseFromSliceLeaky([]const u8, tx.arena, recorded[at].response, .{ .allocate = .alloc_always }) catch return error.ExternalFailed;
+            } else if (try tx.again(random_service, request, false)) |a| blk: {
+                try tx.attempts.append(tx.arena, a);
+                break :blk a.response.?;
             } else blk: {
                 const io = tx.io orelse return error.ExternalFailed;
                 var raw: [64]u8 = undefined;
@@ -1193,6 +1214,7 @@ pub const Tx = struct {
                     out[2 * i] = digits[b >> 4];
                     out[2 * i + 1] = digits[b & 15];
                 }
+                try tx.attempts.append(tx.arena, .{ .service = random_service, .request = request, .response = out });
                 break :blk out;
             },
         };
@@ -1324,16 +1346,36 @@ pub const Tx = struct {
             h.update(std.mem.asBytes(&std.mem.nativeToLittle(u32, @as(u32, @intCast(n)))));
             const digest = h.finalResult();
             const key = try std.fmt.allocPrint(tx.arena, "ext_{x}", .{digest[0..16]});
-            break :blk ext.call(ext.ctx, .{
+            if (try tx.again(service, request, moves_money)) |a| {
+                try tx.attempts.append(tx.arena, a);
+                break :blk a.response orelse return error.ExternalFailed;
+            }
+            const req: root.ExternalRequest = .{
                 .io = tx.io orelse return error.ExternalFailed,
                 .arena = tx.arena,
                 .service = service,
                 .request = request,
                 .key = key,
-            }) catch return error.ExternalFailed;
+            };
+            if (tx.leaves) {
+                tx.halted = .{ .outside = .{ .request = req, .money = moves_money } };
+                return error.ExternalFailed;
+            }
+            break :blk ext.call(ext.ctx, req) catch return error.ExternalFailed;
         };
         try tx.calls.append(tx.arena, .{ .service = service, .request = request, .response = response, .money = if (moves_money) true else null });
         return response;
+    }
+
+    /// The answer an earlier run of the handler got at this point, if it asked the same.
+    /// After a halt every further call fails: this run no longer counts.
+    fn again(tx: *Tx, service: []const u8, request: []const u8, moves_money: bool) error{ExternalFailed}!?Attempt {
+        if (tx.halted != null) return error.ExternalFailed;
+        const n = tx.attempts.items.len;
+        if (n >= tx.known.len) return null;
+        const a = tx.known[n];
+        if (a.money != moves_money or !std.mem.eql(u8, a.service, service) or !std.mem.eql(u8, a.request, request)) return null;
+        return a;
     }
 
     /// Effects as shown to a caller: `insert invoice inv_…`, `call mail.send`,
@@ -1343,7 +1385,15 @@ pub const Tx = struct {
     }
 
     fn record(tx: *Tx, w: Write) Error!void {
-        if (tx.mode == .live) try tx.store.apply(w);
+        if (tx.halted != null) return error.StoreFailed;
+        if (tx.mode == .live) {
+            const item: claims_mod.Item = .{ .table = w.table, .id = w.id };
+            if (tx.recorded_externals == null and tx.store.claims.conflict(tx.holder, item) != null) {
+                tx.halted = .{ .blocked = item };
+                return error.StoreFailed;
+            }
+            try tx.store.apply(w);
+        }
         try tx.writes.append(tx.arena, w);
     }
 
@@ -1363,6 +1413,17 @@ pub const Tx = struct {
         }
         try tx.reads.append(tx.arena, .{ .table = table, .id = id, .version = version });
     }
+};
+
+/// One try of an outside call (or of secure random bytes) and its answer; null: it failed.
+pub const Attempt = struct { service: []const u8, request: []const u8, money: bool = false, response: ?[]const u8 };
+
+/// Why a handler was stopped before its end (`Tx.halted`).
+pub const Halt = union(enum) {
+    /// It needs this answer from outside.
+    outside: struct { request: root.ExternalRequest, money: bool },
+    /// It would write what a call that is outside has claimed.
+    blocked: claims_mod.Item,
 };
 
 /// The caller-visible effects of `writes`, then of the outside `calls`.
