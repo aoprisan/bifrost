@@ -6,8 +6,8 @@
     .dependencies = .{
         .bifrost = .{ .path = "../.." },
         .norn = .{
-            .url = "git+https://github.com/aoprisan/norn#67b1d0f82d9a3fcfacb848d14ed019f849274088",
-            .hash = "norn-0.1.0-q6eg0XjvBQCA3bJTN5ax7W4EZVYNPlqlnKpHaGYSEZT6",
+            .url = "git+https://github.com/aoprisan/norn#30a527e413b9039cdbee016e0acc511bc176afb6",
+            .hash = "norn-0.2.0-q6eg0cBaBgCDtUwYMok_Kpe4IKckaKvPTvrz97GqMLYB",
         },
     },
     .paths = .{""},

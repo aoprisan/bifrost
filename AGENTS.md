@@ -162,7 +162,7 @@ either failing.
 - [x] **norn.** `host.IoTransport` (`ServeOptions.transport = .std_io`,
       `<app> serve --transport std_io`): HTTP/1.1 on `std.Io.net` and `std.http.Server`,
       a task per kept-alive connection, server-sent events, the job worker in the same
-      group. The conformance suite passes 13/13 on it. `sim/norn` (norn v0.1.0, pinned by
+      group. The conformance suite passes 13/13 on it. `sim/norn` (norn v0.2.0, pinned by
       commit) runs an unchanged `main` calling `bf.run` on it with three clients through
       partitions and swarm faults: exactly-once orders, stable ids across retries, one
       trace hash per seed. Checked 2026-12-16.

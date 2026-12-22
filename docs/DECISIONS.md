@@ -3,6 +3,11 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-22: `sim/norn` pins norn 0.2.0. In 0.1.0 a partition made while swarm weather
+  already cut the same link ended with the weather, so some swarm seeds of `orders.zig`
+  ran with less partition time than the scenario asked for. Swarm trace hashes changed;
+  a seed recorded under 0.1.0 may replay differently. norn now also fails a run whose
+  `main` leaks `init.gpa` memory; both scenarios pass with that default.
 - 2026-12-22: A job started by a commit finishes after a restart. A run cut short after
   its plan was marked used came back as 410 `plan_expired`, although its writes were
   applied or its outside call was made. `App.commitLocked` now finishes that run: a plan
