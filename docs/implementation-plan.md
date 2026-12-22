@@ -7,12 +7,12 @@ Correctness comes before measurement: a throughput figure is of little use while
 ## 1. Set the baseline and the target
 
 - [x] Write down the intended workload and the acceptable latency before measuring: [bench.md](bench.md), Target.
-- [ ] Run the verification suite below from a clean checkout of v0.9.0. Record the commit, tool versions and results.
+- [x] Run the verification suite below from a clean checkout of v0.9.0: commit `5bf19ca`, Zig 0.17.1, Hurl 8.1.0, just 1.60.0, Linux x86_64, 2026-12-22. Every command passed, conformance on both transports.
 - [x] Compare [the local contract](agent-contract.md) with the exact upstream revision pinned in [the justfile](../justfile): both copies, here and in galdr, are the same file, its v0.1 heading included.
 
 **Exit when** the workload and its targets are committed and the suite passes on the baseline.
 
-Useful, and blocking nothing: a read-only `just doctor` recipe and a contributor setup section in the README, reporting installed versions and missing tools against CI's Zig 0.17.1 and Hurl 8.1.0.
+`just doctor` reports installed versions and missing tools against the ones CI uses; the README says what a contributor needs.
 
 ## 2. Prove recovery on disk
 
@@ -54,8 +54,8 @@ Run alongside step 2.
 ## 5. Publish operating guidance
 
 - [x] Combine steps 2–4 into a single-server deployment guide covering capacity, endpoint exposure, retention, durability, graceful shutdown, backup and recovery.
-- [ ] Document compatibility expectations for Zig declarations, generated contracts and stored data. Run the README walkthrough in a fresh app and verify generated guidance and contract snapshots.
-- [ ] Pin the candidate in galdr, which runs on the same `bifrost_host`, and pass its `just check` and `just test`.
+- [x] Document compatibility expectations for Zig declarations, generated contracts and stored data: [compatibility.md](compatibility.md). `just walkthrough`, in CI, runs the README in a fresh app and checks the generated guide and the contract snapshot.
+- [x] Pin the candidate in galdr, which runs on the same `bifrost_host`, and pass its `just check` and `just test`: galdr pins `494e524`, whose `src` is the candidate's. Release notes: [the changelog](../CHANGELOG.md).
 
 **Exit when** the walkthrough, the verification suite and galdr's tests pass on the release candidate and the release notes list measured limits and unresolved risks.
 

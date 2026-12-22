@@ -154,6 +154,30 @@ bench-matrix transport="httpz" runs="3" seconds="3":
     zig build bench -Doptimize=ReleaseSafe --prefix zig-out/bench
     python3 bench/matrix.py zig-out/bench/bin/bench {{transport}} {{runs}} {{seconds}}
 
+# README.md's walkthrough in a fresh app, on bifrost as packaged from this checkout (port 8080)
+walkthrough:
+    python3 tests/walkthrough.py
+
+# Which tools are installed, against the versions CI uses. Changes nothing.
+doctor:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    missing=0
+    tool() { # name, wanted version (a prefix), what needs it, required?, how to ask
+        local have; have=$("${@:5}" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1)
+        local state=ok
+        if [ -z "$have" ]; then state=missing; elif [[ "$have" != "$2"* ]]; then state="want $2"; fi
+        [ "$state" = ok ] || [ "$4" = optional ] || missing=1
+        printf '%-8s %-9s %-10s %s\n' "$1" "${have:--}" "$state" "$3"
+    }
+    tool zig 0.17. "everything (CI: 0.17.0 and 0.17.1)" required zig version
+    tool python3 3. "crash, access, upgrade, walkthrough, garden, quotes, bench" required python3 --version
+    tool curl "" "walkthrough" required curl --version
+    tool git "" "conformance, drift" required git --version
+    tool hurl 8.1. "conformance, rest, quotes" required hurl --version
+    tool elm 0.19.1 "ledger only" optional elm --version
+    exit $missing
+
 # Build the optional Elm ledger and serve it at /ui.
 ledger transport="httpz":
     cd examples/invoicing/web && elm make Main.elm --optimize --output=app.js

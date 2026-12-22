@@ -216,6 +216,8 @@ takes one.
 
 ## Upgrade
 
+What stays the same between versions: [compatibility.md](compatibility.md).
+
 1. Back up.
 2. If the version has [migrations](migrations.md), try them: `<app> migrate --dry-run`.
 3. Compare the contract with the last release: `bifrost contract diff`.
