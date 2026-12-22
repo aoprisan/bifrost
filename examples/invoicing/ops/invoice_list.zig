@@ -22,13 +22,8 @@ pub const Op = bf.op(.{
 });
 
 pub fn handle(ctx: *bf.Ctx, in: Op.Input) Op.Result {
-    const p = try m.page(ctx, m.Invoice, in.cursor, in.limit, struct {
-        customer_id: ?[]const u8,
-        pub fn keep(f: @This(), i: m.Invoice) bool {
-            return if (f.customer_id) |c| std.mem.eql(u8, c, i.customer_id) else true;
-        }
-    }{ .customer_id = in.customer_id });
+    const p = try ctx.query(m.Invoice, .{ .where = .{ .customer_id = bf.given(in.customer_id) }, .after = in.cursor, .limit = in.limit });
     const items = try ctx.arena.alloc(Item, p.items.len);
     for (p.items, items) |i, *o| o.* = .{ .invoice_id = i.id, .customer_id = i.customer_id, .total_cents = i.total_cents, .status = i.status };
-    return .{ .items = items, .next_cursor = p.next_cursor };
+    return .{ .items = items, .next_cursor = p.next };
 }

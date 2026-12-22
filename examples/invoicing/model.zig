@@ -35,6 +35,7 @@ pub const Status = enum { draft, issued };
 
 pub const Invoice = struct {
     pub const id_prefix = "inv";
+    pub const indexes = .{.{.customer_id}};
     id: []const u8 = "",
     customer_id: []const u8,
     lines: []const Line,
