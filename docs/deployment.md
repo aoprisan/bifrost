@@ -23,7 +23,7 @@ The app decides its options in `main`. The ones a deployment sets:
 | --- | --- |
 | `address` | `0.0.0.0` in a container. The default, `127.0.0.1`, suits a proxy on the same machine. |
 | `db_path` | A file on a local disk, not a network share: SQLite's write-ahead log needs shared memory. |
-| `info.public_url` | The address clients use. It appears in `/llms.txt`, OpenAPI and the agent card. |
+| `info.public_url` | The address clients use, shown in the agent card. |
 | `caller_of` | Behind a proxy with `cost_budget`: `host.callers.forwardedFor(&.{"127.0.0.1"})` or `host.callers.credential`. Otherwise all callers share the proxy's budget. |
 | `trusted_proxies` | The proxy's address when it is not on this machine. |
 | `metrics` | `.{ .token = ... }`, see below. |
