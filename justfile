@@ -7,7 +7,7 @@ default: check test
 
 check:
     zig build
-    zig fmt --check build.zig src examples sim --exclude sim/norn/zig-pkg --exclude sim/norn/.zig-cache
+    zig fmt --check build.zig src examples bench sim --exclude sim/norn/zig-pkg --exclude sim/norn/.zig-cache
     ./zig-out/bin/bifrost check
 
 # The same diagnostics as JSON lines {"file","line","col","rule","message","fix"}
@@ -123,6 +123,11 @@ rest transport="httpz":
     trap 'kill $pid 2>/dev/null; rm -rf "$dir"' EXIT
     for _ in $(seq 50); do curl -sf --noproxy '*' http://localhost:8080/llms.txt >/dev/null && break; sleep 0.1; done
     hurl --test --noproxy '*' --variable base=http://localhost:8080 --variable run_id=$(date +%s%N) tests/rest.hurl
+
+# Latency at a fixed request rate, with and without slow outside calls (docs/bench.md)
+bench transport="httpz" seconds="5":
+    zig build bench -Doptimize=ReleaseSafe --prefix zig-out/bench
+    python3 bench/load.py zig-out/bench/bin/bench {{transport}} {{seconds}}
 
 # Build the optional Elm ledger and serve it at /ui.
 ledger transport="httpz":

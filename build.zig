@@ -86,6 +86,18 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(quotes);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = quotes.root_module })).step);
 
+    // The server `just bench` measures (docs/bench.md).
+    const bench = b.addExecutable(.{
+        .name = "bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "bifrost", .module = bifrost }},
+        }),
+    });
+    b.step("bench", "Build the benchmark server").dependOn(&b.addInstallArtifact(bench, .{}).step);
+
     // The author-agent CLI (`bifrost check`, `bifrost test`, ...). Depends on std only:
     // it drives `zig` as a child process and reads source text.
     const cli = b.addExecutable(.{
