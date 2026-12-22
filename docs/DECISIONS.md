@@ -3,6 +3,16 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-22: What limits the server (`docs/bench.md`, `just bench-matrix`): the store lock.
+  - Done: a call's trace is written out after it lets go of the lock, and saved in one commit.
+    The caller still finds it as soon as it has its answer.
+  - Proposed, not done: keep no replay record (`/_agent/trace/{id}/replay`) of a call that read
+    more than about 1 MiB. Saving a 19 MB one stalls everyone now and then. It would cost the
+    replay of just those calls; until then `.trace` on the op avoids it.
+  - Proposed, not done: run ops that only read on a second connection, without the lock. SQLite
+    allows it in WAL mode, and it is what would end the 0.1 s pause while a job reads 100,000
+    records. It touches claims, records in memory and the order of traces, so it needs a use
+    that misses the target for want of it.
 - 2026-12-22: Who can do what, tried with two users and an anonymous caller (`just access`).
   Four ways past the documented limits are closed:
   - The trace of a retried registration held the token. Every valid credential in an answer or

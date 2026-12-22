@@ -834,7 +834,36 @@ pub const App = struct {
         const m = app.metrics orelse return app.store.mutex.lockUncancelable(app.io);
         const from = std.Io.Clock.awake.now(app.io).nanoseconds;
         app.store.mutex.lockUncancelable(app.io);
-        m.waited(app.io, std.Io.Clock.awake.now(app.io).nanoseconds - from);
+        const now = std.Io.Clock.awake.now(app.io).nanoseconds;
+        m.held_from = now;
+        m.waited(app.io, now - from);
+    }
+
+    fn unlockAfterCall(app: *const App) void {
+        _ = app.stopHold();
+        app.store.mutex.unlock(app.io);
+    }
+
+    /// The call is about to let go of the store lock: measure how long it held it.
+    /// Returns whether it was being measured, for `goOn` when it has the lock again.
+    fn stopHold(app: *const App) bool {
+        const m = app.metrics orelse return false;
+        const from = m.held_from orelse return false;
+        m.held_from = null;
+        m.held(app.io, std.Io.Clock.awake.now(app.io).nanoseconds - from);
+        return true;
+    }
+
+    fn goOn(app: *const App, measured: bool) void {
+        if (measured) app.metrics.?.held_from = std.Io.Clock.awake.now(app.io).nanoseconds;
+    }
+
+    /// `Claims.wait`, which lets go of the store lock while it waits.
+    fn waitForClaim(app: *const App, holder: *claims_mod.Holder, item: claims_mod.Item) error{Deadlock}!void {
+        if (app.store.claims.conflict(holder, item) == null) return;
+        const measured = app.stopHold();
+        defer app.goOn(measured);
+        return app.store.claims.wait(app.io, &app.store.mutex, holder, item);
     }
 
     /// Resolve the credential a request carries (`Authorization: Bearer <token>`, or
@@ -947,42 +976,47 @@ pub const App = struct {
     /// rolled back), with the connection at hand, traced like any call.
     fn runCommand(app: *const App, arena: std.mem.Allocator, conn: *live_mod.Hub.Conn, subject: []const u8, op: []const u8, body_in: []const u8) void {
         const hub = app.hub orelse return;
-        const failed = struct {
-            fn reply(h: *live_mod.Hub, c: *live_mod.Hub.Conn, a: std.mem.Allocator, p: Problem) void {
-                const msg = std.json.Stringify.valueAlloc(a, .{ .type = "error", .code = p.code, .@"error" = p.detail orelse p.title }, .{}) catch return;
-                h.reply(c, msg);
-            }
-        };
-        const r = app.findAny(op) orelse return failed.reply(hub, conn, arena, Problem.framework(500, "internal", "live command op is not served"));
+        const r = app.findAny(op) orelse return replyProblem(hub, conn, arena, Problem.framework(500, "internal", "live command op is not served"));
         var trace_buf: [trace_len]u8 = undefined;
         const trace = app.newTraceId(&trace_buf);
         const req: Request = .{ .method = .other, .path = "", .subject = if (subject.len > 0) subject else null };
         const body = switch (app.prepare(arena, r, req, body_in) catch return) {
-            .refused => |p| return failed.reply(hub, conn, arena, p),
+            .refused => |p| return replyProblem(hub, conn, arena, p),
             .body => |b| b,
         };
         const started = std.Io.Clock.real.now(app.io).nanoseconds;
+        var rec: Recording = .{};
+        const res = app.runCommandLocked(arena, conn, r, body, trace, started, &rec) orelse return;
+        app.record(arena, trace, r.name, "live", body, null, started, res, rec, null);
+    }
+
+    fn runCommandLocked(app: *const App, arena: std.mem.Allocator, conn: *live_mod.Hub.Conn, r: Route, body: []const u8, trace: []const u8, started: i96, rec: *Recording) ?Response {
+        const hub = app.hub.?;
         app.store.mutex.lockUncancelable(app.io);
         defer app.store.mutex.unlock(app.io);
-        app.store.begin() catch return;
+        app.store.begin() catch return null;
         var tx: Tx = .{ .store = app.store, .arena = arena, .mode = .live, .op = r.name, .id_seed = trace, .io = app.io, .hub = hub, .live_conn = conn };
         const now: i64 = @intCast(started);
         tx.now_ns = now;
         const call: Call = .{ .arena = arena, .mode = .live, .body = body, .idempotency_key = null, .now_ns = now, .tx = &tx };
         const outcome = r.call(&call);
         app.store.rollback();
-        const rec: Recording = .{ .id_seed = tx.id_seed, .now_ns = now, .reads = tx.observed.items, .executed = true };
-        const res: Response = switch (outcome) {
+        rec.* = .{ .id_seed = tx.id_seed, .now_ns = now, .reads = tx.observed.items, .executed = true };
+        return switch (outcome) {
             .err => |p| blk: {
-                failed.reply(hub, conn, arena, p);
-                break :blk problemResponse(arena, trace, p) catch return;
+                replyProblem(hub, conn, arena, p);
+                break :blk problemResponse(arena, trace, p) catch return null;
             },
             .ok => |ok| blk: {
                 app.deliver(tx.notices.items);
-                break :blk .{ .status = 200, .body = okEnvelope(arena, trace, ok.data, null) catch return };
+                break :blk .{ .status = 200, .body = okEnvelope(arena, trace, ok.data, null) catch return null };
             },
         };
-        app.record(arena, trace, r.name, "live", body, null, started, res, rec, null);
+    }
+
+    fn replyProblem(hub: *live_mod.Hub, conn: *live_mod.Hub.Conn, arena: std.mem.Allocator, p: Problem) void {
+        const msg = std.json.Stringify.valueAlloc(arena, .{ .type = "error", .code = p.code, .@"error" = p.detail orelse p.title }, .{}) catch return;
+        hub.reply(conn, msg);
     }
 
     /// The client's address: the peer, or the last `X-Forwarded-For` hop when the peer
@@ -1188,8 +1222,6 @@ pub const App = struct {
     fn refuseAs(app: *const App, arena: std.mem.Allocator, trace: []const u8, op: []const u8, mode: []const u8, body: []const u8, p: Problem, http: ?HttpCall, subject: ?[]const u8) !Response {
         const started = std.Io.Clock.real.now(app.io).nanoseconds;
         const res = try problemResponse(arena, trace, p);
-        app.store.mutex.lockUncancelable(app.io);
-        defer app.store.mutex.unlock(app.io);
         app.record(arena, trace, op, mode, body, null, started, res, .{ .subject = subject }, http);
         return res;
     }
@@ -1210,13 +1242,16 @@ pub const App = struct {
     /// `runAs`, tracing the REST method and path the call came in on (`http`).
     fn runTraced(app: *const App, arena: std.mem.Allocator, r: Route, mode: Mode, body: []const u8, key: ?[]const u8, trace: []const u8, caller: ?[]const u8, http: ?HttpCall) !Response {
         const started = std.Io.Clock.real.now(app.io).nanoseconds;
-        app.lockForCall();
-        defer app.store.mutex.unlock(app.io);
-        var rec: Recording = .{ .budget = app.awaitBudget(r, caller) };
-        const res = if (try app.overBudget(arena, r, caller, trace)) |refused|
-            refused
-        else
-            try app.charge(arena, r, caller, try app.dispatch(arena, r, mode, body, key, trace, &rec));
+        var rec: Recording = .{};
+        const res = res: {
+            app.lockForCall();
+            defer app.unlockAfterCall();
+            rec.budget = app.awaitBudget(r, caller);
+            break :res if (try app.overBudget(arena, r, caller, trace)) |refused|
+                refused
+            else
+                try app.charge(arena, r, caller, try app.dispatch(arena, r, mode, body, key, trace, &rec));
+        };
         app.record(arena, trace, r.name, @tagName(mode), body, key, started, res, rec, http);
         return res;
     }
@@ -1493,7 +1528,7 @@ pub const App = struct {
             // The next server runs it: the human's yes stands.
             a.status = "approving";
         } else {
-            app.record(arena, trace, a.op, "live", a.input, a.idem_key, started, res, rec, null);
+            app.recordBetween(arena, trace, a.op, "live", a.input, a.idem_key, started, res, rec);
             a.response = res.body;
             a.status = "approved";
             if (res.status >= 500 and try isRetryable(arena, res.body)) {
@@ -1581,8 +1616,8 @@ pub const App = struct {
         const trace = app.newTraceId(&trace_buf);
         const id = (try app.claimJob(arena, trace)) orelse return false;
         // The lock was released in between, so a GET or an event stream sees `running`.
-        app.store.mutex.lockUncancelable(app.io);
-        defer app.store.mutex.unlock(app.io);
+        app.lockForCall();
+        defer app.unlockAfterCall();
         var j = (try store_mod.loadJob(app.store, arena, id)) orelse return true;
         if (!std.mem.eql(u8, j.status, "running")) return true;
         // Listed while it runs, so GETs and event streams see it (and its progress)
@@ -1616,7 +1651,7 @@ pub const App = struct {
             try store_mod.saveJob(app.store, j);
             return true;
         }
-        app.record(arena, trace, j.op, if (j.commit_token != null) "commit" else "live", body, key, started, res, rec, null);
+        app.recordBetween(arena, trace, j.op, if (j.commit_token != null) "commit" else "live", body, key, started, res, rec);
         j.status = if (res.status == 200) "succeeded" else "failed";
         j.response = res.body;
         j.response_status = res.status;
@@ -1855,7 +1890,7 @@ pub const App = struct {
         const for_real = mode == .live and recorded_externals == null;
         const key_item: ?claims_mod.Item = if (key) |k| .{ .table = "\x00key", .id = try std.fmt.allocPrint(arena, "{s}\x00{s}", .{ r.name, k }) } else null;
         // The same call, sent again while the first is outside, waits for its answer.
-        if (for_real) if (key_item) |item| claims.wait(app.io, &app.store.mutex, &holder, item) catch unreachable; // holds nothing yet
+        if (for_real) if (key_item) |item| app.waitForClaim(&holder, item) catch unreachable; // holds nothing yet
         if (r.idempotency_key_required and id_seed == null) {
             if (try app.store.recall(arena, r.name, key.?)) |m| {
                 if (!std.mem.eql(u8, m.input_hash, input_hash)) return problemResponse(arena, trace, keyReused(r.name));
@@ -1893,17 +1928,21 @@ pub const App = struct {
             const halt = tx.halted orelse break outcome;
             app.store.rollback();
             switch (halt) {
-                .blocked => |item| claims.wait(app.io, &app.store.mutex, &holder, item) catch return problemResponse(arena, trace, deadlocked()),
+                .blocked => |item| app.waitForClaim(&holder, item) catch return problemResponse(arena, trace, deadlocked()),
                 .outside => |out| {
                     if (try app.claimAll(arena, &holder, &tx, key_item, inputs.budget)) |taken| {
-                        claims.wait(app.io, &app.store.mutex, &holder, taken) catch return problemResponse(arena, trace, deadlocked());
+                        app.waitForClaim(&holder, taken) catch return problemResponse(arena, trace, deadlocked());
                         // What it read may have changed: decide again before going outside.
                         known = tx.attempts.items;
                         continue;
                     }
                     const response: ?[]const u8 = blk: {
+                        const measured = app.stopHold();
                         app.store.mutex.unlock(app.io);
-                        defer app.store.mutex.lockUncancelable(app.io);
+                        defer {
+                            app.store.mutex.lockUncancelable(app.io);
+                            app.goOn(measured);
+                        }
                         const ext = app.externals.?;
                         const from = std.Io.Clock.awake.now(app.io).nanoseconds;
                         const got = ext.call(ext.ctx, out.request) catch |err| failed: {
@@ -1997,7 +2036,7 @@ pub const App = struct {
         if (r.cost == 0 or app.cost_budget == null) return null;
         const who = caller orelse "-";
         var h: claims_mod.Holder = .{};
-        app.store.claims.wait(app.io, &app.store.mutex, &h, budgetItem(who)) catch unreachable; // holds nothing
+        app.waitForClaim(&h, budgetItem(who)) catch unreachable; // holds nothing
         return who;
     }
 
@@ -2021,18 +2060,21 @@ pub const App = struct {
     fn commitPlan(app: *const App, arena: std.mem.Allocator, body: []const u8, key: ?[]const u8, trace: []const u8, r: Route, req: Request) !Response {
         const caller = req.caller;
         const started = std.Io.Clock.real.now(app.io).nanoseconds;
-        app.lockForCall();
-        defer app.store.mutex.unlock(app.io);
-        var rec: Recording = .{ .budget = app.awaitBudget(r, caller) };
-        const res = if (try app.overBudget(arena, r, caller, trace)) |refused|
-            refused
-        else if (try app.othersPlan(arena, body, req)) blk: {
-            // As if there were no such plan: its answer is its caller's only.
-            var p = Problem.framework(410, "plan_expired", "Commit token expired or already used");
-            p.detail = "unknown commit token";
-            p.next = try replan(arena, r.name);
-            break :blk try problemResponse(arena, trace, p);
-        } else try app.charge(arena, r, caller, try app.commitLocked(arena, body, key, trace, r, &rec, false));
+        var rec: Recording = .{};
+        const res = res: {
+            app.lockForCall();
+            defer app.unlockAfterCall();
+            rec.budget = app.awaitBudget(r, caller);
+            if (try app.overBudget(arena, r, caller, trace)) |refused| break :res refused;
+            if (try app.othersPlan(arena, body, req)) {
+                // As if there were no such plan: its answer is its caller's only.
+                var p = Problem.framework(410, "plan_expired", "Commit token expired or already used");
+                p.detail = "unknown commit token";
+                p.next = try replan(arena, r.name);
+                break :res try problemResponse(arena, trace, p);
+            }
+            break :res try app.charge(arena, r, caller, try app.commitLocked(arena, body, key, trace, r, &rec, false));
+        };
         rec.subject = req.subject;
         app.record(arena, trace, r.name, "commit", body, key, started, res, rec, null);
         return res;
@@ -2062,7 +2104,7 @@ pub const App = struct {
                 for (p.writes) |w| {
                     const item: claims_mod.Item = .{ .table = w.table, .id = w.id };
                     if (app.store.claims.conflict(null, item) == null) continue;
-                    app.store.claims.wait(app.io, &app.store.mutex, &none, item) catch unreachable; // holds nothing
+                    app.waitForClaim(&none, item) catch unreachable; // holds nothing
                     free = false; // another may have been claimed meanwhile
                 }
             }
@@ -2178,9 +2220,19 @@ pub const App = struct {
         return .{ .status = 200, .body = out };
     }
 
-    /// Store the trace of one operation call. Called with the store lock held, after
-    /// the call's own transaction ended; a failure here is logged, never surfaced,
-    /// because the call's outcome already stands.
+    /// `record` for a caller that has the store lock and goes on with it.
+    fn recordBetween(app: *const App, arena: std.mem.Allocator, trace: []const u8, op: []const u8, mode: []const u8, body: []const u8, key: ?[]const u8, started: i96, res: Response, rec: Recording) void {
+        const measured = app.stopHold();
+        app.store.mutex.unlock(app.io);
+        app.record(arena, trace, op, mode, body, key, started, res, rec, null);
+        app.store.mutex.lockUncancelable(app.io);
+        app.goOn(measured);
+    }
+
+    /// Store the trace of one operation call. Called without the store lock, after the
+    /// call's own transaction ended: writing out what a call read can take as long as
+    /// reading it did, and only saving it needs the lock. A failure here is logged, never
+    /// surfaced, because the call's outcome already stands.
     fn record(app: *const App, arena: std.mem.Allocator, trace: []const u8, op: []const u8, mode: []const u8, body_in: []const u8, key: ?[]const u8, started: i96, res_in: Response, rec_in: Recording, http: ?HttpCall) void {
         if (app.metrics) |m| {
             const how: metrics.Mode = if (rec_in.job_id != null) .job else std.meta.stringToEnum(metrics.Mode, mode) orelse .live;
@@ -2221,6 +2273,9 @@ pub const App = struct {
         // An anonymous call that answered a credential (a registration): its input and key
         // are all a retry needs to get the credential again, so the trace is its subject's.
         if (owner.len == 0) owner = issued_to;
+        app.store.mutex.lockUncancelable(app.io);
+        app.goOn(app.metrics != null);
+        defer app.unlockAfterCall();
         app.store.saveTrace(trace, owner, doc, replay_doc) catch |e| log.warn("trace {s} not stored: {s}", .{ trace, @errorName(e) });
     }
 
@@ -2264,6 +2319,12 @@ pub const App = struct {
         return std.fmt.allocPrint(arena, "{{\"_elided\":{{\"bytes\":{d},\"sha256\":\"{s}\"}}}}", .{ body.len, try store_mod.hashHex(arena, body) });
     }
 
+    fn subjectOf(app: *const App, arena: std.mem.Allocator, token: []const u8) !?[]const u8 {
+        app.store.mutex.lockUncancelable(app.io);
+        defer app.store.mutex.unlock(app.io);
+        return app.store.subjectOf(arena, token);
+    }
+
     /// `text` with "<credential>" for every valid credential in it: just issued, answered
     /// again to a retry, or sent as input. `subject` becomes the last one's subject.
     fn redact(app: *const App, arena: std.mem.Allocator, text: []const u8, subject: *[]const u8) ![]const u8 {
@@ -2277,7 +2338,7 @@ pub const App = struct {
                 '0'...'9', 'a'...'f' => true,
                 else => false,
             }) i += 1;
-            if (i - from == token_len) if (try app.store.subjectOf(arena, text[from..i])) |s| {
+            if (i - from == token_len) if (try app.subjectOf(arena, text[from..i])) |s| {
                 subject.* = s;
                 try out.appendSlice(arena, text[kept..from]);
                 try out.appendSlice(arena, "<credential>");
@@ -4858,6 +4919,9 @@ test "metrics and health: counted by op, outside call and job; the token; a data
         "bifrost_calls_total{op=\"pay\",mode=\"live\",status=\"4xx\"} 1\n",
         "bifrost_outside_calls_total{service=\"pay\",outcome=\"ok\"} 1\n",
         "bifrost_store_wait_seconds_count 2\n",
+        // The first call held the lock before and after its outside call, the second once,
+        // and each of the three to save its trace.
+        "bifrost_store_hold_seconds_count 6\n",
         "bifrost_http_responses_total{status=\"404\"} 1\n",
         "bifrost_http_responses_total{status=\"401\"} 1\n",
         "bifrost_approvals_pending 0\n",

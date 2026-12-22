@@ -80,6 +80,9 @@ pub const Metrics = struct {
     ops: []Op,
     services: std.ArrayList(Service) = .empty,
     lock_wait: Histogram = .{},
+    lock_hold: Histogram = .{},
+    /// Since when the call that has the store lock holds it. The store lock guards it.
+    held_from: ?i96 = null,
     /// HTTP answers by status.
     http: [600]u64 = @splat(0),
 
@@ -109,6 +112,12 @@ pub const Metrics = struct {
         m.mutex.lockUncancelable(io);
         defer m.mutex.unlock(io);
         m.lock_wait.add(ns);
+    }
+
+    pub fn held(m: *Metrics, io: std.Io, ns: i96) void {
+        m.mutex.lockUncancelable(io);
+        defer m.mutex.unlock(io);
+        m.lock_hold.add(ns);
     }
 
     pub fn answered(m: *Metrics, io: std.Io, status: u16) void {
@@ -152,6 +161,8 @@ pub const Metrics = struct {
         }
         try head(w, "bifrost_store_wait_seconds", "histogram", "Time calls waited for the store lock.");
         try m.lock_wait.write(w, "bifrost_store_wait_seconds", "");
+        try head(w, "bifrost_store_hold_seconds", "histogram", "Time calls and jobs held the store lock at a stretch, outside calls excluded.");
+        try m.lock_hold.write(w, "bifrost_store_hold_seconds", "");
         try head(w, "bifrost_outside_calls_total", "counter", "Calls to outside services by outcome.");
         for (m.services.items) |s| try w.print("bifrost_outside_calls_total{{service=\"{s}\",outcome=\"ok\"}} {d}\nbifrost_outside_calls_total{{service=\"{s}\",outcome=\"failed\"}} {d}\n", .{ s.name, s.ok, s.name, s.failed });
         try head(w, "bifrost_outside_call_seconds", "histogram", "Time outside services took to answer.");

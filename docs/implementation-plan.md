@@ -6,9 +6,9 @@ Correctness comes before measurement: a throughput figure is of little use while
 
 ## 1. Set the baseline and the target
 
-- [ ] Write down the intended workload before measuring anything: request mix, arrival rate, dataset size, the longest outside call, and the acceptable latency (p50, p99 and maximum) with and without a job running.
+- [x] Write down the intended workload and the acceptable latency before measuring: [bench.md](bench.md), Target.
 - [ ] Run the verification suite below from a clean checkout of v0.9.0. Record the commit, tool versions and results.
-- [ ] Compare [the local contract](agent-contract.md) with the exact upstream revision pinned in [the justfile](../justfile). Verify the contents before updating the v0.1 heading, and update galdr's copy with it. Document intentional differences in [DECISIONS.md](DECISIONS.md).
+- [x] Compare [the local contract](agent-contract.md) with the exact upstream revision pinned in [the justfile](../justfile): both copies, here and in galdr, are the same file, its v0.1 heading included.
 
 **Exit when** the workload and its targets are committed and the suite passes on the baseline.
 
@@ -46,8 +46,8 @@ Run alongside step 2.
 
 - [x] Add `just bench` with a repeatable fixture, a fresh SQLite database and a controlled slow outside service. Use both transports in ReleaseSafe mode.
 - [x] Send requests at a fixed arrival rate and count latency from when each was due. A client that waits for its answer before sending again records one slow sample per stall, so percentiles hide it.
-- [ ] Run reads, mixed reads and writes, and reads during a slow job at 1, 8 and 32 concurrent connections. Repeat with `ServeOptions.trace` at `.all` (the default, where every read also writes a trace) and `.writes`. Measure job polling separately. Use unique keys for writes and a separate retry workload.
-- [ ] Record hardware, dataset size, warm-up, duration, requests per second, p50/p95/p99 and maximum latency and errors across three runs, and latency within the job's window on its own. Measure lock wait and hold time separately using injected `std.Io` clocks. Keep instrumentation opt-in.
+- [x] Run reads, mixed reads and writes, and reads during a slow job at 1, 8 and 32 connections, with traces of everything and of writes only, and job polling and retries separately: `just bench-matrix`.
+- [x] Record hardware, dataset, rates, percentiles, errors over three runs, latency within the job's window, and lock wait and hold times (`bifrost_store_wait_seconds`, `bifrost_store_hold_seconds`, only with metrics on). Results: [bench.md](bench.md). One target is narrowly missed, with the next change proposed in [DECISIONS.md](DECISIONS.md), 2026-12-22.
 
 **Exit when** the results identify the limiting resource and say whether each target from step 1 is met. If one is missed, propose the smallest change in a separate decision record. Require before-and-after results, stable replay, stale-plan rejection and one committed write per retry key.
 

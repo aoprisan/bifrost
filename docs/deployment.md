@@ -136,6 +136,7 @@ check a timeout.
 | `bifrost_calls_total{op,mode,status}` | `status="5xx"` grows. `mode="job"` is a job's run. |
 | `bifrost_call_seconds{op}` | An op got slow. Waiting and outside calls are included. |
 | `bifrost_store_wait_seconds` | Everything got slow: calls queue for the store, usually behind one op that scans a big table. Declare an index. |
+| `bifrost_store_hold_seconds` | One call or job stops all others: how long the lock was held at a stretch. The rate of its `_sum` is the share of time the store is busy; near 1, the server is at its limit. |
 | `bifrost_outside_calls_total{service,outcome}`, `bifrost_outside_call_seconds{service}` | A service fails or is slow. |
 | `bifrost_jobs{status}`, `bifrost_oldest_queued_job_seconds` | Jobs pile up. They run one at a time. |
 | `bifrost_approvals_pending` | Calls wait for a human. |
@@ -232,8 +233,13 @@ and record: `python3 tests/upgrade.py record OLD/zig-out/bin/invoicing v0.10.0`.
 
 ## Capacity and retention
 
-- Writes run one at a time. [bench.md](bench.md) has latencies at a modest rate; the highest
-  rate was not measured, so measure your own ops.
+- Calls take turns at the store, writes and reads alike. On 4 slow virtual processors, with
+  100,000 records, that allowed about 3,500 requests per second with 10% writes, or 9,000 with
+  `.trace = .writes`, and 2,000 writes ([bench.md](bench.md)). Yours depend on your ops and disk:
+  watch the rate of `bifrost_store_hold_seconds_sum`.
+- An op that reads a whole table stops all others meanwhile, also as a job: about 0.1 s per
+  100,000 records. Read by an index or a page at a time, and give an op that must read much
+  `.trace = .writes` (or `.errors`): its trace holds everything it read.
 - A call that waits for a service occupies a thread. `.httpz` has 256: beyond that many slow
   calls at once, every other request waits, the health check too. `.std_io` starts a thread
   per connection.

@@ -148,6 +148,12 @@ bench transport="httpz" seconds="5":
     zig build bench -Doptimize=ReleaseSafe --prefix zig-out/bench
     python3 bench/load.py zig-out/bench/bin/bench {{transport}} {{seconds}}
 
+# The target workload of docs/bench.md and the server's limits: 3 runs of 3 s per row, about
+# 8 minutes. Run nothing else meanwhile.
+bench-matrix transport="httpz" runs="3" seconds="3":
+    zig build bench -Doptimize=ReleaseSafe --prefix zig-out/bench
+    python3 bench/matrix.py zig-out/bench/bin/bench {{transport}} {{runs}} {{seconds}}
+
 # Build the optional Elm ledger and serve it at /ui.
 ledger transport="httpz":
     cd examples/invoicing/web && elm make Main.elm --optimize --output=app.js

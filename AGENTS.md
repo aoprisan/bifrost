@@ -74,6 +74,7 @@ sim/norn            separate package: a bifrost server and clients in a norn wor
 | `just access` | `tests/access.py`: who can call, read and subscribe to what, on both transports (`docs/deployment.md`). |
 | `just upgrade` | `tests/upgrade.py`: databases written by released versions, and a backup and restore (`just upgrade std_io`). |
 | `just bench` | `bench/`: latency of reads and writes at a fixed rate, with and without slow outside calls (`docs/bench.md`). |
+| `just bench-matrix` | The target workload of `docs/bench.md` with 100,000 records, lock and CPU use, and the highest rates (about 8 minutes). |
 
 Run `just check && just test` after every change. Never declare a milestone done with
 either failing.
