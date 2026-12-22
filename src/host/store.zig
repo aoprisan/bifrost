@@ -41,7 +41,7 @@ const schema =
     \\  input_hash TEXT NOT NULL, commit_token TEXT, status TEXT NOT NULL,
     \\  created_ns INTEGER NOT NULL, updated_ns INTEGER NOT NULL, trace TEXT NOT NULL,
     \\  response TEXT, response_status INTEGER NOT NULL DEFAULT 0,
-    \\  owner TEXT NOT NULL DEFAULT '') WITHOUT ROWID;
+    \\  owner TEXT NOT NULL DEFAULT '', starts INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
     \\CREATE INDEX IF NOT EXISTS jobs_by_key ON jobs (op, idem_key);
     \\CREATE INDEX IF NOT EXISTS jobs_by_token ON jobs (commit_token);
     \\CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs (status, created_ns);
@@ -90,6 +90,7 @@ const added_columns = [_]struct { table: []const u8, column: []const u8, sql: [:
     .{ .table = "approvals", .column = "owner", .sql = "ALTER TABLE approvals ADD COLUMN owner TEXT NOT NULL DEFAULT ''" },
     .{ .table = "idempotency", .column = "created_ns", .sql = "ALTER TABLE idempotency ADD COLUMN created_ns INTEGER NOT NULL DEFAULT 0" },
     .{ .table = "jobs", .column = "owner", .sql = "ALTER TABLE jobs ADD COLUMN owner TEXT NOT NULL DEFAULT ''" },
+    .{ .table = "jobs", .column = "starts", .sql = "ALTER TABLE jobs ADD COLUMN starts INTEGER NOT NULL DEFAULT 0" },
 };
 
 fn hasColumn(db: sqlite.Db, table: []const u8, column: []const u8) sqlite.Error!bool {
@@ -115,6 +116,10 @@ pub const Store = struct {
     claims: claims_mod.Claims = .{},
     /// Jobs being run, readable without `mutex`.
     running: Running = .{},
+    /// The server is shutting down, or one of its tasks was canceled: start no more jobs
+    /// and close connections. `error.Canceled` is delivered to a task only once, so whoever
+    /// takes it sets this for the rest. `host.serve` clears it.
+    stopping: std.atomic.Value(bool) = .init(false),
     /// Tables kept in memory (`markMemory`): in the attached in-memory database `mem`,
     /// never written to disk, empty after a restart.
     memory: [max_memory_tables][]const u8 = undefined,
@@ -277,6 +282,13 @@ pub const Store = struct {
         s.db.close();
     }
 
+    /// Whether an outside call failed with `err` because the server is stopping, and not
+    /// because of the service.
+    pub fn interrupted(s: *Store, err: anyerror) bool {
+        if (err == error.Canceled) s.stopping.store(true, .release);
+        return s.stopping.load(.acquire);
+    }
+
     /// Leave the store as a killed process leaves its database: an open transaction is
     /// rolled back, memory tables are empty, and nothing is locked or running. For
     /// simulations (norn), where the server's tasks are dropped mid-call but the store
@@ -288,6 +300,7 @@ pub const Store = struct {
         s.db.exec("DELETE FROM mem.records") catch return error.StoreFailed;
         s.mutex = .init;
         s.running = .{};
+        s.stopping = .init(false);
         s.memory_len = 0;
         s.mem_version = (try s.diskVersion()) + (1 << 40);
     }
@@ -824,9 +837,11 @@ pub const Job = struct {
     response_status: u16 = 0,
     /// The subject who started it, for an op with `Route.auth`; "" otherwise.
     owner: []const u8 = "",
+    /// Runs begun and not ended by an orderly shutdown (`App.max_job_starts`).
+    starts: u32 = 0,
 };
 
-const job_columns = "id, op, idem_key, input, input_hash, commit_token, status, created_ns, updated_ns, trace, response, response_status, owner";
+const job_columns = "id, op, idem_key, input, input_hash, commit_token, status, created_ns, updated_ns, trace, response, response_status, owner, starts";
 
 fn jobRow(st: sqlite.Stmt, arena: std.mem.Allocator) Error!Job {
     return .{
@@ -843,12 +858,13 @@ fn jobRow(st: sqlite.Stmt, arena: std.mem.Allocator) Error!Job {
         .response = try st.text(arena, 10),
         .response_status = @intCast(st.int(11)),
         .owner = (try st.text(arena, 12)) orelse "",
+        .starts = @intCast(st.int(13)),
     };
 }
 
 pub fn saveJob(s: *Store, j: Job) Error!void {
-    s.db.run("INSERT OR REPLACE INTO jobs (" ++ job_columns ++ ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", .{
-        j.id, j.op, j.idem_key, j.input, j.input_hash, j.commit_token, j.status, j.created_ns, j.updated_ns, j.trace, j.response, @as(i64, j.response_status), j.owner,
+    s.db.run("INSERT OR REPLACE INTO jobs (" ++ job_columns ++ ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", .{
+        j.id, j.op, j.idem_key, j.input, j.input_hash, j.commit_token, j.status, j.created_ns, j.updated_ns, j.trace, j.response, @as(i64, j.response_status), j.owner, @as(i64, j.starts),
     }) catch return error.StoreFailed;
 }
 
@@ -1073,6 +1089,8 @@ pub const Tx = struct {
     /// What this run tried, in order.
     attempts: std.ArrayList(Attempt) = .empty,
     /// Why the handler's result does not count: it was stopped and must run again.
+    /// An outside call was cut short because the server is stopping.
+    interrupted: bool = false,
     halted: ?Halt = null,
     /// Outside calls made (or, in `.plan` mode, planned), in order.
     calls: std.ArrayList(ExternalCall) = .empty,
@@ -1380,7 +1398,10 @@ pub const Tx = struct {
                 tx.halted = .{ .outside = .{ .request = req, .money = moves_money } };
                 return error.ExternalFailed;
             }
-            break :blk ext.call(ext.ctx, req) catch return error.ExternalFailed;
+            break :blk ext.call(ext.ctx, req) catch |err| {
+                tx.interrupted = tx.store.interrupted(err);
+                return error.ExternalFailed;
+            };
         };
         try tx.calls.append(tx.arena, .{ .service = service, .request = request, .response = response, .money = if (moves_money) true else null });
         return response;

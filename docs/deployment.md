@@ -51,14 +51,16 @@ WantedBy=multi-user.target
 
 - `.httpz` finishes the calls it has, outside calls included: give it longer than the slowest
   service may take (`TimeoutStopSec`).
-- `.std_io` stops at once. A call that was waiting for a service answers a retryable 500 and
+- `.std_io` stops at once. A call that was waiting for a service answers 503 `shutting_down` and
   nothing is applied. The service may have acted: a retry sends it the same key.
-- Killing it loses no committed call. A job that was running starts again, with the same key
-  for its outside calls.
+- On both, a running job that waits for a service is cut short, and waiting jobs are left.
+  They run after the restart, the first with the same key for its outside calls. A job that
+  only computes is finished first.
+- Killing it loses no committed call. A job that was running starts again, as above.
 
-**A job that crashes the process** runs again at every start and crashes it again. There is
-no limit on attempts yet. Until there is, stop the server and end the job by hand:
-`sqlite3 app.sqlite "UPDATE jobs SET status='failed' WHERE id='job_...'"`.
+**A job during which the process dies** three times is given up: it fails with
+`job_abandoned`, a warning is logged, and the next job runs. Orderly stops do not count.
+Nothing it wrote was applied, but an outside service it calls may have acted.
 
 ## TLS and what to expose
 

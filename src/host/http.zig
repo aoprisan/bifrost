@@ -40,6 +40,7 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const host.App, options: 
 fn stopOnShutdown(io: std.Io, app: *const host.App, sd: *const host.Shutdown, server: *httpz.Server(*Adapter)) void {
     sd.wait(io) catch return;
     std.log.info("bifrost: shutting down", .{});
+    app.store.stopping.store(true, .release);
     if (app.hub) |h| h.closeAll(1001);
     io.sleep(.fromNanoseconds(2 * host.job_poll_ns), .awake) catch {};
     server.stop();
