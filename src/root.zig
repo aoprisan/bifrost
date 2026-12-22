@@ -1468,6 +1468,7 @@ pub fn routes(comptime ops: anytype) [ops.len]host.Route {
                 .call = Adapter(O, contract.handlerOf(entry)).call,
                 .idempotency_key_required = O.idempotency_mode == .key_required,
                 .gated_effects = gatedEffects(O),
+                .reads_only = readsOnly(O),
                 .job = O.job,
                 .cost = O.cost orelse 0,
                 .http = O.http,
@@ -1497,6 +1498,13 @@ pub fn routes(comptime ops: anytype) [ops.len]host.Route {
 }
 
 /// The declared effects of `O` that need a human's approval.
+fn readsOnly(comptime O: type) bool {
+    comptime {
+        for (O.declared_effects) |e| if (e != .read) return false;
+        return true;
+    }
+}
+
 fn gatedEffects(comptime O: type) []const host.EffectKind {
     comptime {
         var out: []const host.EffectKind = &.{};
