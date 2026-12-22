@@ -3,6 +3,28 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-22: `ctx.query` filters, orders and pages records, and `pub const indexes` on a
+  record type makes it fast. Records stay JSON in one table, so an index is a partial
+  SQLite index on `json_extract` of its members. Without statistics SQLite often prefers
+  the primary key to such an index, so bifrost chooses the index and names it in the SQL
+  (`INDEXED BY`); if another process dropped it, the query scans. With 100,000 records a
+  filtered, ordered page of 10 took 194 ms by scan and 0.15 ms by index (debug build).
+  - The worker builds an index the first time the record type is used, under the store
+    lock (about half a second for 100,000 records), and drops ones the type no longer
+    declares. Until then queries scan and answer the same.
+  - Cursors hold the last id and order member, not a position, so records added or
+    removed between pages never shift the rest. Text sorts by bytes, not by a language's
+    rules. Integers above 2^63 compare as floating point.
+  - The read is recorded with one record past the page, so a replay also knows whether a
+    next page exists. Like `list`, a query is not re-checked at commit (only reads by id
+    make a plan stale); the doc comment of `ctx.find` claimed otherwise and is corrected.
+  - `error.InvalidCursor` joins `FrameworkError`: 400 `invalid_input` at `/cursor`. An op
+    that already declared an error of that name now gets this answer for it.
+  - In the example `invoice.list`, `next_cursor` is no longer the last invoice's id but
+    opaque text; a cursor handed out by an older version answers that 400.
+  - The garden example's `market.list` and `swaps.list` promised newest and oldest first
+    but went by id, which is a hash; they now order by time.
+
 - 2026-12-22: Calls are forgotten 30 days after they ended (`ServeOptions.retry_window_ns`;
   0 keeps them forever, as before). Only traces used to be pruned, so the database grew
   with every write. Stored answers, finished jobs and decided or expired approvals go

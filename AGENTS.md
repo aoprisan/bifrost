@@ -15,6 +15,7 @@ src/host/root.zig   bifrost_host: App.handle (routing, envelope, plan/commit, id
 src/host/rest.zig   REST bindings: rules, route matching, input assembly, REST responses, OpenAPI
 src/host/live.zig   the live channel: WebSocket hub, presence, notices after commit
 src/host/store.zig  SQLite records, Tx (reads, writes, derived ids), plans, idempotency rows
+src/host/query.zig  filters, order, cursors and indexes behind Tx.select and Ctx.query
 src/host/sqlite.zig hand-declared SQLite binding (amalgamation compiled by build.zig)
 src/host/http.zig   host.Transport on http.zig; the only file that imports httpz
 src/host/io_http.zig host.IoTransport on std.Io.net + std.http.Server (runs under norn)
@@ -35,7 +36,7 @@ sim/norn            separate package: a bifrost server and clients in a norn wor
 1. **Zig 0.17 only.** All I/O takes an `std.Io` parameter. Never call blocking APIs that
    bypass `Io`. Never use `std.time.timestamp()` or a global PRNG: time and randomness
    come from `Io` so simulation stays deterministic.
-2. **Handlers never touch I/O.** They receive `*Ctx` and use `ctx.read`, `ctx.list`,
+2. **Handlers never touch I/O.** They receive `*Ctx` and use `ctx.read`, `ctx.list`, `ctx.query`,
    `ctx.insert`, `ctx.update`, `ctx.delete`, `ctx.external` and `ctx.money` (outside
    services, implemented outside `ops/`). A handler file that imports `std.net`, `std.fs` or
    `std.http` is a bug. `bifrost check` must flag it.
@@ -220,6 +221,13 @@ Design and the spike that motivated it: `docs/feeds.md`.
       `ServeOptions.retry_window_ns` (30 days) after they ended (`Store.prune`, run by
       `host.runWorker` on both transports). Checked 2026-12-22 by host tests with two
       identities and an anonymous caller, and by opening a v0.9.0 database.
+
+- [x] **Queries and indexes.** `ctx.query` (filters, ranges, `bf.given`, order by a
+      member, cursors) and `pub const indexes` on record types, built by the worker as
+      SQLite expression indexes; `ServeOptions.indexes` for galdr. Rules `query-*`.
+      Checked 2026-12-22 by a randomized comparison with a model (with and without
+      indexes, on disk and in memory), query plans, replays, and the examples on both
+      transports.
 
 ## Definition of done
 
