@@ -73,6 +73,8 @@ sim/norn            separate package: a bifrost server and clients in a norn wor
 | `just crash` | `tests/crash.py`: kills a server around its outside calls, once per way a call can run (`just crash std_io`). |
 | `just access` | `tests/access.py`: who can call, read and subscribe to what, on both transports (`docs/deployment.md`). |
 | `just upgrade` | `tests/upgrade.py`: databases written by released versions, and a backup and restore (`just upgrade std_io`). |
+| `just walkthrough` | `tests/walkthrough.py`: the README's "Getting started" in a fresh app, its contract snapshot and its generated guide. |
+| `just doctor` | Installed tools against the versions CI uses. |
 | `just bench` | `bench/`: latency of reads and writes at a fixed rate, with and without slow outside calls (`docs/bench.md`). |
 | `just bench-matrix` | The target workload of `docs/bench.md` with 100,000 records, lock and CPU use, and the highest rates (about 8 minutes). |
 

@@ -70,3 +70,4 @@ jobs:
       - run: just access
       - run: just upgrade
       - run: just upgrade std_io
+      - run: just walkthrough

@@ -73,7 +73,7 @@ zig init --minimal
 ```
 
 ```bash
-zig fetch --save=bifrost https://github.com/aoprisan/bifrost/archive/refs/tags/v0.5.0.tar.gz
+zig fetch --save=bifrost https://github.com/aoprisan/bifrost/archive/refs/tags/v0.9.0.tar.gz
 ```
 
 Replace `build.zig` with the following. It builds the app, installs the `bifrost` CLI
@@ -259,14 +259,17 @@ bifrost is the middle of three repositories that make one web framework:
 
 ## Working on bifrost
 
+You need Zig 0.17.1 (0.17.0 works too), [just](https://just.systems), Python 3 and, for the
+contract suite, [Hurl](https://hurl.dev) 8.1.0. `just doctor` says what is missing.
+
 `just check` builds, checks formatting and lints. `just test` runs the unit tests.
 `just conformance` runs the contract suite. `AGENTS.md` describes the architecture,
 the rules and the milestones.
 
 ## Status
 
-0.9.0 adds [embedded sites and the Elm ledger](#embed-a-browser-app). Public API names are kept stable, and any change is recorded in
-`docs/DECISIONS.md`. Op tests run on `host.Sim`. `sim/norn` runs a bifrost server on the
+0.9.0 adds [embedded sites and the Elm ledger](#embed-a-browser-app). Public API names are kept stable:
+[docs/compatibility.md](docs/compatibility.md) says what you can rely on when you upgrade. Op tests run on `host.Sim`. `sim/norn` runs a bifrost server on the
 `std_io` transport and its clients in a
 [norn](https://github.com/aoprisan/norn) world, through partitions and swarm faults
 (`just test-norn`), and kills the server mid-call. SQLite does its own I/O, which norn
