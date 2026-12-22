@@ -42,10 +42,10 @@ Run alongside step 2.
 
 ## 4. Measure contention before changing concurrency
 
-[Store](../src/host/store.zig) holds one mutex across a handler's transaction, outside calls included. Running jobs retain it while a separate progress board serves polls. An unrelated read therefore waits for the whole of a job's outside call.
+[Store](../src/host/store.zig) holds one mutex across a handler's transaction. It used to hold it during outside calls too; [the benchmark](bench.md) showed that one slow service stopped every other request, so a call now releases it and holds claims on its records instead ([DECISIONS.md](DECISIONS.md), 2026-12-22).
 
-- [ ] Add `just bench` with a repeatable fixture, a fresh SQLite database and a controlled slow outside service. Use both transports in ReleaseSafe mode.
-- [ ] Send requests at a fixed arrival rate and count latency from when each was due. A client that waits for its answer before sending again records one slow sample per stall, so percentiles hide it.
+- [x] Add `just bench` with a repeatable fixture, a fresh SQLite database and a controlled slow outside service. Use both transports in ReleaseSafe mode.
+- [x] Send requests at a fixed arrival rate and count latency from when each was due. A client that waits for its answer before sending again records one slow sample per stall, so percentiles hide it.
 - [ ] Run reads, mixed reads and writes, and reads during a slow job at 1, 8 and 32 concurrent connections. Repeat with `ServeOptions.trace` at `.all` (the default, where every read also writes a trace) and `.writes`. Measure job polling separately. Use unique keys for writes and a separate retry workload.
 - [ ] Record hardware, dataset size, warm-up, duration, requests per second, p50/p95/p99 and maximum latency and errors across three runs, and latency within the job's window on its own. Measure lock wait and hold time separately using injected `std.Io` clocks. Keep instrumentation opt-in.
 

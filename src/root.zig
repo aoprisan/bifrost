@@ -677,6 +677,12 @@ pub const Ctx = struct {
     /// replay, the recorded response. The call and its response are recorded in the
     /// trace and listed as an `external` effect. A failure (or a response that does not
     /// decode as `E.Response`) is `error.ExternalFailed`: 500, retryable, nothing applied.
+    ///
+    /// The server goes on with other calls while the service answers. For that a live
+    /// handler is stopped here, its writes undone, and run again from the start once the
+    /// answer is there, so a handler must depend on nothing but `ctx` and its input.
+    /// Until the call ends, others wait before they write what it read or wrote, or take
+    /// it to an outside service themselves; a list or query counts as its whole table.
     pub fn external(ctx: *Ctx, comptime E: type, req_value: E.Request) FrameworkError!E.Response {
         try ctx.need(.external);
         const req = try std.json.Stringify.valueAlloc(ctx.arena, req_value, .{});
@@ -945,7 +951,7 @@ fn callCommand(init: std.process.Init, comptime ops: anytype, options: host.Serv
     const path = try arena.dupeSentinel(u8, options.db_path, 0);
     var store = try host.Store.open(path);
     defer store.close();
-    const app: host.App = .{ .io = init.io, .routes = &table, .store = &store, .externals = options.externals, .auto_approve = options.auto_approve };
+    const app: host.App = .{ .io = init.io, .routes = &table, .store = &store, .externals = options.externals, .auto_approve = options.auto_approve, .hold_lock = true };
     const res = app.handle(arena, .{
         .method = .POST,
         .path = try std.fmt.allocPrint(arena, "/op/{s}", .{args[0]}),
@@ -966,7 +972,7 @@ fn approvalsCommand(init: std.process.Init, comptime ops: anytype, options: host
     const path = try arena.dupeSentinel(u8, options.db_path, 0);
     var store = try host.Store.open(path);
     defer store.close();
-    const app: host.App = .{ .io = init.io, .routes = &table, .store = &store, .externals = options.externals };
+    const app: host.App = .{ .io = init.io, .routes = &table, .store = &store, .externals = options.externals, .hold_lock = true };
 
     const sub: []const u8 = if (args.len > 0) args[0] else "list";
     if (std.mem.eql(u8, sub, "list")) {

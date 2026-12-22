@@ -258,6 +258,7 @@ pub const ServeOptions = struct {
 /// The live channel (`ServeOptions.live`, `Tx.notify`).
 pub const live = live_mod;
 const live_mod = @import("live.zig");
+const claims_mod = @import("claims.zig");
 
 /// The answer to a cursor `Tx.select` cannot use: the caller's mistake.
 pub fn invalidCursor() Problem {
@@ -656,6 +657,10 @@ pub const App = struct {
     /// Who a caller is for `cost_budget` (`Request.caller` when null).
     caller_of: ?CallerFn = null,
     /// Outside services reachable through `Tx.external`.
+    /// Hold the store lock while outside services answer, as before 0.10. For a process
+    /// beside the server (`<app> approvals approve`): the server cannot see its claims,
+    /// but the database lock it then keeps stops the server's writes.
+    hold_lock: bool = false,
     externals: ?Externals = null,
     /// Cross-origin calls allowed (`Cors`); null: no CORS headers are sent.
     cors: ?Cors = null,
@@ -1078,7 +1083,7 @@ pub const App = struct {
         const started = std.Io.Clock.real.now(app.io).nanoseconds;
         app.store.mutex.lockUncancelable(app.io);
         defer app.store.mutex.unlock(app.io);
-        var rec: Recording = .{};
+        var rec: Recording = .{ .budget = app.awaitBudget(r, caller) };
         const res = if (try app.overBudget(arena, r, caller, trace)) |refused|
             refused
         else
@@ -1496,18 +1501,32 @@ pub const App = struct {
         /// Set by the caller before a job's run: the job the handler's `Tx.progress`
         /// reports to. An input, kept when the rest is filled in.
         job_id: ?[]const u8 = null,
+        /// Set by the caller: whose budget the call spends (`awaitBudget`).
+        budget: ?[]const u8 = null,
         /// The subject of a call refused before its body said who made it (`ownerOf`).
         subject: ?[]const u8 = null,
         /// Credentials the call issued: the trace holds "<credential>" in their place.
         issued: []const []const u8 = &.{},
     };
 
-    /// `run` without the lock and the trace. `id_seed` overrides the seed for new
+    /// `run` with the lock held already and without the trace. `id_seed` overrides the seed for new
     /// ids (trace replay); otherwise it is the key, or random.
     /// `now_ns` likewise overrides the call's clock, and `recorded_externals` the
     /// responses of outside calls (trace replay).
+    ///
+    /// A live call releases the store lock while an outside service answers: the handler
+    /// is stopped at the call, its transaction rolled back, and it runs again from the
+    /// start once the answer is there. Meanwhile the call holds claims (claims.zig) on
+    /// what it read and wrote, its key and its caller's budget.
     fn execute(app: *const App, arena: std.mem.Allocator, r: Route, mode: Mode, body: []const u8, key: ?[]const u8, trace: []const u8, id_seed: ?[]const u8, now_ns: ?i64, recorded_externals: ?[]const store_mod.ExternalCall, rec: *Recording) !Response {
+        const claims = &app.store.claims;
         const input_hash = try inputHash(arena, body);
+        var holder: claims_mod.Holder = .{};
+        defer claims.release(app.io, &holder);
+        const for_real = mode == .live and recorded_externals == null;
+        const key_item: ?claims_mod.Item = if (key) |k| .{ .table = "\x00key", .id = try std.fmt.allocPrint(arena, "{s}\x00{s}", .{ r.name, k }) } else null;
+        // The same call, sent again while the first is outside, waits for its answer.
+        if (for_real) if (key_item) |item| claims.wait(app.io, &app.store.mutex, &holder, item) catch unreachable; // holds nothing yet
         if (r.idempotency_key_required and id_seed == null) {
             if (try app.store.recall(arena, r.name, key.?)) |m| {
                 if (!std.mem.eql(u8, m.input_hash, input_hash)) return problemResponse(arena, trace, keyReused(r.name));
@@ -1516,26 +1535,56 @@ pub const App = struct {
             }
         }
 
-        try app.store.begin();
-        var done = false;
-        defer if (!done) app.store.rollback();
-
-        var tx: Tx = .{
-            .store = app.store,
-            .arena = arena,
-            .mode = mode,
-            .op = r.name,
-            .id_seed = id_seed orelse key orelse try app.randomHex(arena, 16),
-            .externals = app.externals,
-            .io = app.io,
-            .recorded_externals = recorded_externals,
-            .job_id = rec.job_id,
-        };
+        const seed = id_seed orelse key orelse try app.randomHex(arena, 16);
         const now: i64 = now_ns orelse @intCast(std.Io.Clock.real.now(app.io).nanoseconds);
-        tx.now_ns = now;
-        const call: Call = .{ .arena = arena, .mode = mode, .body = body, .idempotency_key = key, .now_ns = now, .tx = &tx };
-        const outcome = r.call(&call);
-        rec.* = .{ .id_seed = tx.id_seed, .now_ns = now, .reads = tx.observed.items, .executed = true, .externals = tx.calls.items, .job_id = rec.job_id, .issued = tx.issued.items };
+        const inputs = .{ .job_id = rec.job_id, .budget = rec.budget };
+        var known: []const store_mod.Attempt = &.{};
+        var rounds: usize = 0;
+        var done = false;
+        var tx: Tx = undefined;
+        const outcome = while (true) : (rounds += 1) {
+            try app.store.begin();
+            tx = .{
+                .store = app.store,
+                .arena = arena,
+                .mode = mode,
+                .op = r.name,
+                .id_seed = seed,
+                .now_ns = now,
+                .externals = app.externals,
+                .io = app.io,
+                .recorded_externals = recorded_externals,
+                .job_id = inputs.job_id,
+                .leaves = for_real and !app.hold_lock and rounds < max_rounds,
+                .holder = &holder,
+                .known = known,
+            };
+            const call: Call = .{ .arena = arena, .mode = mode, .body = body, .idempotency_key = key, .now_ns = now, .tx = &tx };
+            const outcome = r.call(&call);
+            const halt = tx.halted orelse break outcome;
+            app.store.rollback();
+            switch (halt) {
+                .blocked => |item| claims.wait(app.io, &app.store.mutex, &holder, item) catch return problemResponse(arena, trace, deadlocked()),
+                .outside => |out| {
+                    if (try app.claimAll(arena, &holder, &tx, key_item, inputs.budget)) |taken| {
+                        claims.wait(app.io, &app.store.mutex, &holder, taken) catch return problemResponse(arena, trace, deadlocked());
+                        // What it read may have changed: decide again before going outside.
+                        known = tx.attempts.items;
+                        continue;
+                    }
+                    const response: ?[]const u8 = blk: {
+                        app.store.mutex.unlock(app.io);
+                        defer app.store.mutex.lockUncancelable(app.io);
+                        const ext = app.externals.?;
+                        break :blk ext.call(ext.ctx, out.request) catch null;
+                    };
+                    try tx.attempts.append(arena, .{ .service = out.request.service, .request = out.request.request, .money = out.money, .response = response });
+                },
+            }
+            known = tx.attempts.items;
+        };
+        defer if (!done) app.store.rollback();
+        rec.* = .{ .id_seed = tx.id_seed, .now_ns = now, .reads = tx.observed.items, .executed = true, .externals = tx.calls.items, .job_id = inputs.job_id, .budget = inputs.budget, .issued = tx.issued.items };
         const data, const next_cursor = switch (outcome) {
             .err => |p| return problemResponse(arena, trace, p),
             .ok => |ok| .{ ok.data, ok.next_cursor },
@@ -1580,13 +1629,55 @@ pub const App = struct {
         }
     }
 
+    /// Runs of one handler that may leave the store lock; after that it is held.
+    const max_rounds = 64;
+
+    /// Claim for `h` everything `tx` read and wrote, its key and budget; or claim nothing
+    /// and return an item another call holds.
+    fn claimAll(app: *const App, arena: std.mem.Allocator, h: *claims_mod.Holder, tx: *const Tx, key_item: ?claims_mod.Item, budget: ?[]const u8) !?claims_mod.Item {
+        var items: std.ArrayList(claims_mod.Item) = .empty;
+        if (key_item) |i| try items.append(arena, i);
+        if (budget) |who| try items.append(arena, budgetItem(who));
+        for (tx.observed.items) |o| {
+            // Written by the host at every request with a credential, not by calls.
+            if (std.mem.eql(u8, o.table, Store.seen_table)) continue;
+            try items.append(arena, .{ .table = o.table, .id = if (o.kind == .get) o.id else null });
+        }
+        for (tx.writes.items) |w| try items.append(arena, .{ .table = w.table, .id = w.id });
+        for (items.items) |i| if (app.store.claims.conflict(h, i) != null) return i;
+        for (items.items) |i| try app.store.claims.add(arena, h, i);
+        return null;
+    }
+
+    fn budgetItem(caller: []const u8) claims_mod.Item {
+        return .{ .table = "\x00budget", .id = caller };
+    }
+
+    /// Wait for a call of `caller` that is outside and not charged yet, so its budget is
+    /// not spent twice; whose budget a call of `r` spends, or null.
+    fn awaitBudget(app: *const App, r: Route, caller: ?[]const u8) ?[]const u8 {
+        if (r.cost == 0 or app.cost_budget == null) return null;
+        const who = caller orelse "-";
+        var h: claims_mod.Holder = .{};
+        app.store.claims.wait(app.io, &app.store.mutex, &h, budgetItem(who)) catch unreachable; // holds nothing
+        return who;
+    }
+
+    /// Two calls outside each needed what the other holds; this one gives way.
+    fn deadlocked() Problem {
+        var p = Problem.framework(500, "internal", "Conflicting calls");
+        p.detail = "another call holds records this one needs while it waits for this one; nothing was applied, retry with the same Idempotency-Key";
+        p.retryable = true;
+        return p;
+    }
+
     /// `POST /op/{name}/commit`: apply exactly the planned writes, or 409/410.
     fn commitPlan(app: *const App, arena: std.mem.Allocator, body: []const u8, key: ?[]const u8, trace: []const u8, r: Route, req: Request) !Response {
         const caller = req.caller;
         const started = std.Io.Clock.real.now(app.io).nanoseconds;
         app.store.mutex.lockUncancelable(app.io);
         defer app.store.mutex.unlock(app.io);
-        var rec: Recording = .{};
+        var rec: Recording = .{ .budget = app.awaitBudget(r, caller) };
         const res = if (try app.overBudget(arena, r, caller, trace)) |refused|
             refused
         else
@@ -1609,6 +1700,21 @@ pub const App = struct {
         // A retried commit of a job op: the job it started, or the job's response.
         if (r.job and !in_job) if (try store_mod.jobForToken(app.store, arena, in.commit_token)) |j| {
             if (try jobReplay(arena, j, j.input_hash, trace)) |res| return res;
+        };
+
+        // Records of the plan that a call outside has claimed: wait, then check the plan.
+        if (try app.store.loadPlan(arena, in.commit_token)) |p| if (p.externals.len == 0) {
+            var none: claims_mod.Holder = .{};
+            var free = false;
+            while (!free) {
+                free = true;
+                for (p.writes) |w| {
+                    const item: claims_mod.Item = .{ .table = w.table, .id = w.id };
+                    if (app.store.claims.conflict(null, item) == null) continue;
+                    app.store.claims.wait(app.io, &app.store.mutex, &none, item) catch unreachable; // holds nothing
+                    free = false; // another may have been claimed meanwhile
+                }
+            }
         };
 
         try app.store.begin();
@@ -4058,3 +4164,232 @@ test "credentials: issued, required, injected as _caller, redacted in traces; no
 
 /// Trusted public files served after API routing.
 pub const Site = @import("site.zig").Site;
+
+/// Ops on invoices whose service answers only when the test says so.
+const outside_test = struct {
+    const Service = struct {
+        entered: std.Io.Semaphore = .{},
+        answer: std.Io.Semaphore = .{},
+        calls: std.atomic.Value(usize) = .init(0),
+        fail: bool = false,
+
+        fn call(ctx: ?*const anyopaque, req: ExternalRequest) anyerror![]const u8 {
+            const s: *Service = @ptrCast(@alignCast(@constCast(ctx.?)));
+            _ = s.calls.fetchAdd(1, .monotonic);
+            s.entered.post(req.io);
+            try s.answer.wait(req.io);
+            if (s.fail) return error.Down;
+            return "{\"ok\":true}";
+        }
+    };
+
+    const In = struct { id: []const u8, then: []const u8 = "" };
+    const paid = "{\"paid\":true}";
+    const unpaid = "{\"paid\":false}";
+
+    fn input(c: *const Call) !In {
+        return std.json.parseFromSliceLeaky(In, c.arena, c.body, .{});
+    }
+
+    fn failed(err: anyerror) Outcome {
+        return .{ .err = Problem.framework(500, "internal", @errorName(err)) };
+    }
+
+    /// Charge for an unpaid invoice, then mark it (and with `then`, another) paid.
+    fn pay(c: *const Call) Outcome {
+        return payOr(c) catch |e| failed(e);
+    }
+    fn payOr(c: *const Call) !Outcome {
+        const in = try input(c);
+        const inv = (try c.tx.get("invoice", in.id)) orelse return .{ .err = Problem.framework(404, "not_found", "No invoice") };
+        if (std.mem.eql(u8, inv, paid)) return .{ .err = Problem.framework(409, "already_paid", "Already paid") };
+        _ = try c.tx.external("pay", c.body, "{}");
+        try c.tx.update("invoice", in.id, paid);
+        if (in.then.len > 0) try c.tx.update("invoice", in.then, paid);
+        return .{ .ok = .{ .data = "{}" } };
+    }
+
+    /// A token and random bytes that the outside call is told: they must survive it.
+    fn invite(c: *const Call) Outcome {
+        return inviteOr(c) catch |e| failed(e);
+    }
+    fn inviteOr(c: *const Call) !Outcome {
+        const token = try c.tx.issueCredential("ana");
+        const code = try c.tx.randomBytes(4);
+        const told = try std.json.Stringify.valueAlloc(c.arena, .{ token, code }, .{});
+        _ = try c.tx.external("mail", told, "{}");
+        return .{ .ok = .{ .data = told } };
+    }
+
+    fn touch(c: *const Call) Outcome {
+        const in = input(c) catch |e| return failed(e);
+        c.tx.update("invoice", in.id, unpaid) catch |e| return failed(e);
+        return .{ .ok = .{ .data = "{}" } };
+    }
+    fn read(c: *const Call) Outcome {
+        const in = input(c) catch |e| return failed(e);
+        return .{ .ok = .{ .data = (c.tx.get("invoice", in.id) catch |e| return failed(e)) orelse "null" } };
+    }
+    const routes = [_]Route{
+        .{ .name = "pay", .call = pay, .idempotency_key_required = true, .cost = 1 },
+        .{ .name = "invite", .call = invite, .idempotency_key_required = true },
+        .{ .name = "touch", .call = touch, .idempotency_key_required = true },
+        .{ .name = "read", .call = read },
+    };
+
+    const World = struct {
+        arena_state: std.heap.ArenaAllocator = .init(testing.allocator),
+        store: Store,
+        svc: Service = .{},
+
+        fn init() !World {
+            var w: World = .{ .store = try Store.open(":memory:") };
+            for ([_][]const u8{ "a", "b", "c" }) |id| try w.store.put("invoice", id, unpaid);
+            return w;
+        }
+        fn deinit(w: *World) void {
+            w.store.close();
+            w.arena_state.deinit();
+        }
+        fn app(w: *World) App {
+            return .{ .io = testing.io, .routes = &routes, .store = &w.store, .externals = .{ .ctx = &w.svc, .call = Service.call } };
+        }
+        fn start(w: *World, comptime op: []const u8, body: []const u8, key: []const u8) !std.Io.Future(u16) {
+            return testing.io.concurrent(send, .{ w, "/op/" ++ op, body, key });
+        }
+        fn send(w: *World, path: []const u8, body: []const u8, key: []const u8) u16 {
+            var state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+            defer state.deinit();
+            const a = w.app();
+            return a.handle(state.allocator(), .{ .method = .POST, .path = path, .body = body, .idempotency_key = key }).status;
+        }
+        fn invoice(w: *World, id: []const u8) ![]const u8 {
+            w.store.mutex.lockUncancelable(testing.io);
+            defer w.store.mutex.unlock(testing.io);
+            var tx: Tx = .{ .store = &w.store, .arena = w.arena_state.allocator(), .mode = .plan, .op = "", .id_seed = "" };
+            return (try tx.get("invoice", id)).?;
+        }
+        /// Until `n` calls wait for claims.
+        fn awaitBlocked(w: *World, n: usize) !void {
+            while (w.store.claims.released.state.load(.monotonic).waiters < n) try testing.io.sleep(.fromMilliseconds(1), .awake);
+        }
+    };
+};
+
+test "outside calls: reads and unrelated writes go on; the same record and the same key wait" {
+    var w = try outside_test.World.init();
+    defer w.deinit();
+    const io = testing.io;
+    var first = try w.start("pay", "{\"id\":\"a\"}", "k1");
+    try w.svc.entered.wait(io);
+    // The store is free: these would hang for good otherwise.
+    try testing.expectEqual(@as(u16, 200), w.send("/op/read", "{\"id\":\"a\"}", ""));
+    try testing.expectEqual(@as(u16, 200), w.send("/op/touch", "{\"id\":\"b\"}", "t1"));
+
+    var retry = try w.start("pay", "{\"id\":\"a\"}", "k1");
+    var other = try w.start("pay", "{\"id\":\"a\"}", "k2");
+    var write = try w.start("touch", "{\"id\":\"a\"}", "t2");
+    try w.awaitBlocked(3);
+    try testing.expectEqualStrings(outside_test.unpaid, try w.invoice("a"));
+    w.svc.answer.post(io);
+    try testing.expectEqual(@as(u16, 200), first.await(io));
+    try testing.expectEqual(@as(u16, 200), retry.await(io));
+    // "touch" sets it back to unpaid: whichever of the two was first, never two charges
+    // for one unpaid state.
+    w.svc.answer.post(io);
+    try testing.expectEqual(@as(u16, 200), write.await(io));
+    const again = other.await(io);
+    try testing.expect(again == 409 or again == 200);
+    try testing.expectEqual(@as(usize, if (again == 200) 2 else 1), w.svc.calls.load(.monotonic));
+    try testing.expectEqual(@as(?*claims_mod.Holder, null), w.store.claims.first);
+}
+
+test "outside calls: many payments of the same invoices charge each once" {
+    var w = try outside_test.World.init();
+    defer w.deinit();
+    const io = testing.io;
+    w.svc.answer = .{ .permits = 1000 };
+    var calls: [24]std.Io.Future(u16) = undefined;
+    for (&calls, 0..) |*c, i| {
+        const body = ([_][]const u8{ "{\"id\":\"a\"}", "{\"id\":\"b\"}", "{\"id\":\"c\"}" })[i % 3];
+        c.* = try w.start("pay", body, try std.fmt.allocPrint(w.arena_state.allocator(), "k{d}", .{i}));
+    }
+    var ok: usize = 0;
+    for (&calls) |*c| switch (c.await(io)) {
+        200 => ok += 1,
+        409 => {},
+        else => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqual(@as(usize, 3), ok);
+    try testing.expectEqual(@as(usize, 3), w.svc.calls.load(.monotonic));
+}
+
+test "outside calls: two that need each other's records end; the refused one can be retried" {
+    var w = try outside_test.World.init();
+    defer w.deinit();
+    const io = testing.io;
+    var one = try w.start("pay", "{\"id\":\"a\",\"then\":\"b\"}", "k1");
+    var two = try w.start("pay", "{\"id\":\"b\",\"then\":\"a\"}", "k2");
+    try w.svc.entered.wait(io);
+    try w.svc.entered.wait(io);
+    w.svc.answer.post(io);
+    w.svc.answer.post(io);
+    const s1 = one.await(io);
+    const s2 = two.await(io);
+    try testing.expectEqual(@as(u16, 700), s1 + s2);
+    try testing.expectEqualStrings(outside_test.paid, try w.invoice("a"));
+    try testing.expectEqualStrings(outside_test.paid, try w.invoice("b"));
+    const key: []const u8, const body: []const u8 = if (s1 == 500) .{ "k1", "{\"id\":\"a\",\"then\":\"b\"}" } else .{ "k2", "{\"id\":\"b\",\"then\":\"a\"}" };
+    try testing.expectEqual(@as(u16, 409), w.send("/op/pay", body, key));
+}
+
+test "outside calls: a budget is not spent twice; a failed service applies nothing" {
+    var w = try outside_test.World.init();
+    defer w.deinit();
+    const io = testing.io;
+    const arena = w.arena_state.allocator();
+    var app = w.app();
+    app.cost_budget = .{ .units = 1 };
+    const handle = struct {
+        fn f(a: App, state: std.mem.Allocator, body: []const u8, key: []const u8) u16 {
+            return a.handle(state, .{ .method = .POST, .path = "/op/pay", .body = body, .idempotency_key = key, .caller = "ana" }).status;
+        }
+    }.f;
+    var second_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer second_arena.deinit();
+    var first = try io.concurrent(handle, .{ app, arena, "{\"id\":\"a\"}", "k1" });
+    try w.svc.entered.wait(io);
+    var second = try io.concurrent(handle, .{ app, second_arena.allocator(), "{\"id\":\"b\"}", "k2" });
+    try w.awaitBlocked(1);
+    w.svc.answer.post(io);
+    try testing.expectEqual(@as(u16, 200), first.await(io));
+    try testing.expectEqual(@as(u16, 429), second.await(io));
+
+    w.svc.fail = true;
+    w.svc.answer.post(io);
+    try testing.expectEqual(@as(u16, 500), w.send("/op/pay", "{\"id\":\"c\"}", "k3"));
+    try testing.expectEqualStrings(outside_test.unpaid, try w.invoice("c"));
+    w.svc.fail = false;
+    w.svc.answer.post(io);
+    try testing.expectEqual(@as(u16, 200), w.send("/op/pay", "{\"id\":\"c\"}", "k3"));
+}
+
+test "outside calls: a token and random bytes are the same after the call, and the trace replays" {
+    var w = try outside_test.World.init();
+    defer w.deinit();
+    const arena = w.arena_state.allocator();
+    w.svc.answer = .{ .permits = 10 };
+    const app = w.app();
+    const res = app.handle(arena, .{ .method = .POST, .path = "/op/invite", .body = "{}", .idempotency_key = "k" });
+    try testing.expectEqual(@as(u16, 200), res.status);
+    try testing.expectEqual(@as(usize, 1), w.svc.calls.load(.monotonic));
+    const env = (try std.json.parseFromSliceLeaky(std.json.Value, arena, res.body, .{})).object;
+    const token = env.get("data").?.array.items[0].string;
+    try testing.expectEqualStrings("ana", (try w.store.authenticate(arena, token, 0)).?);
+
+    const paid = app.handle(arena, .{ .method = .POST, .path = "/op/pay", .body = "{\"id\":\"a\"}", .idempotency_key = "p" });
+    const trace = (try std.json.parseFromSliceLeaky(std.json.Value, arena, paid.body, .{})).object.get("trace").?.string;
+    const r = try replay(testing.io, &outside_test.routes, arena, (try app.traceDoc(arena, trace, .replay)).?);
+    try testing.expect(r.same);
+    try testing.expectEqual(@as(usize, 2), w.svc.calls.load(.monotonic));
+}
