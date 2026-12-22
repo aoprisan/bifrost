@@ -136,6 +136,7 @@ check a timeout.
 | `bifrost_calls_total{op,mode,status}` | `status="5xx"` grows. `mode="job"` is a job's run. |
 | `bifrost_call_seconds{op}` | An op got slow. Waiting and outside calls are included. |
 | `bifrost_store_wait_seconds` | Everything got slow: calls queue for the store, usually behind one op that scans a big table. Declare an index. |
+| `bifrost_store_hold_seconds` | One call or job stops all others: how long the lock was held at a stretch. The rate of its `_sum` is the share of time the store is busy; near 1, the server is at its limit. |
 | `bifrost_outside_calls_total{service,outcome}`, `bifrost_outside_call_seconds{service}` | A service fails or is slow. |
 | `bifrost_jobs{status}`, `bifrost_oldest_queued_job_seconds` | Jobs pile up. They run one at a time. |
 | `bifrost_approvals_pending` | Calls wait for a human. |

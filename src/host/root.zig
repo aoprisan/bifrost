@@ -834,7 +834,36 @@ pub const App = struct {
         const m = app.metrics orelse return app.store.mutex.lockUncancelable(app.io);
         const from = std.Io.Clock.awake.now(app.io).nanoseconds;
         app.store.mutex.lockUncancelable(app.io);
-        m.waited(app.io, std.Io.Clock.awake.now(app.io).nanoseconds - from);
+        const now = std.Io.Clock.awake.now(app.io).nanoseconds;
+        m.held_from = now;
+        m.waited(app.io, now - from);
+    }
+
+    fn unlockAfterCall(app: *const App) void {
+        _ = app.stopHold();
+        app.store.mutex.unlock(app.io);
+    }
+
+    /// The call is about to let go of the store lock: measure how long it held it.
+    /// Returns whether it was being measured; if so and the call goes on, `goOn` after.
+    fn stopHold(app: *const App) bool {
+        const m = app.metrics orelse return false;
+        const from = m.held_from orelse return false;
+        m.held_from = null;
+        m.held(app.io, std.Io.Clock.awake.now(app.io).nanoseconds - from);
+        return true;
+    }
+
+    fn goOn(app: *const App, measured: bool) void {
+        if (measured) app.metrics.?.held_from = std.Io.Clock.awake.now(app.io).nanoseconds;
+    }
+
+    /// `Claims.wait`, which lets go of the store lock while it waits.
+    fn waitForClaim(app: *const App, holder: *claims_mod.Holder, item: claims_mod.Item) error{Deadlock}!void {
+        if (app.store.claims.conflict(holder, item) == null) return;
+        const measured = app.stopHold();
+        defer app.goOn(measured);
+        return app.store.claims.wait(app.io, &app.store.mutex, holder, item);
     }
 
     /// Resolve the credential a request carries (`Authorization: Bearer <token>`, or
@@ -1211,7 +1240,7 @@ pub const App = struct {
     fn runTraced(app: *const App, arena: std.mem.Allocator, r: Route, mode: Mode, body: []const u8, key: ?[]const u8, trace: []const u8, caller: ?[]const u8, http: ?HttpCall) !Response {
         const started = std.Io.Clock.real.now(app.io).nanoseconds;
         app.lockForCall();
-        defer app.store.mutex.unlock(app.io);
+        defer app.unlockAfterCall();
         var rec: Recording = .{ .budget = app.awaitBudget(r, caller) };
         const res = if (try app.overBudget(arena, r, caller, trace)) |refused|
             refused
@@ -1581,8 +1610,8 @@ pub const App = struct {
         const trace = app.newTraceId(&trace_buf);
         const id = (try app.claimJob(arena, trace)) orelse return false;
         // The lock was released in between, so a GET or an event stream sees `running`.
-        app.store.mutex.lockUncancelable(app.io);
-        defer app.store.mutex.unlock(app.io);
+        app.lockForCall();
+        defer app.unlockAfterCall();
         var j = (try store_mod.loadJob(app.store, arena, id)) orelse return true;
         if (!std.mem.eql(u8, j.status, "running")) return true;
         // Listed while it runs, so GETs and event streams see it (and its progress)
@@ -1855,7 +1884,7 @@ pub const App = struct {
         const for_real = mode == .live and recorded_externals == null;
         const key_item: ?claims_mod.Item = if (key) |k| .{ .table = "\x00key", .id = try std.fmt.allocPrint(arena, "{s}\x00{s}", .{ r.name, k }) } else null;
         // The same call, sent again while the first is outside, waits for its answer.
-        if (for_real) if (key_item) |item| claims.wait(app.io, &app.store.mutex, &holder, item) catch unreachable; // holds nothing yet
+        if (for_real) if (key_item) |item| app.waitForClaim(&holder, item) catch unreachable; // holds nothing yet
         if (r.idempotency_key_required and id_seed == null) {
             if (try app.store.recall(arena, r.name, key.?)) |m| {
                 if (!std.mem.eql(u8, m.input_hash, input_hash)) return problemResponse(arena, trace, keyReused(r.name));
@@ -1893,17 +1922,21 @@ pub const App = struct {
             const halt = tx.halted orelse break outcome;
             app.store.rollback();
             switch (halt) {
-                .blocked => |item| claims.wait(app.io, &app.store.mutex, &holder, item) catch return problemResponse(arena, trace, deadlocked()),
+                .blocked => |item| app.waitForClaim(&holder, item) catch return problemResponse(arena, trace, deadlocked()),
                 .outside => |out| {
                     if (try app.claimAll(arena, &holder, &tx, key_item, inputs.budget)) |taken| {
-                        claims.wait(app.io, &app.store.mutex, &holder, taken) catch return problemResponse(arena, trace, deadlocked());
+                        app.waitForClaim(&holder, taken) catch return problemResponse(arena, trace, deadlocked());
                         // What it read may have changed: decide again before going outside.
                         known = tx.attempts.items;
                         continue;
                     }
                     const response: ?[]const u8 = blk: {
+                        const measured = app.stopHold();
                         app.store.mutex.unlock(app.io);
-                        defer app.store.mutex.lockUncancelable(app.io);
+                        defer {
+                            app.store.mutex.lockUncancelable(app.io);
+                            app.goOn(measured);
+                        }
                         const ext = app.externals.?;
                         const from = std.Io.Clock.awake.now(app.io).nanoseconds;
                         const got = ext.call(ext.ctx, out.request) catch |err| failed: {
@@ -1997,7 +2030,7 @@ pub const App = struct {
         if (r.cost == 0 or app.cost_budget == null) return null;
         const who = caller orelse "-";
         var h: claims_mod.Holder = .{};
-        app.store.claims.wait(app.io, &app.store.mutex, &h, budgetItem(who)) catch unreachable; // holds nothing
+        app.waitForClaim(&h, budgetItem(who)) catch unreachable; // holds nothing
         return who;
     }
 
@@ -2022,7 +2055,7 @@ pub const App = struct {
         const caller = req.caller;
         const started = std.Io.Clock.real.now(app.io).nanoseconds;
         app.lockForCall();
-        defer app.store.mutex.unlock(app.io);
+        defer app.unlockAfterCall();
         var rec: Recording = .{ .budget = app.awaitBudget(r, caller) };
         const res = if (try app.overBudget(arena, r, caller, trace)) |refused|
             refused
@@ -2062,7 +2095,7 @@ pub const App = struct {
                 for (p.writes) |w| {
                     const item: claims_mod.Item = .{ .table = w.table, .id = w.id };
                     if (app.store.claims.conflict(null, item) == null) continue;
-                    app.store.claims.wait(app.io, &app.store.mutex, &none, item) catch unreachable; // holds nothing
+                    app.waitForClaim(&none, item) catch unreachable; // holds nothing
                     free = false; // another may have been claimed meanwhile
                 }
             }
@@ -4858,6 +4891,8 @@ test "metrics and health: counted by op, outside call and job; the token; a data
         "bifrost_calls_total{op=\"pay\",mode=\"live\",status=\"4xx\"} 1\n",
         "bifrost_outside_calls_total{service=\"pay\",outcome=\"ok\"} 1\n",
         "bifrost_store_wait_seconds_count 2\n",
+        // The first call held the lock before and after its outside call.
+        "bifrost_store_hold_seconds_count 3\n",
         "bifrost_http_responses_total{status=\"404\"} 1\n",
         "bifrost_http_responses_total{status=\"401\"} 1\n",
         "bifrost_approvals_pending 0\n",

@@ -10,6 +10,25 @@ fresh database with 1,000 items and sends it load from `bench/load.py`.
   second. Their own latency is not in the table.
 - `BENCH_TRACE_WRITES=1` keeps traces of writes only; by default each read writes one too.
 
+## Target
+
+Written before the measurements it is compared with. One small server (4 virtual CPUs, a local
+SSD) for an app with a few thousand people using it at once:
+
+| | |
+| --- | --- |
+| Records | 100,000 of about 100 bytes, in one table with one index |
+| Requests | 500 per second over up to 32 connections: 72% read one record, 18% read a page of 20 by the index, 10% write |
+| Outside calls | up to 1 s each, one job at a time waiting for one |
+| Jobs | one that reads the whole table, now and then |
+
+| Latency | p50 | p99 | Maximum | Errors |
+| --- | --- | --- | --- | --- |
+| No job running, or one waiting for a service | 5 ms | 25 ms | 100 ms | 0 |
+| While a job reads the whole table | 5 ms | 100 ms | 250 ms | 0 |
+
+With 8 connections the same; with 1, 100 requests per second.
+
 ## 2026-12-22: outside calls and the store lock
 
 One run of 5 s per row, client and server on the same machine (4 virtual CPUs, Xeon

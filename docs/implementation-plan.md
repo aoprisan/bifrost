@@ -6,7 +6,7 @@ Correctness comes before measurement: a throughput figure is of little use while
 
 ## 1. Set the baseline and the target
 
-- [ ] Write down the intended workload before measuring anything: request mix, arrival rate, dataset size, the longest outside call, and the acceptable latency (p50, p99 and maximum) with and without a job running.
+- [x] Write down the intended workload and the acceptable latency before measuring: [bench.md](bench.md), Target.
 - [ ] Run the verification suite below from a clean checkout of v0.9.0. Record the commit, tool versions and results.
 - [ ] Compare [the local contract](agent-contract.md) with the exact upstream revision pinned in [the justfile](../justfile). Verify the contents before updating the v0.1 heading, and update galdr's copy with it. Document intentional differences in [DECISIONS.md](DECISIONS.md).
 
