@@ -45,10 +45,11 @@ versions: [docs/compatibility.md](docs/compatibility.md).
 
 **Measured limits** ([bench.md](docs/bench.md): 4 virtual processors, 100,000 records)
 
-- At 500 requests per second with 10% writes: p99 at most 7 ms.
-- At most: about 3,500 mixed requests per second, 9,000 with `.trace = .writes`, 2,000 writes.
-- An op that reads a whole table stops the others for about 0.1 s per 100,000 records, and
-  saving its trace now and then stalls them for 0.2 to 0.4 s.
+- At 500 requests per second with 10% writes: p99 at most 7 ms, and 20 ms while a job reads
+  the whole table.
+- At most: about 4,500 mixed requests per second, 10,000 with `.trace = .writes`, 2,000 writes.
+- An op that writes and reads a whole table still stops the others for about 0.1 s per 100,000
+  records.
 
 **Known risks**
 
