@@ -1,51 +1,63 @@
 # Bifrost implementation plan
 
-Starting at v0.8.1, establish which workloads a single Bifrost server can support, verify recovery after interruption, and document how to operate it safely. Keep the public API and wire contract stable throughout. This plan proposes work and makes no release commitment.
+Starting at v0.9.0, make recovery after interruption correct, settle who can read what, establish which workloads a single Bifrost server can support, and document how to operate it safely. Keep the public API and wire contract stable throughout. This plan proposes work and makes no release commitment.
 
-## 1. Reproduce the baseline
+Correctness comes before measurement: a throughput figure is of little use while a restart can lose or repeat work.
 
-- [ ] Add a read-only `just doctor` recipe and a contributor setup section in the README. Report installed versions and missing tools. Match CI's Zig 0.17.1 and Hurl 8.1.0 reference environment and retain the Zig 0.17.0 compatibility job.
-- [ ] Compare [the local contract](agent-contract.md) with the exact upstream revision pinned in [the justfile](../justfile). Verify the contents before updating the v0.1 heading. Record the source revision and document intentional differences in [DECISIONS.md](DECISIONS.md).
-- [ ] Run the verification suite below from a clean checkout. Record the commit, tool versions and results.
+## 1. Set the baseline and the target
 
-**Exit when** a contributor can reproduce CI locally and identify the specification governing a failing request.
+- [ ] Write down the intended workload before measuring anything: request mix, arrival rate, dataset size, the longest outside call, and the acceptable latency (p50, p99 and maximum) with and without a job running.
+- [ ] Run the verification suite below from a clean checkout of v0.9.0. Record the commit, tool versions and results.
+- [ ] Compare [the local contract](agent-contract.md) with the exact upstream revision pinned in [the justfile](../justfile). Verify the contents before updating the v0.1 heading, and update galdr's copy with it. Document intentional differences in [DECISIONS.md](DECISIONS.md).
 
-## 2. Measure contention before changing concurrency
+**Exit when** the workload and its targets are committed and the suite passes on the baseline.
 
-[Store](../src/host/store.zig) holds one mutex across a handler's transaction. Running jobs retain it while a separate progress board serves polls. Measure the effect on unrelated requests.
+Useful, and blocking nothing: a read-only `just doctor` recipe and a contributor setup section in the README, reporting installed versions and missing tools against CI's Zig 0.17.1 and Hurl 8.1.0.
 
-- [ ] Add `just bench` with a repeatable fixture, a fresh SQLite database and a controlled slow external service. Use both transports in ReleaseSafe mode.
-- [ ] Run reads, mixed reads and writes, and reads during a slow job at 1, 8 and 32 concurrent clients. Measure job polling separately. Use unique keys for writes and a separate retry workload.
-- [ ] Record hardware, dataset size, warm-up, duration, requests per second, p50/p95/p99 latency and errors across three runs. Measure lock wait and hold time separately using injected `std.Io` clocks. Keep instrumentation opt-in.
+## 2. Prove recovery on disk
 
-**Exit when** the results identify the limiting resource and document an acceptable latency and throughput target for the intended workload. If measured contention misses that target, propose the smallest change in a separate decision record. Require before-and-after results, stable replay, stale-plan rejection and one committed write per retry key.
+Use disposable databases and fake outside services. Stop real processes; do not only simulate it in one.
+
+- [x] A job started by a commit finishes after a restart, whether it stopped after its outside call or after its writes. It used to end as 410 `plan_expired` ([DECISIONS.md](DECISIONS.md), 2026-12-22).
+- [ ] Limit how often a job is started. [`nextJob`](../src/host/store.zig) picks the oldest `running` job first, so a job that stops the process runs again at every start and the jobs behind it never run. Count attempts, mark the job `failed` past a limit, and test that the next job runs.
+- [ ] Interrupt a process before and after a fake service acknowledges a request, for each path: a live call, a commit, a job, a job started by a commit, and an approval. Record the key the service saw and the effects after restart. Document where deduplication depends on the provider.
+- [ ] Decide what a power loss may cost. The store uses WAL with `synchronous = NORMAL`; killing a process does not exercise what that setting risks. Check SQLite's documentation, then keep the setting and document it, or offer `FULL` and include its cost in step 4.
+- [ ] Bound the growth of the store. Only traces are pruned: plans, idempotency rows, jobs, approvals and budgets are kept forever. Define a retention for each, and how long a retry key is honoured.
+- [ ] Test an approval from the CLI while the server is writing. `<app> approvals approve` runs the call in its own process, and an outside call longer than the 5 s busy timeout may make the server's writes fail.
+- [ ] Create fixtures with v0.8.1 and v0.9.0 holding durable records, retry keys, plans, approvals and jobs. Reopen them with the candidate build and verify repeated startup preserves state.
+- [ ] Rehearse a stopped-server backup, restore and rollback. Verify record versions, replayed responses, pending work and the expected loss of memory-only records.
+
+**Exit when** automated restart tests pass for every path above and a contributor can recover the fixtures using the written procedure. A completed effect reported as failed is a bug to fix, not an outcome to document.
 
 ## 3. Verify access boundaries
 
-Run alongside step 2 after the baseline passes.
+Run alongside step 2.
 
-- [ ] Map which callers can invoke operations, inspect traces and jobs, and subscribe to live topics. Cover REST, MCP, native operations and operator-only commands. Distinguish framework guarantees from application responsibilities.
-- [ ] Add tests with two identities and an anonymous caller for documented restrictions. Check rejected requests for unintended writes, external calls and disclosure of credentials in responses or traces.
+- [ ] Decide whether `/_agent/trace/{id}`, its `/replay`, `/_agent/jobs/{id}` and `/_agent/approvals/{id}` stay readable by anyone who has the id. They have no login check, even for ops declared `.auth = .required`, and traces hold inputs and the records read. Record the decision and its reason.
+- [ ] Map which callers can invoke operations, inspect traces and jobs, subscribe to live topics and read embedded site files (`ServeOptions.site`). Cover REST, MCP, native operations and operator-only commands. Distinguish framework guarantees from application responsibilities.
+- [ ] Add tests with two identities and an anonymous caller for documented restrictions. Check rejected requests for unintended writes, outside calls and disclosure of credentials in responses or traces.
 - [ ] Exercise allowed and denied origins and request size limits on both transports. Review any proposed HTTP change against the pinned contract before implementation.
 
 **Exit when** every documented restriction has a passing test and deployment guidance explains which endpoints require operator controls.
 
-## 4. Prove recovery on disk
+## 4. Measure contention before changing concurrency
 
-Start after step 1. Use disposable databases and fake external services.
+[Store](../src/host/store.zig) holds one mutex across a handler's transaction, outside calls included. Running jobs retain it while a separate progress board serves polls. An unrelated read therefore waits for the whole of a job's outside call.
 
-- [ ] Create a v0.8.1 fixture with durable records, retry keys, plans, approvals and jobs. Reopen it with the candidate build and verify repeated startup preserves state.
-- [ ] Interrupt a worker before and after a fake service acknowledges a request. Record the retry key and observed effects after restart. Document where deduplication depends on the provider.
-- [ ] Rehearse a stopped-server backup, restore and rollback. Verify record versions, replayed responses, pending work and the expected loss of memory-only records.
+- [ ] Add `just bench` with a repeatable fixture, a fresh SQLite database and a controlled slow outside service. Use both transports in ReleaseSafe mode.
+- [ ] Send requests at a fixed arrival rate and count latency from when each was due. A client that waits for its answer before sending again records one slow sample per stall, so percentiles hide it.
+- [ ] Run reads, mixed reads and writes, and reads during a slow job at 1, 8 and 32 concurrent connections. Repeat with `ServeOptions.trace` at `.all` (the default, where every read also writes a trace) and `.writes`. Measure job polling separately. Use unique keys for writes and a separate retry workload.
+- [ ] Record hardware, dataset size, warm-up, duration, requests per second, p50/p95/p99 and maximum latency and errors across three runs, and latency within the job's window on its own. Measure lock wait and hold time separately using injected `std.Io` clocks. Keep instrumentation opt-in.
 
-**Exit when** automated restart tests pass and a contributor can recover the fixture using the written procedure. Document any outcome requiring manual reconciliation.
+**Exit when** the results identify the limiting resource and say whether each target from step 1 is met. If one is missed, propose the smallest change in a separate decision record. Require before-and-after results, stable replay, stale-plan rejection and one committed write per retry key.
 
 ## 5. Publish operating guidance
 
-- [ ] Combine steps 2–4 into a single-server deployment guide covering capacity, endpoint exposure, trace retention, graceful shutdown, backup and recovery.
+- [ ] Combine steps 2–4 into a single-server deployment guide covering capacity, endpoint exposure, retention, durability, graceful shutdown, backup and recovery.
 - [ ] Document compatibility expectations for Zig declarations, generated contracts and stored data. Run the README walkthrough in a fresh app and verify generated guidance and contract snapshots.
+- [ ] Pin the candidate in galdr, which runs on the same `bifrost_host`, and pass its `just check` and `just test`.
 
-**Exit when** the walkthrough and verification suite pass on the release candidate and the release notes list measured limits and unresolved risks.
+**Exit when** the walkthrough, the verification suite and galdr's tests pass on the release candidate and the release notes list measured limits and unresolved risks.
 
 ## Verification suite
 
@@ -57,4 +69,4 @@ just drift && just contract-diff
 just conformance && just conformance std_io
 ```
 
-For live channel or shutdown changes, also run `just garden` and `just quotes` with each transport. Keep benchmark results separate from deterministic correctness tests.
+`just conformance` also runs `just garden` and `just quotes` on the same transport. Keep benchmark results separate from deterministic correctness tests.
