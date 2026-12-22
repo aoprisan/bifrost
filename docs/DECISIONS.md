@@ -3,6 +3,19 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-22: Who can do what, tried with two users and an anonymous caller (`just access`).
+  Four ways past the documented limits are closed:
+  - The trace of a retried registration held the token. Every valid credential in an answer or
+    input is now replaced, found by its hash, not only those the call itself issued. A replay of
+    a call whose input held one runs with `<credential>` instead.
+  - The trace of an anonymous registration was public, and its input and key were enough to
+    get the stored answer, token included (without a key the trace id is the key). It now
+    belongs to the credential's subject. Contract section 9 wants every trace id to resolve:
+    this one does for the caller, who has the credential.
+  - A commit token worked for whoever had it: for a read or a job it gave the planner's data.
+    Another subject now gets 410 `plan_expired`, as for an unknown token.
+  - Live connections outlived the credential they were opened with. Revoking closes them with
+    1008, also for one that was still opening.
 - 2026-12-22: What a crash or a power loss leaves behind (`just crash`, `tests/crash.py`).
   - A commit sent again with its key is answered like a live call's retry (contract section
     6): the stored response, or its approval, or, when the server died or the service failed

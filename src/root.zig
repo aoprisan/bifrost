@@ -458,7 +458,8 @@ pub const Ctx = struct {
         return out;
     }
 
-    /// Revoke every credential issued for `subject`. Needs `.write`.
+    /// Revoke every credential issued for `subject`, and close its live connections (1008)
+    /// once the call commits, also when the call issues a new one. Needs `.write`.
     pub fn revokeCredentials(ctx: *Ctx, subject: []const u8) FrameworkError!void {
         try ctx.need(.write);
         return ctx.tx.revokeCredentials(subject);

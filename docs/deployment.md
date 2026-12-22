@@ -80,15 +80,44 @@ app.example.com {
 
 `flush_interval -1` passes job events on as they come.
 
-| Path | Who can use it |
+### Who can use what
+
+`just access` tests these with two users, an anonymous caller and an operator, on both
+transports.
+
+| What | Who can use it |
 | --- | --- |
-| `/op/*`, REST routes, `/mcp` | Everybody. Ops with `.auth` need a credential; the app decides what each subject may do. |
+| Ops without `.auth`: `/op/*`, REST routes, `/mcp` | Everybody. The op does not learn who calls, and does not look at a credential. |
+| Ops with `.auth = .required` | Callers with a valid credential; others get 401, and nothing runs, is written or is called outside. |
+| Ops with `.auth = .optional` | Everybody; the op learns who calls, or that nobody it knows does. |
+| Commit of a plan | Its caller; for others its token is unknown (410). |
+| `/_agent/trace/*`, `/_agent/jobs/*`, approvals | The caller only, when the op has `.auth` and a credential was sent. Otherwise whoever knows the id. Traces hold inputs and outputs. |
+| The trace of an anonymous call that answered a credential (a registration) | The credential's subject. |
+| The live channel | Callers with a credential, or everybody with `live.auth = false`. Its commands run ops with `.live`, which no other way reaches. |
 | `/_agent/ops`, `/openapi.json`, `/llms.txt`, `/.well-known/agent-card.json` | Everybody: they publish the contract. |
-| `/_agent/trace/*`, `/_agent/jobs/*`, approvals | Whoever knows the id, or only the caller when the call had a credential. Traces hold inputs and outputs. |
-| The live channel | Everybody, or credentials only with `live.auth`. |
+| Files of `ServeOptions.site` | Everybody. Only the listed files exist, and they cannot take an op's path. |
 | `/_agent/health` | Everybody. It says only whether the database can be used. |
 | `/metrics` | Off by default; everybody unless it has a token. |
-| `<app> approvals`, `call`, `jobs`, `migrate` | Whoever can run the binary and write the database file. Not reachable over HTTP. |
+| Admin ops (`bf.runWith`), `<app> approvals`, `call`, `jobs`, `migrate` | Whoever can run the binary and write the database file. Not reachable over HTTP, nor listed there. |
+
+What the framework does for a credential: it keeps only the hash, puts `<credential>` in its
+place in traces, and closes a subject's live connections (code 1008) when an op revokes its
+credentials. An op run by `<app> call` is another process: connections stay open until the
+server restarts.
+
+What is left to the app:
+
+- **Whose records a caller may use.** `ctx.caller()` says who calls; compare it with the
+  record's owner in every op, and answer "not found" for another's.
+- **What a stored answer holds.** The URL of a job or approval that an anonymous call started
+  gives its answer to whoever has it. Issue credentials from a plain call instead.
+- **Browsers.** `ServeOptions.cors` decides which pages may *read* answers, and
+  `allowed_origins` who may use `/mcp`. Neither keeps a page from sending a request to a REST
+  route whose key is optional, nor from opening the live channel. Give ops that matter
+  `.auth`: a page cannot send a credential it does not have.
+- **Size.** Requests over `max_body` (1 MiB, or the route's own) answer 413 before anything
+  runs. How many requests a caller may send is the proxy's to limit; `.cost` limits only what
+  ops declare.
 
 ## Watch
 
@@ -191,7 +220,15 @@ takes one.
 3. Compare the contract with the last release: `bifrost contract diff`.
 4. Replace the binary and restart. There is a short gap: two versions must not run on one
    database.
-5. To go back after a migration, restore the backup.
+5. To go back after a migration, restore the backup. Without one the old binary can take the
+   database back: v0.8.1 and v0.9.0 both did, and answered retries of calls the new version
+   had made. Go back with no call waiting to be run (`app approvals`, `app jobs` show none):
+   an old version does not know every state a newer one writes.
+
+`just upgrade` opens databases written by v0.8.1 and v0.9.0 (`tests/fixtures`): records, retries,
+plans, approvals, jobs and traces are as the old version left them, and a job it left
+unfinished ends. Older versions were not tried. To add a release, build its invoicing example
+and record: `python3 tests/upgrade.py record OLD/zig-out/bin/invoicing v0.10.0`.
 
 ## Capacity and retention
 

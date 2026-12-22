@@ -130,6 +130,19 @@ crash transport="httpz" port="8098":
     zig build crash --prefix zig-out/crash
     python3 tests/crash.py zig-out/crash/bin/crash {{transport}} {{port}}
 
+# Two users, an anonymous caller and an operator try what each may do (tests/access.py),
+# on both transports, one after the other. Port 8097.
+access:
+    zig build access
+    python3 tests/access.py zig-out/bin/access httpz
+    python3 tests/access.py zig-out/bin/access std_io
+
+# Open databases that released versions wrote, finish what was under way in them, and
+# rehearse a backup and restore (tests/upgrade.py). Ports 8080 and 8090.
+upgrade transport="httpz":
+    zig build
+    python3 tests/upgrade.py check zig-out/bin {{transport}}
+
 # Latency at a fixed request rate, with and without slow outside calls (docs/bench.md)
 bench transport="httpz" seconds="5":
     zig build bench -Doptimize=ReleaseSafe --prefix zig-out/bench

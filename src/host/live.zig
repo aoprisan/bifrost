@@ -239,6 +239,13 @@ pub const Hub = struct {
         if (c.sink.close) |f| f(c.sink.ctx, code);
     }
 
+    /// Close `subject`'s connections with `code` (1008: its credentials were revoked).
+    pub fn closeSubject(h: *Hub, subject: []const u8, code: u16) void {
+        h.mutex.lockUncancelable(h.io);
+        defer h.mutex.unlock(h.io);
+        for (h.conns.items) |c| if (std.mem.eql(u8, c.subject, subject)) closeLocked(c, code);
+    }
+
     /// Close every connection with `code` (1001 going away, on shutdown).
     pub fn closeAll(h: *Hub, code: u16) void {
         h.mutex.lockUncancelable(h.io);
