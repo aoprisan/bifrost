@@ -26,9 +26,11 @@ const Slow = bf.external(.{
 });
 
 var outside_ms: u32 = 1000;
+var outside_down = false;
 
 fn slow(io: std.Io, _: std.mem.Allocator, _: []const u8, _: Slow.Request) anyerror!Slow.Response {
     try io.sleep(.fromMilliseconds(outside_ms), .awake);
+    if (outside_down) return error.Down;
     return .{ .ok = true };
 }
 
@@ -57,12 +59,12 @@ fn get(ctx: *bf.Ctx, in: Get.Input) Get.Result {
     return .{ .n = ((try ctx.read(Item, in.id)) orelse return error.ItemNotFound).n };
 }
 
-fn Ship(comptime name: []const u8, comptime job: bool) type {
+fn Ship(comptime name: []const u8, comptime job: bool, comptime gated: bool) type {
     return struct {
         const Op = bf.op(.{
             .name = name,
             .doc = "Call the outside service, then count it on the item.",
-            .effects = &.{ .write, .external },
+            .effects = if (gated) &.{ .write, .external, .irreversible } else &.{ .write, .external },
             .idempotency = .key_required,
             .job = job,
             .Input = struct { id: []const u8 },
@@ -78,13 +80,16 @@ fn Ship(comptime name: []const u8, comptime job: bool) type {
         }
     };
 }
-const ShipNow = Ship("item.ship", false);
-const ShipJob = Ship("item.ship_job", true);
+const ShipNow = Ship("item.ship", false, false);
+const ShipJob = Ship("item.ship_job", true, false);
+/// Waits for `bench approvals approve ID`.
+const ShipGated = Ship("item.ship_gated", false, true);
 
 pub fn main(init: std.process.Init) !void {
     if (init.environ_map.get("BENCH_OUTSIDE_MS")) |v| outside_ms = try std.fmt.parseInt(u32, v, 10);
+    outside_down = init.environ_map.get("BENCH_OUTSIDE_DOWN") != null;
     const quiet = init.environ_map.get("BENCH_TRACE_WRITES") != null;
-    return bf.run(init, .{ .{ Add, add }, .{ Get, get }, .{ ShipNow.Op, ShipNow.handle }, .{ ShipJob.Op, ShipJob.handle } }, .{
+    return bf.run(init, .{ .{ Add, add }, .{ Get, get }, .{ ShipNow.Op, ShipNow.handle }, .{ ShipJob.Op, ShipJob.handle }, .{ ShipGated.Op, ShipGated.handle } }, .{
         .port = 8099,
         .db_path = "bench.sqlite",
         .externals = bf.externals(.{.{ Slow, slow }}),

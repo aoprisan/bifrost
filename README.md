@@ -45,7 +45,7 @@ pub fn handle(ctx: *bf.Ctx, in: Op.Input) Op.Result { ... }
 | Store | SQLite: versioned JSON records through `ctx.read / list / insert / update / delete`. |
 | Queries | `ctx.query(Order, .{ .where = .{ .customer = c, .total = .{ .gte = 100 } }, .order_by = .created_ns, .desc = true, .after = in.cursor, .limit = 20 })` returns one page and the cursor of the next. `pub const indexes = .{.{ .customer, .created_ns }};` on the record type keeps it fast as the table grows. |
 | Jobs | Ops declared with `.job = true` answer 202 `job_started`. Their status is at `/_agent/jobs/{id}`, as JSON or server-sent events. Handlers report progress with `ctx.progress`. |
-| Approvals | Ops with `money` or `irreversible` effects wait for a human: 202 `approval_required`, then `<app> approvals approve ID`. |
+| Approvals | Ops with `money` or `irreversible` effects wait for a human: 202 `approval_required`, then `<app> approvals approve ID`. The running server makes the call. |
 | Cost budgets | An op declares `.cost = N`, and `ServeOptions.cost_budget` caps what each caller spends per window (429 `budget_exceeded`). `caller_of` decides who the caller is. |
 | Metrics and health | `.metrics = .{ .token = ... }` serves Prometheus metrics; `GET /_agent/health` says whether calls can use the database. See [docs/deployment.md](docs/deployment.md) for running a server. |
 | Migrations | `bf.migration("2027-01 cents", InvoiceV1, Invoice, toCents)` in `ServeOptions.migrations` turns stored records into a changed type before the server starts, all or nothing. `<app> migrate --dry-run` tries it. See [docs/migrations.md](docs/migrations.md). |
