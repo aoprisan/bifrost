@@ -8,6 +8,10 @@
 //! swarm faults in the second test. After `heal`, host `chk` asks the server for its
 //! totals.
 //!
+//! The crash tests kill the server mid-call as well and start it again on the same
+//! database: the store lives in the scenario and `Store.afterCrash` leaves it as a killed
+//! process would.
+//!
 //! Checks: every order is acknowledged; every retry of a key is answered with the same
 //! order id; the server holds each order exactly once (count and sum); the same seed gives
 //! the same trace hash twice.
@@ -16,6 +20,7 @@ const std = @import("std");
 const Io = std.Io;
 const http = std.http;
 const bf = @import("bifrost");
+const host = @import("bifrost_host");
 const norn = @import("norn");
 
 const hosts: []const []const u8 = &.{ "srv", "c1", "c2", "c3", "chk" };
@@ -78,6 +83,16 @@ fn serverMain(init: std.process.Init) !void {
         .db_path = ":memory:",
         .transport = .std_io,
     });
+}
+
+/// The database of the crash tests, which outlives the server.
+var durable: ?*host.Store = null;
+
+/// `serverMain` on `durable`.
+fn durableServerMain(init: std.process.Init) !void {
+    const table = comptime bf.routes(.{ Place, Totals });
+    const app: host.App = .{ .io = init.io, .routes = &table, .store = durable.? };
+    return host.serve(init.io, init.gpa, &app, .{ .address = "0.0.0.0", .port = 8080, .transport = .std_io });
 }
 
 // --- what the clients saw --------------------------------------------------------------
@@ -235,10 +250,25 @@ fn post(hc: *http.Client, path: []const u8, key: ?[]const u8, body: []const u8, 
 // --- scenario --------------------------------------------------------------------------
 
 fn scenario(w: *norn.World) !void {
+    return play(w, false);
+}
+
+fn crashScenario(w: *norn.World) !void {
+    var store = try host.Store.open(":memory:");
+    defer store.close();
+    durable = &store;
+    defer durable = null;
+    return play(w, true);
+}
+
+fn play(w: *norn.World, crashes: bool) !void {
     state = .{};
     var prng: std.Random.DefaultPrng = .init(w.seed());
     const r = prng.random();
-    try w.spawnMain("srv", serverMain, .{ .args = &.{"orders"} });
+    if (crashes)
+        try w.spawnMain("srv", durableServerMain, .{})
+    else
+        try w.spawnMain("srv", serverMain, .{ .args = &.{"orders"} });
     for (0..clients) |i| {
         const id = [_][]const u8{ "0", "1", "2" };
         try w.spawnMain(hosts[1 + i], clientMain, .{ .args = &.{ "client", id[i] } });
@@ -255,7 +285,25 @@ fn scenario(w: *norn.World) !void {
         try w.partition(&.{hosts[1 + r.uintLessThan(usize, clients)]}, &.{"srv"});
         heal_at = @max(heal_at, at + len);
     }
-    try w.runFor(.fromMilliseconds(@intCast(heal_at - t)));
+    if (crashes) for (0..2) |i| {
+        try w.runFor(.fromMilliseconds(r.intRangeLessThan(i64, 20, 700)));
+        // The first kill comes at any moment, the second right after a commit whose
+        // answer has not arrived. The commit and the answer leave in one step, so the
+        // clients are cut off too, or the answer in flight would still reach them.
+        if (i == 1) w.runUntil(committedUnheard, .fromSeconds(5)) catch |err| switch (err) {
+            error.Timeout, error.Deadlock => {},
+            else => return err,
+        };
+        if (i == 1) try w.partition(hosts[1 .. 1 + clients], &.{"srv"});
+        try w.crash("srv");
+        try durable.?.afterCrash();
+        const down = r.intRangeLessThan(i64, 0, 400);
+        try w.runFor(.fromMilliseconds(down));
+        try w.restartMain("srv", durableServerMain, .{});
+        if (i == 1) try w.unpartition(hosts[1 .. 1 + clients], &.{"srv"});
+    };
+    t = @intCast(@divTrunc(w.now().nanoseconds, std.time.ns_per_ms));
+    try w.runFor(.fromMilliseconds(@intCast(heal_at -| t)));
     if (state.violation) |v| return v.err;
     w.heal();
     try w.runUntil(clientsDone, .fromSeconds(120));
@@ -274,6 +322,14 @@ fn scenario(w: *norn.World) !void {
     if (totals.duplicates != 0) return error.OrderAppliedTwice;
     if (totals.orders != clients * orders) return error.WrongOrderCount;
     if (totals.amount != expected) return error.WrongAmount;
+}
+
+/// The store holds an order no client has been told about.
+fn committedUnheard() bool {
+    var heard: usize = 0;
+    for (state.acked) |n| heard += n;
+    const stored = durable.?.recordCount() catch return false;
+    return stored > heard;
 }
 
 fn clientsDone(w: *norn.World) bool {
@@ -307,6 +363,17 @@ test "bifrost under norn: idempotent orders under swarm faults" {
     }, scenario);
 }
 
+test "bifrost under norn: a killed server loses no order and repeats none" {
+    try norn.run(.{
+        .gpa = std.testing.allocator,
+        .hosts = hosts,
+        .seeds = .{ .count = 60, .first = 0xdead },
+        .faults = .swarm,
+        .stack_size = 1 << 20,
+        .environ = std.testing.environ,
+    }, crashScenario);
+}
+
 test "bifrost under norn: one seed, one trace" {
     for (0..10) |i| {
         const seed = (norn.Seeds{ .first = 0xb1f0 }).get(@intCast(i));
@@ -314,7 +381,7 @@ test "bifrost under norn: one seed, one trace" {
         for (&hashes) |*h| {
             const w = try norn.World.init(std.testing.allocator, .{ .seed = seed, .hosts = hosts, .faults = .swarm, .stack_size = 1 << 20 });
             defer w.deinit();
-            try scenario(w);
+            try if (i % 2 == 0) scenario(w) else crashScenario(w);
             h.* = w.traceHash();
         }
         try std.testing.expectEqual(hashes[0], hashes[1]);

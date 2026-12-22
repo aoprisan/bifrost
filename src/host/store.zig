@@ -153,6 +153,21 @@ pub const Store = struct {
         s.db.close();
     }
 
+    /// Leave the store as a killed process leaves its database: an open transaction is
+    /// rolled back, memory tables are empty, and nothing is locked or running. For
+    /// simulations (norn), where the server's tasks are dropped mid-call but the store
+    /// lives on in the test, standing in for the file on disk. Call it after the server
+    /// is gone and before the next one starts. It does not model a power loss, which can
+    /// also undo the last commits (`synchronous = NORMAL`).
+    pub fn afterCrash(s: *Store) Error!void {
+        s.db.exec("ROLLBACK") catch {}; // fails when no transaction was open
+        s.db.exec("DELETE FROM mem.records") catch return error.StoreFailed;
+        s.mutex = .init;
+        s.running = .{};
+        s.memory_len = 0;
+        s.mem_version = (try s.diskVersion()) + (1 << 40);
+    }
+
     pub fn begin(s: *Store) Error!void {
         s.db.exec("BEGIN IMMEDIATE") catch return error.StoreFailed;
     }
@@ -1306,4 +1321,25 @@ test "memory tables: same reads, kept apart from disk, own versions" {
     try testing.expectEqual(@as(usize, 1), (try tx.list("quote", 10)).len);
     try testing.expectEqual(@as(usize, 1), (try tx.find("quote", "px", "2", 10)).len);
     try testing.expectEqual(@as(usize, 1), try store.recordCount());
+}
+
+test "afterCrash: committed records stay; an open transaction, memory tables and locks go" {
+    const io = std.testing.io;
+    var s = try Store.open(":memory:");
+    defer s.close();
+    s.markMemory("tick");
+    try s.put("order", "ord_1", "{}");
+    try s.put("tick", "t_1", "{}");
+    try s.mutex.lock(io);
+    try s.begin();
+    try s.put("order", "ord_2", "{}");
+    try s.afterCrash();
+    try std.testing.expect(s.mutex.tryLock());
+    s.mutex.unlock(io);
+    try std.testing.expect(try s.version("order", "ord_1") > 0);
+    try std.testing.expectEqual(@as(i64, 0), try s.version("order", "ord_2"));
+    try std.testing.expect(!s.isMemory("tick"));
+    try std.testing.expectEqual(@as(usize, 1), try s.recordCount());
+    try s.begin();
+    try s.commit();
 }
