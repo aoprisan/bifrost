@@ -366,19 +366,18 @@ pub fn Harness(comptime ops: anytype) type {
         }
 
         /// The recorded trace of a reply (`GET /_agent/trace/{id}`, the contract's
-        /// document), or null when none was kept.
+        /// document), or null when none was kept. Read as the operator, so a call made
+        /// with a credential needs none here.
         pub fn trace(h: *Self, r: Reply) !?Reply {
             const id = r.envelope.get("trace").?.string;
-            const t = try h.get(try std.fmt.allocPrint(h.arena(), "/_agent/trace/{s}", .{id}));
-            return if (t.status == 200) t else null;
+            return h.operatorDoc(try h.hostApp().traceDoc(h.arena(), id, .contract));
         }
 
         /// The replay record of a reply (`GET /_agent/trace/{id}/replay`), or null when
         /// none was kept (only calls whose handler ran have one).
         pub fn replayRecord(h: *Self, r: Reply) !?Reply {
             const id = r.envelope.get("trace").?.string;
-            const t = try h.get(try std.fmt.allocPrint(h.arena(), "/_agent/trace/{s}/replay", .{id}));
-            return if (t.status == 200) t else null;
+            return h.operatorDoc(try h.hostApp().traceDoc(h.arena(), id, .replay));
         }
 
         /// Replay a recorded trace (the JSON of `GET /_agent/trace/{id}/replay`, e.g. saved from
@@ -424,9 +423,13 @@ pub fn Harness(comptime ops: anytype) type {
         /// call would have returned.
         pub fn job(h: *Self, started: Reply) !Reply {
             const url = (started.envelope.get("job") orelse return error.NoJob).string;
-            const doc = try h.get(url);
-            if (doc.status != 200) return error.NoJob;
-            return doc;
+            return (try h.operatorDoc(try h.hostApp().job(h.arena(), url["/_agent/jobs/".len..]))) orelse error.NoJob;
+        }
+
+        fn operatorDoc(h: *Self, doc: ?[]const u8) !?Reply {
+            const body = doc orelse return null;
+            const v = try std.json.parseFromSliceLeaky(std.json.Value, h.arena(), body, .{});
+            return .{ .status = 200, .body = body, .envelope = v.object, .replayed = false };
         }
 
         /// `GET path` (discovery documents and traces).

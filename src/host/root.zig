@@ -878,7 +878,7 @@ pub const App = struct {
     /// `runTraced` for a request: auth, context, per-subject key.
     pub fn runFor(app: *const App, arena: std.mem.Allocator, r: Route, mode: Mode, body: []const u8, key: ?[]const u8, trace: []const u8, req: Request, http: ?HttpCall) !Response {
         const input = switch (try app.prepare(arena, r, req, body)) {
-            .refused => |p| return app.refuseAs(arena, trace, r.name, @tagName(mode), body, p, http),
+            .refused => |p| return app.refuseAs(arena, trace, r.name, @tagName(mode), body, p, http, req.subject),
             .body => |b| b,
         };
         return app.runTraced(arena, r, mode, input, try scopedKey(arena, r, req, key), trace, req.caller, http);
@@ -914,31 +914,31 @@ pub const App = struct {
         if (req.method != .POST) {
             var p = Problem.framework(405, "method_not_allowed", "Operations are called with POST");
             p.detail = "POST /op/{name} with the input as a JSON body";
-            return app.refuse(arena, trace, name, is_commit, req.body, p);
+            return app.refuse(arena, trace, name, is_commit, req, p);
         }
 
         const r = app.find(name) orelse {
             var p = Problem.framework(404, "unknown_op", "Unknown operation");
             p.detail = try std.fmt.allocPrint(arena, "no operation named \"{s}\"", .{name});
             p.next = try app.closeNames(arena, name);
-            return app.refuse(arena, trace, name, is_commit, req.body, p);
+            return app.refuse(arena, trace, name, is_commit, req, p);
         };
 
         const key: ?[]const u8 = if (req.idempotency_key) |k| (if (k.len > 0) k else null) else null;
         if (r.idempotency_key_required and key == null) {
             var p = Problem.framework(428, "idempotency_key_required", "Idempotency-Key header required");
             p.detail = try std.fmt.allocPrint(arena, "\"{s}\" has side effects; send a unique Idempotency-Key header and reuse it on retries", .{r.name});
-            return app.refuse(arena, trace, name, is_commit, req.body, p);
+            return app.refuse(arena, trace, name, is_commit, req, p);
         }
         if (is_commit) {
-            if (r.auth == .required and req.subject == null) return app.refuse(arena, trace, name, true, req.body, unauthorized(req));
+            if (r.auth == .required and req.subject == null) return app.refuse(arena, trace, name, true, req, unauthorized(req));
             return shape(arena, req, try app.commitPlan(arena, req.body, try scopedKey(arena, r, req, key), trace, r, req.caller));
         }
 
         const mode = parseMode(req.query) orelse {
             var p = Problem.framework(400, "invalid_input", "mode must be live or plan");
             p.path = "?mode";
-            return app.refuse(arena, trace, name, is_commit, req.body, p);
+            return app.refuse(arena, trace, name, is_commit, req, p);
         };
         return shape(arena, req, try app.runFor(arena, r, mode, req.body, key, trace, req, null));
     }
@@ -968,7 +968,7 @@ pub const App = struct {
         if (limited.max_body == null) limited.max_body = app.max_body;
         const input = switch (try rest.assemble(arena, limited, found.args, req.query, req.body)) {
             .ok => |text| text,
-            .err => |p| return try rest.respond(arena, in, try app.refuseHttp(arena, trace, r.name, req.body, p, call)),
+            .err => |p| return try rest.respond(arena, in, try app.refuseHttp(arena, trace, r.name, req.body, p, call, req.subject)),
         };
         var key: ?[]const u8 = if (req.idempotency_key) |k| (if (k.len > 0) k else null) else null;
         if (r.idempotency_key_required and key == null) {
@@ -978,13 +978,13 @@ pub const App = struct {
             } else {
                 var p = Problem.framework(428, "idempotency_key_required", "Idempotency-Key header required");
                 p.detail = try std.fmt.allocPrint(arena, "\"{s}\" has side effects; send a unique Idempotency-Key header and reuse it on retries", .{r.name});
-                return try rest.respond(arena, in, try app.refuseHttp(arena, trace, r.name, input, p, call));
+                return try rest.respond(arena, in, try app.refuseHttp(arena, trace, r.name, input, p, call, req.subject));
             }
         }
         const mode = parseMode(req.query) orelse {
             var p = Problem.framework(400, "invalid_input", "mode must be live or plan");
             p.path = "?mode";
-            return try rest.respond(arena, in, try app.refuseHttp(arena, trace, r.name, input, p, call));
+            return try rest.respond(arena, in, try app.refuseHttp(arena, trace, r.name, input, p, call, req.subject));
         };
         const res = try app.runFor(arena, r, mode, input, key, trace, req, call);
         return try rest.respond(arena, in, try shape(arena, req, res));
@@ -993,21 +993,21 @@ pub const App = struct {
     /// Answer an `/op` request refused before its operation ran (unknown op, wrong
     /// method, missing Idempotency-Key, bad mode), and trace it: every response's
     /// trace id resolves (contract section 9).
-    fn refuse(app: *const App, arena: std.mem.Allocator, trace: []const u8, op: []const u8, is_commit: bool, body: []const u8, p: Problem) !Response {
-        return app.refuseAs(arena, trace, op, if (is_commit) "commit" else "live", body, p, null);
+    fn refuse(app: *const App, arena: std.mem.Allocator, trace: []const u8, op: []const u8, is_commit: bool, req: Request, p: Problem) !Response {
+        return app.refuseAs(arena, trace, op, if (is_commit) "commit" else "live", req.body, p, null, req.subject);
     }
 
     /// `refuse` for a REST call, traced with its method and path.
-    fn refuseHttp(app: *const App, arena: std.mem.Allocator, trace: []const u8, op: []const u8, body: []const u8, p: Problem, call: HttpCall) !Response {
-        return app.refuseAs(arena, trace, op, "live", body, p, call);
+    fn refuseHttp(app: *const App, arena: std.mem.Allocator, trace: []const u8, op: []const u8, body: []const u8, p: Problem, call: HttpCall, subject: ?[]const u8) !Response {
+        return app.refuseAs(arena, trace, op, "live", body, p, call, subject);
     }
 
-    fn refuseAs(app: *const App, arena: std.mem.Allocator, trace: []const u8, op: []const u8, mode: []const u8, body: []const u8, p: Problem, http: ?HttpCall) !Response {
+    fn refuseAs(app: *const App, arena: std.mem.Allocator, trace: []const u8, op: []const u8, mode: []const u8, body: []const u8, p: Problem, http: ?HttpCall, subject: ?[]const u8) !Response {
         const started = std.Io.Clock.real.now(app.io).nanoseconds;
         const res = try problemResponse(arena, trace, p);
         app.store.mutex.lockUncancelable(app.io);
         defer app.store.mutex.unlock(app.io);
-        app.record(arena, trace, op, mode, body, null, started, res, .{}, http);
+        app.record(arena, trace, op, mode, body, null, started, res, .{ .subject = subject }, http);
         return res;
     }
 
@@ -1079,6 +1079,7 @@ pub const App = struct {
             .created_ns = now,
             .updated_ns = now,
             .trace = trace,
+            .owner = try app.ownerOf(arena, op, input, null),
         });
         return jobResponse(arena, trace, id);
     }
@@ -1142,15 +1143,22 @@ pub const App = struct {
             .requested_ns = now,
             .expires_ns = now + approval_ttl_ns,
             .trace = trace,
+            .owner = try app.ownerOf(arena, r.name, body, null),
         });
         return approvalResponse(arena, trace, id);
     }
 
     /// The approval document served at `/_agent/approvals/{id}`, or null.
     pub fn approval(app: *const App, arena: std.mem.Allocator, id: []const u8) !?[]const u8 {
+        return app.approvalAs(arena, id, null);
+    }
+
+    /// `approval` as `req` may see it; null reads as the operator.
+    fn approvalAs(app: *const App, arena: std.mem.Allocator, id: []const u8, req: ?Request) !?[]const u8 {
         app.store.mutex.lockUncancelable(app.io);
         defer app.store.mutex.unlock(app.io);
         const a = (try store_mod.loadApproval(app.store, arena, id)) orelse return null;
+        if (req) |q| if (!mayRead(q, a.owner)) return null;
         return try approvalJson(arena, a, app.nowNs());
     }
 
@@ -1273,10 +1281,19 @@ pub const App = struct {
 
     /// The job document served at `/_agent/jobs/{id}`, or null.
     pub fn job(app: *const App, arena: std.mem.Allocator, id: []const u8) !?[]const u8 {
-        if (try app.store.running.snapshot(app.io, arena, id)) |rj| return try runningJson(arena, rj);
+        return app.jobAs(arena, id, null);
+    }
+
+    /// `job` as `req` may see it; null reads as the operator.
+    fn jobAs(app: *const App, arena: std.mem.Allocator, id: []const u8, req: ?Request) !?[]const u8 {
+        if (try app.store.running.snapshot(app.io, arena, id)) |rj| {
+            if (req) |q| if (!mayRead(q, rj.owner)) return null;
+            return try runningJson(arena, rj);
+        }
         app.store.mutex.lockUncancelable(app.io);
         defer app.store.mutex.unlock(app.io);
         const j = (try store_mod.loadJob(app.store, arena, id)) orelse return null;
+        if (req) |q| if (!mayRead(q, j.owner)) return null;
         return try jobJson(arena, j);
     }
 
@@ -1402,6 +1419,8 @@ pub const App = struct {
         /// Set by the caller before a job's run: the job the handler's `Tx.progress`
         /// reports to. An input, kept when the rest is filled in.
         job_id: ?[]const u8 = null,
+        /// The subject of a call refused before its body said who made it (`ownerOf`).
+        subject: ?[]const u8 = null,
         /// Credentials the call issued: the trace holds "<credential>" in their place.
         issued: []const []const u8 = &.{},
     };
@@ -1638,7 +1657,39 @@ pub const App = struct {
         };
         const doc = contractTraceJson(arena, t) catch |e| return log.warn("trace {s} not recorded: {s}", .{ trace, @errorName(e) });
         const replay_doc = traceJson(arena, t) catch |e| return log.warn("trace {s} not recorded: {s}", .{ trace, @errorName(e) });
-        app.store.saveTrace(trace, doc, replay_doc) catch |e| log.warn("trace {s} not stored: {s}", .{ trace, @errorName(e) });
+        const owner = app.ownerOf(arena, op, rec_in.input orelse body_in, rec_in.subject) catch |e| return log.warn("trace {s} not stored: {s}", .{ trace, @errorName(e) });
+        app.store.saveTrace(trace, owner, doc, replay_doc) catch |e| log.warn("trace {s} not stored: {s}", .{ trace, @errorName(e) });
+    }
+
+    /// Whose a call of `op` is: the subject of the credential it came with, for ops with
+    /// `Route.auth`, else "" (nobody's: whoever has the id may read its documents).
+    /// `body` is the input as run, which names the subject (`caller_member`); `subject`
+    /// is who sent a call that was refused before that.
+    fn ownerOf(app: *const App, arena: std.mem.Allocator, op: []const u8, body: []const u8, subject: ?[]const u8) ![]const u8 {
+        const r = app.findAny(op) orelse return "";
+        if (r.auth == .none) return "";
+        if (subject) |s| return s;
+        const Member = struct { _caller: ?[]const u8 = null };
+        const in = std.json.parseFromSliceLeaky(Member, arena, body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return "",
+        };
+        return in._caller orelse "";
+    }
+
+    /// Whether `req` may read a document that belongs to `owner` (`ownerOf`).
+    fn mayRead(req: Request, owner: []const u8) bool {
+        if (owner.len == 0) return true;
+        return std.mem.eql(u8, req.subject orelse return false, owner);
+    }
+
+    /// A trace document for the operator, whoever's call it was; null when none is
+    /// kept. Over HTTP a call made with a credential is shown to its caller only.
+    pub fn traceDoc(app: *const App, arena: std.mem.Allocator, id: []const u8, want: Store.TraceDoc) !?[]const u8 {
+        app.store.mutex.lockUncancelable(app.io);
+        defer app.store.mutex.unlock(app.io);
+        const t = (try app.store.loadTrace(arena, id, want)) orelse return null;
+        return t.body;
     }
 
     /// Inputs larger than this are traced as `{"_elided": {"bytes", "sha256"}}` (an
@@ -1678,7 +1729,8 @@ pub const App = struct {
             app.store.mutex.lockUncancelable(app.io);
             const found = app.store.loadTrace(arena, id, want);
             app.store.mutex.unlock(app.io);
-            if (try found) |t| return .{ .status = 200, .body = t };
+            // Someone else's trace answers like one that does not exist.
+            if (try found) |t| if (mayRead(req, t.owner)) return .{ .status = 200, .body = t.body };
             if (want == .contract and app.tracesPartly()) {
                 var p = Problem.framework(404, "trace_not_kept", "No such trace kept");
                 p.detail = try std.fmt.allocPrint(arena, "this server keeps traces of {s} only (ServeOptions.trace); a call it does not keep still answers X-Trace-Id", .{switch (app.trace) {
@@ -1689,25 +1741,25 @@ pub const App = struct {
                 return try problemResponse(arena, trace, p);
             }
             var p = Problem.framework(404, "trace_not_found", "No such trace");
-            p.detail = "traces are kept for operation calls (POST /op/..., MCP tools/call), the most recent 10000; /replay exists only for calls whose handler ran";
+            p.detail = "traces are kept for operation calls (POST /op/..., MCP tools/call), the most recent 10000; /replay exists only for calls whose handler ran; a call made with a credential is shown only to the same caller";
             return try problemResponse(arena, trace, p);
         }
         const jobs_prefix = "/_agent/jobs/";
         if (std.mem.startsWith(u8, path, jobs_prefix)) {
             const id = path[jobs_prefix.len..];
-            if (try app.job(arena, id)) |doc| {
+            if (try app.jobAs(arena, id, req)) |doc| {
                 if (req.event_stream) return .{ .status = 200, .body = "", .content_type = "text/event-stream", .job_stream = id };
                 return .{ .status = 200, .body = doc };
             }
             var p = Problem.framework(404, "job_not_found", "No such job");
-            p.detail = "job ids come from the `job` URL of a 202 job_started response";
+            p.detail = "job ids come from the `job` URL of a 202 job_started response; a job started with a credential is shown only to the same caller";
             return try problemResponse(arena, trace, p);
         }
         const approvals_prefix = "/_agent/approvals/";
         if (std.mem.startsWith(u8, path, approvals_prefix)) {
-            if (try app.approval(arena, path[approvals_prefix.len..])) |doc| return .{ .status = 200, .body = doc };
+            if (try app.approvalAs(arena, path[approvals_prefix.len..], req)) |doc| return .{ .status = 200, .body = doc };
             var p = Problem.framework(404, "approval_not_found", "No such approval");
-            p.detail = "approval ids come from the `approval` URL of a 202 approval_required response";
+            p.detail = "approval ids come from the `approval` URL of a 202 approval_required response; one requested with a credential is shown only to the same caller";
             return try problemResponse(arena, trace, p);
         }
         const prefix = "/_agent/ops/";
@@ -3634,6 +3686,106 @@ const auth_test = struct {
         .{ .name = "test.maybe", .call = echo, .auth = .optional },
     };
 };
+
+test "documents of a call made with a credential are its caller's only" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try Store.open(":memory:");
+    defer store.close();
+    const routes = auth_test.routes ++ [_]Route{
+        .{ .name = "test.job", .call = auth_test.echo, .auth = .required, .idempotency_key_required = true, .job = true },
+        .{ .name = "test.gated", .call = auth_test.echo, .auth = .optional, .idempotency_key_required = true, .gated_effects = &.{.irreversible} },
+        .{ .name = "test.open", .call = auth_test.echo },
+    };
+    const app: App = .{ .io = testing.io, .routes = &routes, .store = &store };
+    const T = struct {
+        app: *const App,
+        arena: std.mem.Allocator,
+        const Obj = std.json.ObjectMap;
+
+        fn register(t: @This(), name: []const u8) ![]const u8 {
+            const body = try std.fmt.allocPrint(t.arena, "{{\"name\":\"{s}\"}}", .{name});
+            const env = try t.call("test.register", null, name, body);
+            return std.fmt.allocPrint(t.arena, "Bearer {s}", .{env.get("data").?.object.get("token").?.string});
+        }
+        fn headers(t: @This(), who: ?[]const u8) !Headers {
+            const pairs = try t.arena.alloc([2][]const u8, if (who == null) 0 else 1);
+            if (who) |w| pairs[0] = .{ "authorization", w };
+            const h = try t.arena.create(TestHeaders);
+            h.* = .{ .pairs = pairs };
+            return h.headers();
+        }
+        fn call(t: @This(), op: []const u8, who: ?[]const u8, key: ?[]const u8, body: []const u8) !Obj {
+            const res = t.app.handle(t.arena, .{ .method = .POST, .path = try std.fmt.allocPrint(t.arena, "/op/{s}", .{op}), .body = body, .idempotency_key = key, .headers = try t.headers(who) });
+            return (try std.json.parseFromSliceLeaky(std.json.Value, t.arena, res.body, .{})).object;
+        }
+        fn status(t: @This(), path: []const u8, who: ?[]const u8) !u16 {
+            const res = t.app.handle(t.arena, .{ .method = .GET, .path = path, .headers = try t.headers(who) });
+            if (res.status == 404) try testing.expect(std.mem.indexOf(u8, res.body, "secret") == null);
+            return res.status;
+        }
+        /// `path` is ann's: bob and a caller without a credential get what a missing
+        /// document answers.
+        fn annOnly(t: @This(), path: []const u8, ann: []const u8, bob: []const u8) !void {
+            try testing.expectEqual(@as(u16, 200), try t.status(path, ann));
+            try testing.expectEqual(@as(u16, 404), try t.status(path, bob));
+            try testing.expectEqual(@as(u16, 404), try t.status(path, null));
+            try testing.expectEqual(@as(u16, 404), try t.status(path, "Bearer nonsense"));
+        }
+        fn traceOf(t: @This(), env: Obj) ![]const u8 {
+            return std.fmt.allocPrint(t.arena, "/_agent/trace/{s}", .{env.get("trace").?.string});
+        }
+    };
+    const t: T = .{ .app = &app, .arena = arena };
+    const ann = try t.register("ann");
+    const bob = try t.register("bob");
+    const body = "{\"note\":\"secret\"}";
+
+    const me = try t.traceOf(try t.call("test.me", ann, null, body));
+    try t.annOnly(me, ann, bob);
+    try t.annOnly(try std.fmt.allocPrint(arena, "{s}/replay", .{me}), ann, bob);
+    // The operator reads any trace.
+    try testing.expect((try app.traceDoc(arena, me["/_agent/trace/".len..], .contract)) != null);
+
+    // A job: queued, then run by the worker, whose trace is ann's too.
+    const started = try t.call("test.job", ann, "j1", body);
+    const job_url = started.get("job").?.string;
+    try t.annOnly(try t.traceOf(started), ann, bob);
+    try t.annOnly(job_url, ann, bob);
+    // While it runs, the running board answers.
+    const row = (try store_mod.loadJob(&store, arena, job_url["/_agent/jobs/".len..])).?;
+    store.running.start(testing.io, row);
+    try t.annOnly(job_url, ann, bob);
+    store.running.finish(testing.io, row.id);
+    try testing.expectEqual(@as(usize, 1), try app.runJobs(testing.allocator));
+    try t.annOnly(job_url, ann, bob);
+    const ran = (try store_mod.loadJob(&store, arena, row.id)).?;
+    try t.annOnly(try std.fmt.allocPrint(arena, "/_agent/trace/{s}", .{ran.trace}), ann, bob);
+
+    // An approval, before and after a human decides it.
+    const gated = try t.call("test.gated", ann, "g1", body);
+    const ap_url = gated.get("approval").?.string;
+    try t.annOnly(ap_url, ann, bob);
+    _ = try app.decide(arena, ap_url["/_agent/approvals/".len..], true, null);
+    try t.annOnly(ap_url, ann, bob);
+
+    // A refused call keeps its body in the trace: it is its sender's as well.
+    try t.annOnly(try t.traceOf(try t.call("test.job", ann, null, body)), ann, bob);
+    const forged = try t.call("test.me", bob, null, "{\"_caller\":\"ann\",\"note\":\"secret\"}");
+    try t.annOnly(try t.traceOf(forged), bob, ann);
+
+    // A plan and its commit.
+    const plan = app.handle(arena, .{ .method = .POST, .path = "/op/test.maybe", .query = "mode=plan", .body = body, .headers = try t.headers(ann) });
+    const token = (try std.json.parseFromSliceLeaky(std.json.Value, arena, plan.body, .{})).object.get("plan").?.object.get("commit_token").?.string;
+    const commit = try t.call("test.maybe/commit", ann, null, try std.fmt.allocPrint(arena, "{{\"commit_token\":\"{s}\"}}", .{token}));
+    try testing.expect(commit.get("ok").?.bool);
+    try t.annOnly(try t.traceOf(commit), ann, bob);
+
+    // Without a credential, or for ops that take none, whoever has the id may read.
+    try testing.expectEqual(@as(u16, 200), try t.status(try t.traceOf(try t.call("test.maybe", null, null, body)), bob));
+    try testing.expectEqual(@as(u16, 200), try t.status(try t.traceOf(try t.call("test.open", ann, null, body)), null));
+}
 
 test "CORS: preflight answers 204; other answers carry the allowed origin" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
