@@ -48,7 +48,8 @@ pub fn handle(ctx: *bf.Ctx, in: Op.Input) Op.Result { ... }
 | Cost budgets | An op declares `.cost = N`, and `ServeOptions.cost_budget` caps what each caller spends per window (429 `budget_exceeded`). `caller_of` decides who the caller is. |
 | Outside services | `bf.external` declares a service and `ctx.external` calls it. In plan mode the call is planned, not made; on replay it gets the recorded response; in tests it is stubbed. |
 | Money | `ctx.money(E, request)` moves money through an outside service the same way, listed as a `money` effect; ops declare `.money`, so a human approves first. |
-| Traces | Every call (HTTP and MCP) records a trace at `/_agent/trace/{id}`. `bf.testing.Harness.replayTrace` reruns it. |
+| Traces | Every call (HTTP and MCP) records a trace at `/_agent/trace/{id}`. `bf.testing.Harness.replayTrace` reruns it. The trace, job and approval of a call made with a credential are shown to the same caller only. |
+| Retention | A retry with the same key is answered from the stored call for 30 days (`ServeOptions.retry_window_ns`); then the call, its job and its approval are forgotten, and the key makes a new call. The newest 10,000 traces are kept. |
 | Untrusted text | `bf.Untrusted([]const u8)` serialises as `{"untrusted": …}`, with `x-untrusted` in the schema, so callers treat it as data. |
 | MCP | Streamable HTTP: `initialize`, `ping`, `tools/list`, `tools/call`. The Origin header is checked. |
 | REST routes | `.http = .{ .method = .GET, .path = "/invoices/{invoice_id}" }` also serves an op as a plain HTTP route for clients that are not agents: input from the path, query and body, the output itself as the answer (`201` + `Location`, `204`, `Link: rel="next"`), errors as `application/problem+json` with per-error statuses. Same idempotency, plans, approvals, jobs, budgets and traces. See `docs/rest-bindings.md`. |

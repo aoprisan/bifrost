@@ -215,6 +215,12 @@ Design and the spike that motivated it: `docs/feeds.md`.
 - [x] **v0.8.1.** A 404 `unknown_op` no longer suggests live-channel commands
       (aoprisan/bifrost#25). Version 0.8.1 (checked 2026-12-16).
 
+- [x] **Who reads what, and for how long.** Traces, jobs and approvals of a call made
+      with a credential are its subject's only (404 for others). Calls are forgotten
+      `ServeOptions.retry_window_ns` (30 days) after they ended (`Store.prune`, run by
+      `host.runWorker` on both transports). Checked 2026-12-22 by host tests with two
+      identities and an anonymous caller, and by opening a v0.9.0 database.
+
 ## Definition of done
 
 `just check`, `just test` and `just conformance` pass; new public API has a doc comment

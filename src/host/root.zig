@@ -36,6 +36,7 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const App, options: Serve
     if (a.cors == null) a.cors = options.cors;
     if (a.live == null) a.live = options.live;
     if (options.trace != .all) a.trace = options.trace;
+    if (options.retry_window_ns != default_retry_window_ns) a.retry_window_ns = options.retry_window_ns;
     if (options.not_found != .agent) a.not_found = options.not_found;
     for (options.memory_tables) |t| a.store.markMemory(t);
     if (options.max_body != (ServeOptions{}).max_body) a.max_body = options.max_body;
@@ -243,6 +244,11 @@ pub const ServeOptions = struct {
     trace: TraceMode = .all,
     /// How unbound paths are answered (`NotFound`).
     not_found: NotFound = .agent,
+    /// How long the server remembers a call after it ended (`default_retry_window_ns`,
+    /// 30 days): a retry with its Idempotency-Key gets the stored answer, and its job
+    /// or approval can be read. After that the same key makes a new call. 0: forever,
+    /// and the database keeps growing.
+    retry_window_ns: i64 = default_retry_window_ns,
 };
 
 /// The live channel (`ServeOptions.live`, `Tx.notify`).
@@ -586,6 +592,31 @@ pub const CostBudget = struct {
 /// stream looks for a change.
 pub const job_poll_ns: i64 = 50 * std.time.ns_per_ms;
 
+/// How often the worker looks for calls to forget (`App.prune`).
+pub const prune_every_ns: i64 = 10 * std.time.ns_per_min;
+
+/// See `ServeOptions.retry_window_ns`.
+pub const default_retry_window_ns: i64 = 30 * std.time.ns_per_day;
+
+/// The worker both transports start: runs queued jobs, then waits `job_poll_ns`, and
+/// forgets old calls at the start and every `prune_every_ns`, until canceled.
+pub fn runWorker(io: std.Io, gpa: std.mem.Allocator, app: *const App) std.Io.Cancelable!void {
+    var next_prune = std.Io.Clock.awake.now(io).nanoseconds;
+    while (true) {
+        _ = app.runJobs(gpa) catch |err| log.err("running jobs failed: {s}", .{@errorName(err)});
+        const now = std.Io.Clock.awake.now(io).nanoseconds;
+        if (now >= next_prune) {
+            const more = app.prune() catch |err| blk: {
+                log.err("forgetting old calls failed: {s}", .{@errorName(err)});
+                break :blk false;
+            };
+            // With more to do, requests get the lock in between.
+            if (!more) next_prune = now + prune_every_ns;
+        }
+        try io.sleep(.fromNanoseconds(job_poll_ns), .awake);
+    }
+}
+
 /// How long a pending approval waits for a human before it expires.
 pub const approval_ttl_ns: i64 = 24 * std.time.ns_per_hour;
 
@@ -626,6 +657,8 @@ pub const App = struct {
     trace: TraceMode = .all,
     /// See `ServeOptions.not_found`.
     not_found: NotFound = .agent,
+    /// See `ServeOptions.retry_window_ns`.
+    retry_window_ns: i64 = default_retry_window_ns,
 
     /// The most a transport reads of a body: `max_body`, or more when a REST binding
     /// takes more (`rest.Binding.max_body`); each route then checks its own limit.
@@ -932,7 +965,7 @@ pub const App = struct {
         }
         if (is_commit) {
             if (r.auth == .required and req.subject == null) return app.refuse(arena, trace, name, true, req, unauthorized(req));
-            return shape(arena, req, try app.commitPlan(arena, req.body, try scopedKey(arena, r, req, key), trace, r, req.caller));
+            return shape(arena, req, try app.commitPlan(arena, req.body, try scopedKey(arena, r, req, key), trace, r, req));
         }
 
         const mode = parseMode(req.query) orelse {
@@ -1306,6 +1339,22 @@ pub const App = struct {
         return out.items;
     }
 
+    /// Forget a batch of the calls that ended before `retry_window_ns`, and expired plans
+    /// and budget windows (`Store.prune`). Returns whether there may be more. The
+    /// transport's worker calls it (`runWorker`).
+    pub fn prune(app: *const App) !bool {
+        if (app.retry_window_ns <= 0) return false;
+        app.store.mutex.lockUncancelable(app.io);
+        defer app.store.mutex.unlock(app.io);
+        const now = app.nowNs();
+        const budget_window = @max(if (app.cost_budget) |b| b.window_ns else 0, std.time.ns_per_day);
+        try app.store.begin();
+        errdefer app.store.rollback();
+        const more = try app.store.prune(now, app.retry_window_ns, now - budget_window);
+        try app.store.commit();
+        return more;
+    }
+
     pub const CancelError = error{ JobNotFound, JobNotQueued };
 
     /// Cancel queued job `id`: it never runs, and a retry with its Idempotency-Key starts
@@ -1470,7 +1519,7 @@ pub const App = struct {
             .live => {
                 const envelope = try okEnvelopeCursor(arena, trace, data, null, next_cursor);
                 if (r.idempotency_key_required)
-                    try app.store.remember(r.name, key.?, .{ .input_hash = input_hash, .status = 200, .response = envelope });
+                    try app.store.remember(r.name, key.?, now, .{ .input_hash = input_hash, .status = 200, .response = envelope });
                 try app.store.commit();
                 done = true;
                 app.deliver(tx.notices.items);
@@ -1504,7 +1553,8 @@ pub const App = struct {
     }
 
     /// `POST /op/{name}/commit`: apply exactly the planned writes, or 409/410.
-    fn commitPlan(app: *const App, arena: std.mem.Allocator, body: []const u8, key: ?[]const u8, trace: []const u8, r: Route, caller: ?[]const u8) !Response {
+    fn commitPlan(app: *const App, arena: std.mem.Allocator, body: []const u8, key: ?[]const u8, trace: []const u8, r: Route, req: Request) !Response {
+        const caller = req.caller;
         const started = std.Io.Clock.real.now(app.io).nanoseconds;
         app.store.mutex.lockUncancelable(app.io);
         defer app.store.mutex.unlock(app.io);
@@ -1513,6 +1563,7 @@ pub const App = struct {
             refused
         else
             try app.charge(arena, r, caller, try app.commitLocked(arena, body, key, trace, r, &rec, false));
+        rec.subject = req.subject;
         app.record(arena, trace, r.name, "commit", body, key, started, res, rec, null);
         return res;
     }
@@ -1619,7 +1670,7 @@ pub const App = struct {
 
         const out = try okEnvelope(arena, trace, plan.data, null);
         if (plan.idem_key.len > 0 and r.idempotency_key_required)
-            try app.store.remember(r.name, plan.idem_key, .{ .input_hash = plan.input_hash, .status = 200, .response = out });
+            try app.store.remember(r.name, plan.idem_key, app.nowNs(), .{ .input_hash = plan.input_hash, .status = 200, .response = out });
         try app.store.commit();
         done = true;
         return .{ .status = 200, .body = out };
@@ -3687,6 +3738,95 @@ const auth_test = struct {
     };
 };
 
+test "calls are forgotten after the retry window; pending work and recent calls are not" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sim: Sim = .init(1);
+    var store = try Store.open(":memory:");
+    defer store.close();
+    const routes = [_]Route{
+        .{ .name = "test.write", .call = auth_test.echo, .idempotency_key_required = true, .cost = 1 },
+        .{ .name = "test.job", .call = auth_test.echo, .idempotency_key_required = true, .job = true },
+        .{ .name = "test.gated", .call = auth_test.echo, .idempotency_key_required = true, .gated_effects = &.{.irreversible} },
+    };
+    var app: App = .{ .io = sim.io(), .routes = &routes, .store = &store, .cost_budget = .{ .units = 100 } };
+    const T = struct {
+        app: *const App,
+        arena: std.mem.Allocator,
+        fn post(t: @This(), path: []const u8, query: []const u8, key: []const u8, body: []const u8) Response {
+            return t.app.handle(t.arena, .{ .method = .POST, .path = path, .query = query, .body = body, .idempotency_key = key, .caller = "10.0.0.1" });
+        }
+        fn count(t: @This(), comptime table: []const u8) !i64 {
+            const st = try t.app.store.db.prepare("SELECT count(*) FROM " ++ table);
+            defer st.deinit();
+            _ = try st.step();
+            return st.int(0);
+        }
+        fn counts(t: @This()) ![5]i64 {
+            return .{ try t.count("idempotency"), try t.count("jobs"), try t.count("approvals"), try t.count("plans"), try t.count("budgets") };
+        }
+        fn token(t: @This(), path: []const u8, key: []const u8) ![]const u8 {
+            const v = try std.json.parseFromSliceLeaky(std.json.Value, t.arena, t.post(path, "mode=plan", key, "{}").body, .{});
+            return std.fmt.allocPrint(t.arena, "{{\"commit_token\":\"{s}\"}}", .{v.object.get("plan").?.object.get("commit_token").?.string});
+        }
+    };
+    const t: T = .{ .app = &app, .arena = arena };
+    const day = std.time.ns_per_day;
+
+    _ = t.post("/op/test.write", "", "w1", "{}");
+    _ = t.post("/op/test.job", "", "j1", "{}");
+    try testing.expectEqual(@as(usize, 1), try app.runJobs(testing.allocator));
+    _ = t.post("/op/test.gated", "", "g1", "{}");
+    _ = try t.token("/op/test.write", "p1"); // never committed
+    // A commit's job that the worker has not run yet needs its plan.
+    try testing.expectEqual(@as(u16, 202), t.post("/op/test.job/commit", "", "p2", try t.token("/op/test.job", "p2")).status);
+    try testing.expectEqual([5]i64{ 2, 2, 1, 2, 1 }, try t.counts());
+
+    // Two days on: the unused plan and the budget window are gone.
+    sim.advance(2 * day);
+    try testing.expect(!try app.prune());
+    try testing.expectEqual([5]i64{ 2, 2, 1, 1, 0 }, try t.counts());
+
+    // At 29 days retries still replay.
+    sim.advance(27 * day);
+    try testing.expect(!try app.prune());
+    try testing.expect(t.post("/op/test.write", "", "w1", "{}").replayed);
+    _ = t.post("/op/test.write", "", "w2", "{}");
+
+    // At 32 days the first calls are forgotten; the queued job and the later call stay.
+    sim.advance(3 * day);
+    try testing.expect(!try app.prune());
+    try testing.expectEqual([5]i64{ 1, 1, 0, 1, 0 }, try t.counts());
+    try testing.expect(t.post("/op/test.write", "", "w2", "{}").replayed);
+    const again = t.post("/op/test.write", "", "w1", "{}");
+    try testing.expectEqual(@as(u16, 200), again.status);
+    try testing.expect(!again.replayed);
+    // The queued job still runs, however late.
+    try testing.expectEqual(@as(usize, 1), try app.runJobs(testing.allocator));
+    const row = (try store_mod.jobFor(&store, arena, "test.job", "p2")).?;
+    try testing.expectEqualStrings("succeeded", row.status);
+
+    // Rows from before they carried a time count from the first prune.
+    try store.db.run("UPDATE idempotency SET created_ns = 0", .{});
+    try testing.expect(!try app.prune());
+    try testing.expect(t.post("/op/test.write", "", "w2", "{}").replayed);
+    sim.advance(31 * day);
+    app.retry_window_ns = 0; // forever
+    try testing.expect(!try app.prune());
+    try testing.expect(t.post("/op/test.write", "", "w2", "{}").replayed);
+    app.retry_window_ns = default_retry_window_ns;
+    try testing.expect(!try app.prune());
+    try testing.expectEqual(@as(i64, 0), try t.count("idempotency"));
+
+    // A big backlog goes in batches.
+    for (0..Store.prune_batch + 1) |i| try store.remember("test.write", try std.fmt.allocPrint(arena, "b{d}", .{i}), 1, .{ .input_hash = "", .status = 200, .response = "" });
+    try testing.expect(try app.prune());
+    try testing.expectEqual(@as(i64, 1), try t.count("idempotency"));
+    try testing.expect(!try app.prune());
+    try testing.expectEqual(@as(i64, 0), try t.count("idempotency"));
+}
+
 test "documents of a call made with a credential are its caller's only" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -3781,6 +3921,8 @@ test "documents of a call made with a credential are its caller's only" {
     const commit = try t.call("test.maybe/commit", ann, null, try std.fmt.allocPrint(arena, "{{\"commit_token\":\"{s}\"}}", .{token}));
     try testing.expect(commit.get("ok").?.bool);
     try t.annOnly(try t.traceOf(commit), ann, bob);
+
+    try t.annOnly(try t.traceOf(try t.call("test.maybe/commit", ann, null, "{\"commit_token\":\"ct_secret\"}")), ann, bob);
 
     // Without a credential, or for ops that take none, whoever has the id may read.
     try testing.expectEqual(@as(u16, 200), try t.status(try t.traceOf(try t.call("test.maybe", null, null, body)), bob));

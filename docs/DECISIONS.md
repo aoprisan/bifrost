@@ -3,6 +3,26 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-22: Calls are forgotten 30 days after they ended (`ServeOptions.retry_window_ns`;
+  0 keeps them forever, as before). Only traces used to be pruned, so the database grew
+  with every write. Stored answers, finished jobs and decided or expired approvals go
+  together, because each is what a retry with the key is answered from. Plans go a day
+  after they expired, budget windows once they are over and a day old. Queued and running
+  jobs, the plans they apply and pending approvals always stay. **A key sent again after
+  the window makes a new call**, so a client must not retry later than that; the contract
+  sets no limit. The worker prunes at start and every 10 minutes, at most 500 rows per
+  table under one lock. SQLite reuses the freed pages but does not shrink the file. Stored
+  answers from an older version carry no time, so their 30 days start at the first prune.
+- 2026-12-22: `/_agent/trace/{id}`, its `/replay`, `/_agent/jobs/{id}` and
+  `/_agent/approvals/{id}` of a call made with a credential are served to the same subject
+  only; anyone else gets the 404 of a document that does not exist. They hold inputs and
+  the records read, and an id travels in logs, links and support tickets, so knowing one
+  should not be enough for an op that asks who is calling. This covers ops with `.auth`
+  `.required` or `.optional`. Calls without a credential, and ops with no `.auth`, stay
+  readable by whoever has the id, as the contract describes. A sender whose credential was
+  refused is nobody, so that trace stays readable by id. So do documents stored before the
+  upgrade: they carry no owner. Operators read everything: `App.traceDoc`, `App.job`,
+  `App.approval`, the CLI, and `Harness.trace` / `.replayRecord` / `.job`.
 - 2026-12-22: `sim/norn` pins norn by its tag `v0.2.0` and kills the server. SQLite's
   I/O is invisible to norn, so the test keeps an in-memory `Store` across the crash and
   `Store.afterCrash` (new) does what reopening the file after a kill does: rolls back an

@@ -37,7 +37,7 @@ pub fn serve(io: Io, gpa: std.mem.Allocator, app: *const host.App, options: host
 pub fn serveOn(io: Io, gpa: std.mem.Allocator, app: *const host.App, server: *net.Server) !void {
     var tasks: Io.Group = .init;
     defer tasks.cancel(io);
-    try tasks.concurrent(io, runJobs, .{ io, gpa, app });
+    try tasks.concurrent(io, host.runWorker, .{ io, gpa, app });
     while (true) {
         const s = server.accept(io) catch |err| switch (err) {
             error.Canceled => return err,
@@ -50,14 +50,6 @@ pub fn serveOn(io: Io, gpa: std.mem.Allocator, app: *const host.App, server: *ne
             std.log.warn("bifrost: dropping a connection: {s}", .{@errorName(err)});
             s.close(io);
         };
-    }
-}
-
-/// The job worker: run queued jobs, then wait `job_poll_ns`, until canceled.
-fn runJobs(io: Io, gpa: std.mem.Allocator, app: *const host.App) Io.Cancelable!void {
-    while (true) {
-        _ = app.runJobs(gpa) catch |err| std.log.err("bifrost: running jobs failed: {s}", .{@errorName(err)});
-        try io.sleep(.fromNanoseconds(host.job_poll_ns), .awake);
     }
 }
 

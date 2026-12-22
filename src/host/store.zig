@@ -26,7 +26,7 @@ const schema =
     \\  replay TEXT NOT NULL DEFAULT '', owner TEXT NOT NULL DEFAULT '');
     \\CREATE TABLE IF NOT EXISTS idempotency (
     \\  op TEXT NOT NULL, idem_key TEXT NOT NULL, input_hash TEXT NOT NULL,
-    \\  status INTEGER NOT NULL, response TEXT NOT NULL,
+    \\  status INTEGER NOT NULL, response TEXT NOT NULL, created_ns INTEGER NOT NULL DEFAULT 0,
     \\  PRIMARY KEY (op, idem_key)) WITHOUT ROWID;
     \\CREATE TABLE IF NOT EXISTS approvals (
     \\  id TEXT PRIMARY KEY, op TEXT NOT NULL, idem_key TEXT NOT NULL, input TEXT NOT NULL,
@@ -69,6 +69,14 @@ fn memSql(comptime query: []const u8) []const u8 {
     }
 }
 
+/// Indexes on columns that an older database only gets from `added_columns`.
+const later_indexes =
+    \\CREATE INDEX IF NOT EXISTS idempotency_by_age ON idempotency (created_ns);
+    \\CREATE INDEX IF NOT EXISTS plans_by_expiry ON plans (expires_ns);
+    \\CREATE INDEX IF NOT EXISTS approvals_by_age ON approvals (max(expires_ns, decided_ns));
+    \\CREATE INDEX IF NOT EXISTS jobs_by_age ON jobs (updated_ns);
+;
+
 /// Columns added after a table first shipped: a database made by an older version
 /// gets them on open. Each is added only when missing, so a fresh database logs nothing.
 const added_columns = [_]struct { table: []const u8, column: []const u8, sql: [:0]const u8 }{
@@ -77,6 +85,7 @@ const added_columns = [_]struct { table: []const u8, column: []const u8, sql: [:
     .{ .table = "plans", .column = "externals", .sql = "ALTER TABLE plans ADD COLUMN externals TEXT NOT NULL DEFAULT '[]'" },
     .{ .table = "traces", .column = "owner", .sql = "ALTER TABLE traces ADD COLUMN owner TEXT NOT NULL DEFAULT ''" },
     .{ .table = "approvals", .column = "owner", .sql = "ALTER TABLE approvals ADD COLUMN owner TEXT NOT NULL DEFAULT ''" },
+    .{ .table = "idempotency", .column = "created_ns", .sql = "ALTER TABLE idempotency ADD COLUMN created_ns INTEGER NOT NULL DEFAULT 0" },
     .{ .table = "jobs", .column = "owner", .sql = "ALTER TABLE jobs ADD COLUMN owner TEXT NOT NULL DEFAULT ''" },
 };
 
@@ -121,6 +130,7 @@ pub const Store = struct {
             const has = hasColumn(db, c.table, c.column) catch return error.StoreFailed;
             if (!has) db.exec(c.sql) catch return error.StoreFailed;
         }
+        db.exec(later_indexes) catch return error.StoreFailed;
         db.exec(memory_schema) catch return error.StoreFailed;
         var s: Store = .{ .db = db };
         s.mem_version = (try s.diskVersion()) + (1 << 40);
@@ -387,10 +397,38 @@ pub const Store = struct {
         };
     }
 
-    pub fn remember(s: *Store, op: []const u8, key: []const u8, r: Remembered) Error!void {
-        s.db.run("INSERT OR REPLACE INTO idempotency (op, idem_key, input_hash, status, response) VALUES (?, ?, ?, ?, ?)", .{
-            op, key, r.input_hash, r.status, r.response,
+    pub fn remember(s: *Store, op: []const u8, key: []const u8, now_ns: i64, r: Remembered) Error!void {
+        s.db.run("INSERT OR REPLACE INTO idempotency (op, idem_key, input_hash, status, response, created_ns) VALUES (?, ?, ?, ?, ?, ?)", .{
+            op, key, r.input_hash, r.status, r.response, now_ns,
         }) catch return error.StoreFailed;
+    }
+
+    /// How many rows of one table a `prune` deletes at most: it holds the store lock.
+    pub const prune_batch = 500;
+
+    /// Forget calls that ended before `now_ns - window_ns`: idempotency rows, finished
+    /// jobs and decided or expired approvals. Plans go a day after they expired (or
+    /// `window_ns`, when shorter), unless a job still has to apply them, and budget
+    /// windows once they started before `budget_before_ns`. Queued and running jobs and
+    /// pending approvals stay. Returns whether a batch was full, so there may be more.
+    pub fn prune(s: *Store, now_ns: i64, window_ns: i64, budget_before_ns: i64) Error!bool {
+        const n: i64 = prune_batch;
+        const before = now_ns - window_ns;
+        const plans_before = now_ns - @min(window_ns, std.time.ns_per_day);
+        var full = false;
+        // Rows written before they had a time count from now on.
+        full = try s.pruneOne("UPDATE idempotency SET created_ns = max(?1, 1) WHERE (op, idem_key) IN (SELECT op, idem_key FROM idempotency WHERE created_ns = 0 LIMIT ?2)", now_ns, n) or full;
+        full = try s.pruneOne("DELETE FROM idempotency WHERE (op, idem_key) IN (SELECT op, idem_key FROM idempotency WHERE created_ns < ?1 AND created_ns > 0 LIMIT ?2)", before, n) or full;
+        full = try s.pruneOne("DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE updated_ns < ?1 AND status NOT IN ('queued', 'running') LIMIT ?2)", before, n) or full;
+        full = try s.pruneOne("DELETE FROM approvals WHERE id IN (SELECT id FROM approvals WHERE max(expires_ns, decided_ns) < ?1 LIMIT ?2)", before, n) or full;
+        full = try s.pruneOne("DELETE FROM plans WHERE token IN (SELECT token FROM plans WHERE expires_ns < ?1 AND NOT EXISTS (SELECT 1 FROM jobs WHERE commit_token = token AND status IN ('queued', 'running')) LIMIT ?2)", plans_before, n) or full;
+        full = try s.pruneOne("DELETE FROM budgets WHERE caller IN (SELECT caller FROM budgets WHERE window_start_ns < ?1 LIMIT ?2)", budget_before_ns, n) or full;
+        return full;
+    }
+
+    fn pruneOne(s: *Store, comptime sql: []const u8, before_ns: i64, limit: i64) Error!bool {
+        s.db.run(sql, .{ before_ns, limit }) catch return error.StoreFailed;
+        return s.db.changes() == limit;
     }
 
     /// Cost units a caller spent in its current budget window.
@@ -1309,7 +1347,7 @@ test "plans and idempotency records round-trip" {
     try store.markPlanUsed("ct_1");
     try testing.expect((try store.loadPlan(arena, "ct_1")).?.used);
 
-    try store.remember("a.b", "k", .{ .input_hash = "h", .status = 200, .response = "{}" });
+    try store.remember("a.b", "k", 1, .{ .input_hash = "h", .status = 200, .response = "{}" });
     try testing.expectEqual(@as(u16, 200), (try store.recall(arena, "a.b", "k")).?.status);
     try testing.expect(try store.recall(arena, "a.b", "other") == null);
 }
