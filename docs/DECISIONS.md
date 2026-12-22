@@ -3,16 +3,43 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-22: After a crash, the records of a call that was outside wait for its retry.
+  - Before a call goes outside, its claims are written to the table `held`, on disk before the
+    service is asked, and deleted in the transaction that ends the call. The next server gives
+    them to orphans (`claims.zig`). The call sent again with its key adopts them, however it runs:
+    live, as a job, a commit or an approval.
+  - A call that would change such a record, or go outside on its account, gets 503
+    `records_in_doubt` with `retry_after` instead of waiting: nobody knows when, or whether, the
+    retry comes. A job goes back to the queue. Reads go on.
+  - After `ServeOptions.in_doubt_ns` (10 minutes from the start) others may go ahead. For ever
+    would let one client that gave up block a record; the app can read what became of the
+    charge at the service in that time.
+  - A budget is not kept: over-counting one is not worth refusing calls for.
+  - Costs one more flush to disk per round of outside calls, small beside the call itself.
+  - Shell commands that call outside without a server read the same table.
+- 2026-12-22: Ops that only read run beside other calls.
+  - An op whose declared effects are all `.read` runs on one of `ServeOptions.readers` (4)
+    connections of its own, without the store lock. In WAL mode it sees every commit before it
+    began. Its handler can therefore run at the same moment as another's: handlers were
+    already told to depend on nothing but `ctx` and their input.
+  - It falls back to the store when it needs what only the store has: records in memory
+    (`durability = .memory`), a table not known yet, a write (which such an op may not make).
+    Calls with a key or a cost, and jobs, first claim those under the lock.
+  - Databases in memory have no readers, so tests and the simulation take the old path; the
+    new one is covered by a test on a file, the suites and the benchmark.
+  - `host.Route.reads_only` is false by default, for hosts whose handlers cannot run at once.
+- 2026-12-22: A call that read more than `ServeOptions.max_replay` (1 MiB) has no replay record:
+  `/_agent/trace/{id}/replay` answers 404 and says why. Saving one of 19 MB stalled everyone for
+  0.2 to 0.4 s. The trace itself stays whole, as contract section 9 asks.
+- 2026-12-22: Windows (x86_64, gnu ABI) is built and tested in CI: the unit tests, and
+  `tests/smoke.py` on both transports. It needed no change. The msvc ABI is not supported: Zig
+  ships no libc headers for SQLite there. The other scripts under `tests/` were not tried on it,
+  and norn does not build for it.
 - 2026-12-22: What limits the server (`docs/bench.md`, `just bench-matrix`): the store lock.
   - Done: a call's trace is written out after it lets go of the lock, and saved in one commit.
     The caller still finds it as soon as it has its answer.
-  - Proposed, not done: keep no replay record (`/_agent/trace/{id}/replay`) of a call that read
-    more than about 1 MiB. Saving a 19 MB one stalls everyone now and then. It would cost the
-    replay of just those calls; until then `.trace` on the op avoids it.
-  - Proposed, not done: run ops that only read on a second connection, without the lock. SQLite
-    allows it in WAL mode, and it is what would end the 0.1 s pause while a job reads 100,000
-    records. It touches claims, records in memory and the order of traces, so it needs a use
-    that misses the target for want of it.
+  - What this entry first proposed, a limit on replay records and reads without the lock, is
+    done: see the next entries up.
 - 2026-12-22: Who can do what, tried with two users and an anonymous caller (`just access`).
   Four ways past the documented limits are closed:
   - The trace of a retried registration held the token. Every valid credential in an answer or
@@ -40,8 +67,8 @@ here, newest first, one short entry each: date, decision, why.
     that its client had an answer for, so nobody would send it again. Traces, budgets, "last
     seen" and feeds stay at `NORMAL`; `ServeOptions.durable_writes = false` puts calls there
     too. The wait for the disk happens under the store lock.
-  - Not solved: nothing durable says that a call is outside, so after a crash another call
-    can use the records it had claimed before its retry comes (`docs/deployment.md`).
+  - Then unsolved, and solved in an entry above: after a crash another call could use the
+    records before the retry came.
 - 2026-12-22: The server runs the calls approved in a shell.
   - `<app> approvals approve` ran the call itself and held the database while a service
     answered: with a 7 s service the server's writes froze and failed after 5 s. It could not

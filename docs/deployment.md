@@ -206,11 +206,13 @@ Each asks the service with the same `key` as before, so **the service must dedup
 key**: send it as the service's idempotency key. With a service that has none, a crash between
 its act and its answer makes it act twice.
 
-Until the call is sent again, nothing in the database says that a charge may be under way. A
-client that gives up, or sends a new key, can cause a second charge; so can another caller that
-pays the same invoice in between. Have clients keep the key until they have an answer, and give
-the service an identifier of its own to reject duplicates by, such as the invoice number, if it
-takes one.
+Until then the records the call used wait for it, for 10 minutes from the start
+(`in_doubt_ns`). A call that would change them, or ask a service on their account, gets 503
+`records_in_doubt` with `retry_after`; reads go on, and a job goes back to the queue. The server
+logs how many calls were cut off. After the 10 minutes others may go ahead, so a client that
+gives up, or sends a new key later, can still cause a second charge. Have clients keep the key
+until they have an answer, and give the service an identifier of its own to reject duplicates
+by, such as the invoice number, if it takes one.
 
 `just crash` kills a server at each of these points and checks the result.
 
@@ -239,9 +241,11 @@ and record: `python3 tests/upgrade.py record OLD/zig-out/bin/invoicing v0.10.0`.
   100,000 records, that allowed about 3,500 requests per second with 10% writes, or 9,000 with
   `.trace = .writes`, and 2,000 writes ([bench.md](bench.md)). Yours depend on your ops and disk:
   watch the rate of `bifrost_store_hold_seconds_sum`.
-- An op that reads a whole table stops all others meanwhile, also as a job: about 0.1 s per
-  100,000 records. Read by an index or a page at a time, and give an op that must read much
-  `.trace = .writes` (or `.errors`): its trace holds everything it read.
+- Ops that only read run beside the others, at most `readers` (4) at once. One that also writes
+  holds up the rest while it reads: about 0.1 s per 100,000 records, also as a job. Read by an
+  index or a page at a time.
+- A trace holds everything its call read. Give an op that reads much `.trace = .writes` (or
+  `.errors`). Past 1 MiB (`max_replay`) it cannot be replayed.
 - A call that waits for a service occupies a thread. `.httpz` has 256: beyond that many slow
   calls at once, every other request waits, the health check too. `.std_io` starts a thread
   per connection.
