@@ -45,6 +45,7 @@ const schema =
     \\CREATE INDEX IF NOT EXISTS jobs_by_key ON jobs (op, idem_key);
     \\CREATE INDEX IF NOT EXISTS jobs_by_token ON jobs (commit_token);
     \\CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs (status, created_ns);
+    \\CREATE TABLE IF NOT EXISTS migrations (seq INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, applied_ns INTEGER NOT NULL);
     \\CREATE TABLE IF NOT EXISTS budgets (
     \\  caller TEXT PRIMARY KEY, window_start_ns INTEGER NOT NULL, used INTEGER NOT NULL) WITHOUT ROWID;
     \\CREATE TABLE IF NOT EXISTS credentials (
@@ -121,6 +122,8 @@ pub const Store = struct {
     /// The version counter of memory records: they change often (a feed's ticks) and
     /// must not write the disk's counter. Starts far above the disk counter at open.
     mem_version: i64 = 0,
+    /// How many migrations the database had when this process opened or migrated it.
+    migrations: i64 = 0,
 
     /// Indexes tables declare (`declareIndexes`), and whether `buildIndexes` has work.
     indexed: [max_indexed_tables]TableIndexes = undefined,
@@ -145,7 +148,15 @@ pub const Store = struct {
         db.exec(memory_schema) catch return error.StoreFailed;
         var s: Store = .{ .db = db };
         s.mem_version = (try s.diskVersion()) + (1 << 40);
+        s.migrations = try s.migrationCount();
         return s;
+    }
+
+    pub fn migrationCount(s: *Store) Error!i64 {
+        var st = s.db.prepare("SELECT count(*) FROM migrations") catch return error.StoreFailed;
+        defer st.deinit();
+        _ = st.step() catch return error.StoreFailed;
+        return st.int(0);
     }
 
     fn diskVersion(s: *Store) Error!i64 {
@@ -281,8 +292,15 @@ pub const Store = struct {
         s.mem_version = (try s.diskVersion()) + (1 << 40);
     }
 
+    /// Fails when another process migrated the database since this one opened it: this
+    /// version of the app would read and write records in the old shape.
     pub fn begin(s: *Store) Error!void {
         s.db.exec("BEGIN IMMEDIATE") catch return error.StoreFailed;
+        errdefer s.rollback();
+        if (try s.migrationCount() != s.migrations) {
+            std.log.scoped(.bifrost).warn("the database was migrated by a newer version of the app: stop this one", .{});
+            return error.StoreFailed;
+        }
     }
 
     pub fn commit(s: *Store) Error!void {
@@ -370,7 +388,8 @@ pub const Store = struct {
         return .{ .body = (try st.text(arena, 0)) orelse "", .owner = (try st.text(arena, 1)) orelse "" };
     }
 
-    fn nextVersion(s: *Store) Error!i64 {
+    /// A fresh record version. Call it in a transaction.
+    pub fn nextVersion(s: *Store) Error!i64 {
         s.db.run("UPDATE meta SET v = v + 1 WHERE k = 'version'", .{}) catch return error.StoreFailed;
         var st = s.db.prepare("SELECT v FROM meta WHERE k = 'version'") catch return error.StoreFailed;
         defer st.deinit();

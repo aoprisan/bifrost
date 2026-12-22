@@ -804,6 +804,38 @@ fn indexesOf(comptime T: type) []const host.queries.Index {
     }
 }
 
+/// A change to every stored record of `Old`'s table, for `ServeOptions.migrations`:
+/// needed when old records do not fit a type any more, i.e. a field was renamed, retyped
+/// or added without a default. (A new field with a default needs none: old records read
+/// as having it. Removed fields are ignored.)
+///
+///     // Keep the old shape next to the migration; it names the table it was stored in.
+///     const InvoiceV1 = struct { pub const table = "invoice"; id: []const u8, total: f64 };
+///     fn toCents(_: std.mem.Allocator, old: InvoiceV1) !Invoice {
+///         return .{ .id = old.id, .total_cents = @round(old.total * 100) };
+///     }
+///     .migrations = &.{bf.migration("2027-01 invoice cents", InvoiceV1, Invoice, toCents)},
+///
+/// `change` gets an arena and the old record and returns `New`, or `?New` with null to
+/// delete the record, or an error, which stops the start. It must depend on nothing else.
+/// If `New` has another table, records move there with their ids. Add new migrations at
+/// the end and never rename one; the oldest may be dropped once every database had them.
+/// `<app> migrate --dry-run` tries them. Work that needs several tables at once is an
+/// admin op (`runWith`).
+pub fn migration(comptime name: []const u8, comptime Old: type, comptime New: type, comptime change: anytype) host.migrate.Migration {
+    const table = comptime tableOf(Old);
+    const to = comptime tableOf(New);
+    if (comptime isMemory(Old) or isMemory(New)) @compileError("bifrost: migration \"" ++ name ++ "\" is for records in memory, which are gone after a restart (rule migration-memory)");
+    return .{ .name = name, .table = table, .to = if (comptime std.mem.eql(u8, table, to)) null else to, .change = struct {
+        fn f(_: ?*const anyopaque, arena: std.mem.Allocator, _: []const u8, record: []const u8) anyerror!?[]const u8 {
+            const old = try std.json.parseFromSliceLeaky(Old, arena, record, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+            const r = change(arena, old);
+            const new: ?New = if (@typeInfo(@TypeOf(r)) == .error_union) try r else r;
+            return try encodeRecord(arena, new orelse return null);
+        }
+    }.f };
+}
+
 fn encodeRecord(arena: std.mem.Allocator, value: anytype) error{OutOfMemory}![]const u8 {
     return std.json.Stringify.valueAlloc(arena, value, .{});
 }
@@ -811,7 +843,10 @@ fn encodeRecord(arena: std.mem.Allocator, value: anytype) error{OutOfMemory}![]c
 fn decodeRecord(comptime T: type, arena: std.mem.Allocator, body: []const u8) FrameworkError!T {
     return std.json.parseFromSliceLeaky(T, arena, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        else => error.StoreFailed,
+        else => {
+            std.log.scoped(.bifrost).warn("a stored {s} record does not fit {s} ({s}): the type changed and needs a migration (bf.migration)", .{ comptime tableOf(T), @typeName(T), @errorName(err) });
+            return error.StoreFailed;
+        },
     };
 }
 
@@ -858,6 +893,8 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, comptime ops: anytype, options:
 ///   run in `serve`.
 /// - `call NAME [JSON | @FILE] [--key KEY] [--as SUBJECT]`: run one op (or admin op,
 ///   `runWith`) on the database and print its envelope (see `callCommand`).
+/// - `migrate [--dry-run]`: apply `options.migrations` without serving, or try them and
+///   undo it; one JSON line per migration. `serve` applies them by itself.
 /// - `agents-md [--write FILE]`: print the generated AGENTS.md section, or splice it into
 ///   FILE between the `bifrost:begin`/`bifrost:end` markers (appending if absent).
 pub fn run(init: std.process.Init, comptime ops: anytype, options: host.ServeOptions) !void {
@@ -897,6 +934,7 @@ pub fn runWith(init: std.process.Init, comptime ops: anytype, comptime admin_ops
     }
     if (std.mem.eql(u8, cmd, "call")) return callCommand(init, ops ++ admin_ops, options, args[2..]);
     if (std.mem.eql(u8, cmd, "approvals")) return approvalsCommand(init, ops, options, args[2..]);
+    if (std.mem.eql(u8, cmd, "migrate")) return migrateCommand(init, options, args[2..]);
     if (std.mem.eql(u8, cmd, "jobs")) return jobsCommand(init, ops, options, args[2..]);
     if (std.mem.eql(u8, cmd, "agents-md")) {
         const arena = init.arena.allocator();
@@ -912,7 +950,7 @@ pub fn runWith(init: std.process.Init, comptime ops: anytype, comptime admin_ops
         }
         if (args.len == 2) return out.writeStreamingAll(init.io, md);
     }
-    try std.Io.File.stderr().writeStreamingAll(init.io, "usage: <app> [serve [--transport httpz|std_io] | contract | agents-md [--write FILE] | approvals [list [--all] | approve ID | reject ID] [--reason TEXT] | jobs [list [--all] | cancel ID] | call NAME [JSON] [--key KEY] [--as SUBJECT]]\n");
+    try std.Io.File.stderr().writeStreamingAll(init.io, "usage: <app> [serve [--transport httpz|std_io] | contract | agents-md [--write FILE] | approvals [list [--all] | approve ID | reject ID] [--reason TEXT] | jobs [list [--all] | cancel ID] | migrate [--dry-run] | call NAME [JSON] [--key KEY] [--as SUBJECT]]\n");
     std.process.exit(2);
 }
 
@@ -951,6 +989,7 @@ fn callCommand(init: std.process.Init, comptime ops: anytype, options: host.Serv
     const path = try arena.dupeSentinel(u8, options.db_path, 0);
     var store = try host.Store.open(path);
     defer store.close();
+    try needMigrated(init, &store, options);
     const app: host.App = .{ .io = init.io, .routes = &table, .store = &store, .externals = options.externals, .auto_approve = options.auto_approve, .hold_lock = true };
     const res = app.handle(arena, .{
         .method = .POST,
@@ -964,6 +1003,39 @@ fn callCommand(init: std.process.Init, comptime ops: anytype, options: host.Serv
     if (res.status >= 300) std.process.exit(1);
 }
 
+fn migrateCommand(init: std.process.Init, options: host.ServeOptions, args: []const [:0]const u8) !void {
+    const arena = init.arena.allocator();
+    const dry = args.len == 1 and std.mem.eql(u8, args[0], "--dry-run");
+    if (args.len > 0 and !dry) {
+        try std.Io.File.stderr().writeStreamingAll(init.io, "usage: <app> migrate [--dry-run]\n");
+        std.process.exit(2);
+    }
+    var store = try host.Store.open(try arena.dupeSentinel(u8, options.db_path, 0));
+    defer store.close();
+    const now: i64 = @intCast(std.Io.Clock.real.now(init.io).nanoseconds);
+    switch (try host.migrate.run(&store, init.gpa, arena, options.migrations, now, dry)) {
+        .refused => |why| {
+            try std.Io.File.stderr().writeStreamingAll(init.io, try std.fmt.allocPrint(arena, "{s}\n", .{why}));
+            std.process.exit(1);
+        },
+        .applied => |all| for (all) |m| {
+            const line = try std.json.Stringify.valueAlloc(arena, .{ .migration = m.name, .table = m.table, .read = m.read, .changed = m.changed, .deleted = m.deleted, .dry_run = dry }, .{});
+            try std.Io.File.stdout().writeStreamingAll(init.io, try std.mem.concat(arena, u8, &.{ line, "\n" }));
+        },
+    }
+}
+
+/// Exit unless `store` has every migration of the app: this process would read and
+/// write records in a shape the others do not have.
+fn needMigrated(init: std.process.Init, store: *host.Store, options: host.ServeOptions) !void {
+    const why = switch (try host.migrate.pending(store, init.arena.allocator(), options.migrations)) {
+        .refused => |w| w,
+        .todo => |t| if (t.len == 0) return else "the database lacks migrations of this version: start the server or run `<app> migrate` first",
+    };
+    try std.Io.File.stderr().writeStreamingAll(init.io, try std.mem.concat(init.arena.allocator(), u8, &.{ why, "\n" }));
+    std.process.exit(1);
+}
+
 fn approvalsCommand(init: std.process.Init, comptime ops: anytype, options: host.ServeOptions, args: []const [:0]const u8) !void {
     const arena = init.arena.allocator();
     const out = std.Io.File.stdout();
@@ -972,6 +1044,7 @@ fn approvalsCommand(init: std.process.Init, comptime ops: anytype, options: host
     const path = try arena.dupeSentinel(u8, options.db_path, 0);
     var store = try host.Store.open(path);
     defer store.close();
+    try needMigrated(init, &store, options);
     const app: host.App = .{ .io = init.io, .routes = &table, .store = &store, .externals = options.externals, .hold_lock = true };
 
     const sub: []const u8 = if (args.len > 0) args[0] else "list";
@@ -2729,4 +2802,40 @@ test "config.load: JSON file, then PREFIX_SECTION__KEY overrides" {
     try std.testing.expectEqual(@as(usize, 2), c.ibkr.tickers.len);
     try std.testing.expectEqualStrings("QQQ", c.ibkr.tickers[1]);
     try std.testing.expect(!c.ibkr.paper);
+}
+
+const migration_test = struct {
+    const V1 = struct {
+        pub const table = "bill";
+        id: []const u8,
+        total: f64,
+        note: []const u8 = "",
+    };
+    const Bill = struct { id: []const u8, total_cents: i64, note: ?[]const u8 = null };
+    fn toCents(_: std.mem.Allocator, old: V1) !?Bill {
+        if (old.total < 0) return null;
+        if (old.total > 1e6) return error.TooMuch;
+        return .{ .id = old.id, .total_cents = @round(old.total * 100), .note = if (old.note.len > 0) old.note else null };
+    }
+    const all = [_]host.migrate.Migration{migration("cents", V1, Bill, toCents)};
+};
+
+test "migration: old records become the new type, or are deleted; one that does not fit stops it" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try host.Store.open(":memory:");
+    defer store.close();
+    try store.put("bill", "a", "{\"id\":\"a\",\"total\":12.34,\"note\":\"x\",\"gone\":1}");
+    try store.put("bill", "b", "{\"id\":\"b\",\"total\":-1}");
+    try store.put("bill", "c", "{\"id\":\"c\"}");
+    const r = try host.migrate.run(&store, std.testing.allocator, arena, &migration_test.all, 1, false);
+    try std.testing.expect(std.mem.indexOf(u8, r.refused, "failed on bill \"c\": MissingField") != null);
+    try store.put("bill", "c", "{\"id\":\"c\",\"total\":2}");
+    const ok = try host.migrate.run(&store, std.testing.allocator, arena, &migration_test.all, 1, false);
+    try std.testing.expectEqual(@as(usize, 1), ok.applied[0].deleted);
+    var tx: host.Tx = .{ .store = &store, .arena = arena, .mode = .plan, .op = "", .id_seed = "" };
+    const a = try decodeRecord(migration_test.Bill, arena, (try tx.get("bill", "a")).?);
+    try std.testing.expectEqual(@as(i64, 1234), a.total_cents);
+    try std.testing.expectEqualStrings("x", a.note.?);
 }

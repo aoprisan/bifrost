@@ -27,6 +27,7 @@ pub fn fixFor(rule: []const u8) []const u8 {
         .{ "next-unknown-error", "remove that entry from `.next`, or add the error to `.Errors`" },
         .{ "path-unknown-field", "point `.paths` at a field of `.Input`, e.g. `/customer_id`" },
         .{ "next-unknown-op", "serve the named op (add it to ops.zig) or point the hint at a served op" },
+        .{ "migration-memory", "remove the migration: records declared `durability = .memory` do not outlive the process" },
         .{ "query-unknown-field", "name a field of the record type in `where`, `order_by` or `indexes`" },
         .{ "query-field-type", "filter, order and index by string, number, boolean or enum fields only" },
         .{ "query-option", "`ctx.query` takes `.where`, `.order_by = .field`, `.desc`, `.after` and `.limit` (required); a range takes `.gt`, `.gte`, `.lt`, `.lte`" },
