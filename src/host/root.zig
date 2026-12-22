@@ -1499,7 +1499,8 @@ pub const App = struct {
     }
 
     /// `in_job`: the commit runs as the job a commit of a job op queued; it applies the
-    /// plan instead of queueing it again, even if the plan expired while queued.
+    /// plan instead of queueing it again, even if the plan expired while queued, and
+    /// finishes a run that a stopped process left behind.
     fn commitLocked(app: *const App, arena: std.mem.Allocator, body: []const u8, key: ?[]const u8, trace: []const u8, r: Route, rec: *Recording, in_job: bool) !Response {
         const Body = struct { commit_token: []const u8 };
         const in = std.json.parseFromSliceLeaky(Body, arena, body, .{ .allocate = .alloc_always }) catch {
@@ -1530,6 +1531,23 @@ pub const App = struct {
             p.path = "/commit_token";
             p.detail = try std.fmt.allocPrint(arena, "this token was issued by \"{s}\"; POST it to /op/{s}/commit", .{ plan.op, plan.op });
             return problemResponse(arena, trace, p);
+        }
+        if (plan.used and in_job and !app.gates(r)) {
+            // Only this job uses its plan, so an earlier run of it was cut short (the
+            // process stopped) after marking the plan used: finish that run. A plan with
+            // outside calls runs live again, with the same key for the service, unless
+            // its response was stored; any other plan's writes were applied in the
+            // transaction that marked it used, so only the answer is left.
+            app.store.rollback();
+            done = true;
+            const plan_key = if (plan.idem_key.len > 0) plan.idem_key else null;
+            if (plan.externals.len > 0) {
+                const res = try app.execute(arena, r, .live, plan.input, plan_key, trace, null, null, null, rec);
+                rec.input = plan.input;
+                rec.plan_reads = plan.reads;
+                return res;
+            }
+            return .{ .status = 200, .body = try okEnvelope(arena, trace, plan.data, null), .replayed = true };
         }
         if (plan.used or (!in_job and std.Io.Clock.real.now(app.io).nanoseconds >= plan.expires_ns)) {
             var p = expired;
@@ -2853,6 +2871,96 @@ test "jobs: a commit of a job op queues the plan's writes" {
     try testing.expectEqualStrings(plan.get("data").?.object.get("id").?.string, done.get("response").?.object.get("data").?.object.get("id").?.string);
     const after, _ = try f.call(arena, commit);
     try testing.expectEqual(@as(u16, 200), after.status);
+}
+
+/// A job op that calls out, then writes. `stop_after_call` answers an error once the
+/// service has answered, so nothing after the call is committed: what a process stopped
+/// there leaves, once the job's row is put back to `running` (`leaveRunning`).
+const resume_test = struct {
+    var stop_after_call = false;
+
+    fn work(c: *const Call) Outcome {
+        if (c.validate_only) return .{ .ok = .{ .data = "null" } };
+        const failed: Outcome = .{ .err = Problem.framework(500, "internal", "stopped") };
+        const response = c.tx.external("svc.echo", c.body, "{\"planned\":true}") catch return failed;
+        if (stop_after_call and c.mode == .live) return failed;
+        const id = c.tx.newId("th") catch return failed;
+        c.tx.insert("things", id, c.body) catch return failed;
+        return .{ .ok = .{ .data = response } };
+    }
+    const routes = [_]Route{.{ .name = "test.send", .call = work, .idempotency_key_required = true, .job = true }};
+
+    fn leaveRunning(store: *Store) !void {
+        try store.db.exec("UPDATE jobs SET status = 'running', response = NULL, response_status = 0");
+    }
+
+    /// Plan `op` with key "r" and commit it; the commit request, whose job is queued.
+    fn commit(app: *const App, arena: std.mem.Allocator, comptime op: []const u8) !Request {
+        const planned = app.handle(arena, .{ .method = .POST, .path = "/op/" ++ op, .query = "mode=plan", .body = "{\"n\":1}", .idempotency_key = "r" });
+        const plan = (try std.json.parseFromSliceLeaky(std.json.Value, arena, planned.body, .{})).object.get("plan").?.object;
+        const req: Request = .{
+            .method = .POST,
+            .path = "/op/" ++ op ++ "/commit",
+            .body = try std.fmt.allocPrint(arena, "{{\"commit_token\":\"{s}\"}}", .{plan.get("commit_token").?.string}),
+            .idempotency_key = "r",
+        };
+        try testing.expectEqual(@as(u16, 202), app.handle(arena, req).status);
+        return req;
+    }
+};
+
+test "jobs: a committed plan stopped after its outside call runs again with the same key" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try Store.open(":memory:");
+    defer store.close();
+    var svc: ext_test.Service = .{};
+    const app: App = .{ .io = testing.io, .routes = &resume_test.routes, .store = &store, .externals = svc.externals() };
+    const commit = try resume_test.commit(&app, arena, "test.send");
+
+    resume_test.stop_after_call = true;
+    defer resume_test.stop_after_call = false;
+    _ = try app.runJobs(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), svc.calls);
+    try testing.expectEqual(@as(usize, 0), try store.recordCount());
+    const first_key = try arena.dupe(u8, svc.last_key[0..svc.last_key_len]);
+    try resume_test.leaveRunning(&store);
+
+    resume_test.stop_after_call = false;
+    _ = try app.runJobs(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), svc.calls);
+    try testing.expectEqualStrings(first_key, svc.last_key[0..svc.last_key_len]);
+    try testing.expectEqual(@as(usize, 1), try store.recordCount());
+    try testing.expectEqual(@as(u16, 200), app.handle(arena, commit).status);
+
+    // Stopped after its commit instead: the stored response, and no further call.
+    try resume_test.leaveRunning(&store);
+    _ = try app.runJobs(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), svc.calls);
+    try testing.expectEqual(@as(usize, 1), try store.recordCount());
+    try testing.expectEqual(@as(u16, 200), app.handle(arena, commit).status);
+}
+
+test "jobs: a committed plan stopped after its writes were applied succeeds without writing again" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var f: JobFixture = .{ .store = undefined };
+    try f.init();
+    defer f.store.close();
+    const commit = try resume_test.commit(&f.app, arena, "test.job");
+
+    _ = try f.app.runJobs(testing.allocator);
+    const before, const first = try f.call(arena, commit);
+    try testing.expectEqual(@as(u16, 200), before.status);
+    try resume_test.leaveRunning(&f.store);
+
+    _ = try f.app.runJobs(testing.allocator);
+    const after, const second = try f.call(arena, commit);
+    try testing.expectEqual(@as(u16, 200), after.status);
+    try testing.expectEqualStrings(first.get("data").?.object.get("id").?.string, second.get("data").?.object.get("id").?.string);
+    try testing.expectEqual(@as(usize, 1), try f.store.recordCount());
 }
 
 test "jobs: cancel a queued job; a retry starts a new one" {

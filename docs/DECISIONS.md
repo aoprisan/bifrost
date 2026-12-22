@@ -3,6 +3,13 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-22: A job started by a commit finishes after a restart. A run cut short after
+  its plan was marked used came back as 410 `plan_expired`, although its writes were
+  applied or its outside call was made. `App.commitLocked` now finishes that run: a plan
+  with outside calls runs live again (the service gets the same key, so deduplication
+  is the provider's), unless its response was stored; any other plan answers with its
+  data, as its writes and the mark share a transaction. A plan whose op is gated by the
+  time it resumes still answers 410: it may have been sent to a human, never run.
 - 2026-12-16: A 404 `unknown_op` no longer suggests live-channel commands
   (`Route.live`) in `next`: they are hidden from `/op` and MCP, so naming one sent the
   caller to an op it cannot run (`App.closeNames`; checked by a host test and
