@@ -623,6 +623,22 @@ pub const Store = struct {
     }
 
     /// Forget every token of `subject`.
+    pub fn hasCredentials(s: *Store, subject: []const u8) Error!bool {
+        var st = s.db.prepare("SELECT 1 FROM credentials WHERE subject = ? LIMIT 1") catch return error.StoreFailed;
+        defer st.deinit();
+        st.bindAll(.{subject}) catch return error.StoreFailed;
+        return st.step() catch return error.StoreFailed;
+    }
+
+    /// The subject of `token`, like `authenticate`, without counting it as use.
+    pub fn subjectOf(s: *Store, arena: std.mem.Allocator, token: []const u8) Error!?[]const u8 {
+        var st = s.db.prepare("SELECT subject FROM credentials WHERE hash = ?") catch return error.StoreFailed;
+        defer st.deinit();
+        st.bindAll(.{try hashHex(arena, token)}) catch return error.StoreFailed;
+        if (!(st.step() catch return error.StoreFailed)) return null;
+        return st.text(arena, 0);
+    }
+
     pub fn revokeCredentials(s: *Store, subject: []const u8) Error!void {
         s.db.run("DELETE FROM credentials WHERE subject = ?", .{subject}) catch return error.StoreFailed;
     }
@@ -1108,6 +1124,8 @@ pub const Notice = struct {
     by_topic: bool = false,
     topic: ?[]const u8 = null,
     key: ?[]const u8 = null,
+    /// No message: `to`'s credentials were revoked, so its connections close.
+    revoked: bool = false,
 };
 
 pub const Tx = struct {
@@ -1311,7 +1329,10 @@ pub const Tx = struct {
     /// Revoke every token of `subject` (applied in live mode). Shown as the effect
     /// `call credential.revoke`.
     pub fn revokeCredentials(tx: *Tx, subject: []const u8) Error!void {
-        if (tx.mode == .live and tx.recorded_externals == null) try tx.store.revokeCredentials(subject);
+        if (tx.mode == .live and tx.recorded_externals == null) {
+            try tx.store.revokeCredentials(subject);
+            try tx.notices.append(tx.arena, .{ .to = subject, .message = "", .revoked = true });
+        }
         try tx.calls.append(tx.arena, .{ .service = "credential.revoke", .request = try std.json.Stringify.valueAlloc(tx.arena, .{ .subject = subject }, .{}), .response = "null" });
     }
 

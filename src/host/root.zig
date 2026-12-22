@@ -879,14 +879,23 @@ pub const App = struct {
     fn deliver(app: *const App, notices: []const store_mod.Notice) void {
         const hub = app.hub orelse return;
         for (notices) |n| {
-            if (n.by_topic) hub.publishTopic(n.topic, n.key, n.message) else hub.publish(n.to, n.message);
+            if (n.revoked) hub.closeSubject(n.to.?, 1008) else if (n.by_topic) hub.publishTopic(n.topic, n.key, n.message) else hub.publish(n.to, n.message);
         }
+    }
+
+    /// `subject`'s credentials went while its connection was opening: after the one it
+    /// sent was accepted, before `deliver` could find the connection.
+    fn wasRevoked(app: *const App, subject: []const u8) bool {
+        app.store.mutex.lockUncancelable(app.io);
+        defer app.store.mutex.unlock(app.io);
+        return !(app.store.hasCredentials(subject) catch return true);
     }
 
     /// A live connection opened (the transport joined it to the hub): run
     /// `live.Options.on_connect`, if any, with the query's parameters as input.
     pub fn liveOpened(app: *const App, gpa: std.mem.Allocator, conn: *live_mod.Hub.Conn, subject: []const u8, query: []const u8) void {
         const l = app.live orelse return;
+        if (subject.len > 0 and app.wasRevoked(subject)) return if (app.hub) |h| h.close(conn, 1008);
         const op = l.on_connect orelse return;
         var state: std.heap.ArenaAllocator = .init(gpa);
         defer state.deinit();
@@ -2000,6 +2009,14 @@ pub const App = struct {
         return p;
     }
 
+    /// The commit token in `body` is of a plan another subject made with a credential.
+    fn othersPlan(app: *const App, arena: std.mem.Allocator, body: []const u8, req: Request) !bool {
+        const Body = struct { commit_token: []const u8 };
+        const in = std.json.parseFromSliceLeaky(Body, arena, body, .{ .allocate = .alloc_always }) catch return false; // refused by commitLocked
+        const plan = (try app.store.loadPlan(arena, in.commit_token)) orelse return false;
+        return !mayRead(req, try app.ownerOf(arena, plan.op, plan.input, null));
+    }
+
     /// `POST /op/{name}/commit`: apply exactly the planned writes, or 409/410.
     fn commitPlan(app: *const App, arena: std.mem.Allocator, body: []const u8, key: ?[]const u8, trace: []const u8, r: Route, req: Request) !Response {
         const caller = req.caller;
@@ -2009,8 +2026,13 @@ pub const App = struct {
         var rec: Recording = .{ .budget = app.awaitBudget(r, caller) };
         const res = if (try app.overBudget(arena, r, caller, trace)) |refused|
             refused
-        else
-            try app.charge(arena, r, caller, try app.commitLocked(arena, body, key, trace, r, &rec, false));
+        else if (try app.othersPlan(arena, body, req)) blk: {
+            // As if there were no such plan: its answer is its caller's only.
+            var p = Problem.framework(410, "plan_expired", "Commit token expired or already used");
+            p.detail = "unknown commit token";
+            p.next = try replan(arena, r.name);
+            break :blk try problemResponse(arena, trace, p);
+        } else try app.charge(arena, r, caller, try app.commitLocked(arena, body, key, trace, r, &rec, false));
         rec.subject = req.subject;
         app.record(arena, trace, r.name, "commit", body, key, started, res, rec, null);
         return res;
@@ -2168,10 +2190,13 @@ pub const App = struct {
         // Issued tokens never reach a trace; big inputs (uploads) are kept as a hash.
         var res = res_in;
         var rec = rec_in;
-        const body = traceable(arena, body_in) catch body_in;
-        if (rec.input) |in| rec.input = traceable(arena, in) catch in;
+        var issued_to: []const u8 = "";
+        var ignored: []const u8 = "";
+        // A trace that would hold a credential is not kept at all.
+        res.body = app.redact(arena, res.body, &issued_to) catch |e| return log.warn("trace {s} not recorded: {s}", .{ trace, @errorName(e) });
+        const body = app.redact(arena, traceable(arena, body_in) catch body_in, &ignored) catch |e| return log.warn("trace {s} not recorded: {s}", .{ trace, @errorName(e) });
+        if (rec.input) |in| rec.input = app.redact(arena, traceable(arena, in) catch in, &ignored) catch |e| return log.warn("trace {s} not recorded: {s}", .{ trace, @errorName(e) });
         if (rec.issued.len > 0) {
-            res.body = redact(arena, res.body, rec.issued) catch res.body;
             const ext = arena.dupe(store_mod.ExternalCall, rec.externals) catch rec.externals;
             for (@constCast(ext)) |*e| if (std.mem.eql(u8, e.service, store_mod.credential_service)) {
                 e.response = "\"<credential>\"";
@@ -2192,7 +2217,10 @@ pub const App = struct {
         };
         const doc = contractTraceJson(arena, t) catch |e| return log.warn("trace {s} not recorded: {s}", .{ trace, @errorName(e) });
         const replay_doc = traceJson(arena, t) catch |e| return log.warn("trace {s} not recorded: {s}", .{ trace, @errorName(e) });
-        const owner = app.ownerOf(arena, op, rec_in.input orelse body_in, rec_in.subject) catch |e| return log.warn("trace {s} not stored: {s}", .{ trace, @errorName(e) });
+        var owner = app.ownerOf(arena, op, rec_in.input orelse body_in, rec_in.subject) catch |e| return log.warn("trace {s} not stored: {s}", .{ trace, @errorName(e) });
+        // An anonymous call that answered a credential (a registration): its input and key
+        // are all a retry needs to get the credential again, so the trace is its subject's.
+        if (owner.len == 0) owner = issued_to;
         app.store.saveTrace(trace, owner, doc, replay_doc) catch |e| log.warn("trace {s} not stored: {s}", .{ trace, @errorName(e) });
     }
 
@@ -2236,10 +2264,30 @@ pub const App = struct {
         return std.fmt.allocPrint(arena, "{{\"_elided\":{{\"bytes\":{d},\"sha256\":\"{s}\"}}}}", .{ body.len, try store_mod.hashHex(arena, body) });
     }
 
-    fn redact(arena: std.mem.Allocator, text: []const u8, tokens: []const []const u8) ![]const u8 {
-        var out = text;
-        for (tokens) |t| out = try std.mem.replaceOwned(u8, arena, out, t, "<credential>");
-        return out;
+    /// `text` with "<credential>" for every valid credential in it: just issued, answered
+    /// again to a retry, or sent as input. `subject` becomes the last one's subject.
+    fn redact(app: *const App, arena: std.mem.Allocator, text: []const u8, subject: *[]const u8) ![]const u8 {
+        const token_len = 64; // Tx.issueCredential: 32 bytes as lowercase hex
+        var out: std.ArrayList(u8) = .empty;
+        var kept: usize = 0;
+        var i: usize = 0;
+        while (i < text.len) {
+            const from = i;
+            while (i < text.len and switch (text[i]) {
+                '0'...'9', 'a'...'f' => true,
+                else => false,
+            }) i += 1;
+            if (i - from == token_len) if (try app.store.subjectOf(arena, text[from..i])) |s| {
+                subject.* = s;
+                try out.appendSlice(arena, text[kept..from]);
+                try out.appendSlice(arena, "<credential>");
+                kept = i;
+            };
+            if (i == from) i += 1;
+        }
+        if (kept == 0) return text;
+        try out.appendSlice(arena, text[kept..]);
+        return out.items;
     }
 
     fn randomHex(app: *const App, arena: std.mem.Allocator, comptime n: usize) ![]const u8 {
@@ -4469,11 +4517,22 @@ test "credentials: issued, required, injected as _caller, redacted in traces; no
     const token = env.get("data").?.object.get("token").?.string;
     try testing.expectEqual(@as(usize, 64), token.len);
 
-    // The trace shows no token.
-    const doc = app.handle(arena, .{ .method = .GET, .path = try std.fmt.allocPrint(arena, "/_agent/trace/{s}", .{env.get("trace").?.string}) }).body;
+    // The trace is ann's, and shows no token, nor does a retry's.
+    const trace_path = try std.fmt.allocPrint(arena, "/_agent/trace/{s}", .{env.get("trace").?.string});
+    try testing.expectEqual(@as(u16, 404), app.handle(arena, .{ .method = .GET, .path = trace_path }).status);
+    const anns: TestHeaders = .{ .pairs = &.{.{ "authorization", try std.fmt.allocPrint(arena, "Bearer {s}", .{token}) }} };
+    const again = app.handle(arena, .{ .method = .POST, .path = "/op/test.register", .body = "{\"name\":\"ann\"}", .idempotency_key = "r1" });
+    const again_env = (try std.json.parseFromSliceLeaky(std.json.Value, arena, again.body, .{})).object;
+    try testing.expectEqualStrings(token, again_env.get("data").?.object.get("token").?.string);
+    for ([_][]const u8{ "", "/replay" }) |end| {
+        const path = try std.fmt.allocPrint(arena, "/_agent/trace/{s}{s}", .{ again_env.get("trace").?.string, end });
+        try testing.expectEqual(@as(u16, 404), app.handle(arena, .{ .method = .GET, .path = path }).status);
+        try testing.expect(std.mem.indexOf(u8, app.handle(arena, .{ .method = .GET, .path = path, .headers = anns.headers() }).body, token) == null);
+    }
+    const doc = app.handle(arena, .{ .method = .GET, .path = trace_path, .headers = anns.headers() }).body;
     try testing.expect(std.mem.indexOf(u8, doc, token) == null);
     try testing.expect(std.mem.indexOf(u8, doc, "call credential.issue") != null);
-    const record = app.handle(arena, .{ .method = .GET, .path = try std.fmt.allocPrint(arena, "/_agent/trace/{s}/replay", .{env.get("trace").?.string}) }).body;
+    const record = app.handle(arena, .{ .method = .GET, .path = try std.fmt.allocPrint(arena, "/_agent/trace/{s}/replay", .{env.get("trace").?.string}), .headers = anns.headers() }).body;
     try testing.expect(std.mem.indexOf(u8, record, token) == null);
     try testing.expect(std.mem.indexOf(u8, record, "<credential>") != null);
 

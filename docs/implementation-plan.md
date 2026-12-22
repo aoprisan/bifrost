@@ -34,9 +34,9 @@ Use disposable databases and fake outside services. Stop real processes; do not 
 Run alongside step 2.
 
 - [x] Traces, jobs and approvals of a call made with a credential are readable by the same subject only; the rest stay readable by whoever has the id ([DECISIONS.md](DECISIONS.md), 2026-12-22).
-- [ ] Map which callers can invoke operations, inspect traces and jobs, subscribe to live topics and read embedded site files (`ServeOptions.site`). Cover REST, MCP, native operations and operator-only commands. Distinguish framework guarantees from application responsibilities.
-- [ ] Add tests with two identities and an anonymous caller for documented restrictions. Check rejected requests for unintended writes, outside calls and disclosure of credentials in responses or traces.
-- [ ] Exercise allowed and denied origins and request size limits on both transports. Review any proposed HTTP change against the pinned contract before implementation.
+- [x] Map which callers can invoke operations, inspect traces and jobs, use the live channel and read site files, and what is the app's to decide: [deployment.md](deployment.md), Who can use what.
+- [x] Test the documented restrictions with two identities and an anonymous caller, over `/op`, REST, MCP and the live channel, on both transports: `just access`, in CI. Refused requests write nothing and call nothing outside, and no answer or trace of theirs holds a credential.
+- [x] Exercise allowed and denied origins and request size limits on both transports (`just access`).
 
 **Exit when** every documented restriction has a passing test and deployment guidance explains which endpoints require operator controls.
 
