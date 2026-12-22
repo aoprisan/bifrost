@@ -19,7 +19,7 @@ Useful, and blocking nothing: a read-only `just doctor` recipe and a contributor
 Use disposable databases and fake outside services. Stop real processes; do not only simulate it in one.
 
 - [x] A job started by a commit finishes after a restart, whether it stopped after its outside call or after its writes. It used to end as 410 `plan_expired` ([DECISIONS.md](DECISIONS.md), 2026-12-22).
-- [ ] Limit how often a job is started. [`nextJob`](../src/host/store.zig) picks the oldest `running` job first, so a job that stops the process runs again at every start and the jobs behind it never run. Count attempts, mark the job `failed` past a limit, and test that the next job runs.
+- [x] Limit how often a job is started: after three runs during which the process died it fails with `job_abandoned` and the next job runs ([DECISIONS.md](DECISIONS.md), 2026-12-22).
 - [ ] Interrupt a process before and after a fake service acknowledges a request, for each path: a live call, a commit, a job, a job started by a commit, and an approval. Record the key the service saw and the effects after restart. Document where deduplication depends on the provider.
 - [ ] Decide what a power loss may cost. The store uses WAL with `synchronous = NORMAL`; killing a process does not exercise what that setting risks. Check SQLite's documentation, then keep the setting and document it, or offer `FULL` and include its cost in step 4.
 - [x] Bound the growth of the store. A retry key is honoured for `ServeOptions.retry_window_ns` (30 days), and jobs and approvals are kept as long; expired plans and budget windows go after a day ([DECISIONS.md](DECISIONS.md), 2026-12-22).

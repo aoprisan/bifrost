@@ -38,6 +38,7 @@ pub const Sim = struct {
 
     const vtable: Io.VTable = blk: {
         var v = Io.failing.vtable.*;
+        v.checkCancel = checkCancel;
         v.now = now;
         v.sleep = sleep;
         v.random = random;
@@ -63,6 +64,9 @@ pub const Sim = struct {
             .deadline => |d| s.now_ns = @max(s.now_ns, d.raw.nanoseconds),
         }
     }
+
+    /// Nothing runs beside the test, so nothing cancels it.
+    fn checkCancel(_: ?*anyopaque) Io.Cancelable!void {}
 
     fn random(userdata: ?*anyopaque, buffer: []u8) void {
         of(userdata).prng.random().bytes(buffer);

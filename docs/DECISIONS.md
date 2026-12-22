@@ -3,6 +3,20 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-22: Stopping with a job running, and jobs that kill the server.
+  - A server told to stop during a job's outside call never exited. `std.Io` delivers a
+    cancelation once, the call took it for a failure of the service, and the worker went on.
+    Now whoever takes it sets `Store.stopping`: the worker, event streams and `std_io`
+    connections end, waiting jobs stay queued, and the job that was cut short stays `running`
+    for the next server instead of failing.
+  - A live call cut short answers 503 `shutting_down`, retryable, without asking the handler,
+    which would have taken it for an answer from the service. It was 500 before.
+  - A job is given up after three runs during which the process died (`App.max_job_starts`,
+    column `jobs.starts`), with the framework error `job_abandoned`. It used to run at every
+    start and block the queue. Three, because systemd's default gives up after five starts.
+    A job whose writes were applied is never given up: only its answer is missing.
+  - Neither code is in the agent contract.
+
 - 2026-12-22: Operating a server (`docs/deployment.md`).
   - `ServeOptions.metrics` serves Prometheus text (`src/host/metrics.zig`). Off by default,
     with an optional token, because it tells who reads it which ops are used. Labels take

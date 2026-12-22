@@ -70,7 +70,7 @@ fn serveConnection(io: Io, gpa: std.mem.Allocator, app: *const host.App, s: net.
         var req = server.receiveHead() catch return;
         const keep_alive = req.head.keep_alive;
         handleOne(gpa, arena_state.allocator(), app, &req, s.socket.address) catch return;
-        if (!keep_alive) return;
+        if (!keep_alive or app.store.stopping.load(.acquire)) return;
     }
 }
 

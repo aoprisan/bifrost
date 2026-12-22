@@ -44,6 +44,7 @@ fn migrateStore(gpa: std.mem.Allocator, store: *Store, list: []const migrate.Mig
 /// channel's hub is made here when `live` is set and the app has none.
 pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const App, options: ServeOptions) !void {
     var a = app.*;
+    a.store.stopping.store(false, .release);
     if (a.site == null) a.site = options.site;
     if (a.cors == null) a.cors = options.cors;
     if (a.live == null) a.live = options.live;
@@ -103,6 +104,7 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const App, options: Serve
                 },
                 .stop => {
                     std.log.info("bifrost: shutting down", .{});
+                    a.store.stopping.store(true, .release);
                     if (a.hub) |h| h.closeAll(1001);
                     // Let the close frames go out before the connections are canceled.
                     io.sleep(.fromNanoseconds(2 * job_poll_ns), .awake) catch {};
@@ -649,6 +651,7 @@ pub fn runWorker(io: std.Io, gpa: std.mem.Allocator, app: *const App) std.Io.Can
     var next_prune = std.Io.Clock.awake.now(io).nanoseconds;
     while (true) {
         _ = app.runJobs(gpa) catch |err| log.err("running jobs failed: {s}", .{@errorName(err)});
+        if (app.store.stopping.load(.acquire)) return error.Canceled;
         if (app.store.index_work.load(.acquire)) app.buildIndexes(gpa) catch |err| log.err("building an index failed, its queries scan: {s}", .{@errorName(err)});
         const now = std.Io.Clock.awake.now(io).nanoseconds;
         if (now >= next_prune) {
@@ -1356,6 +1359,9 @@ pub const App = struct {
     pub fn runJobs(app: *const App, gpa: std.mem.Allocator) !usize {
         var n: usize = 0;
         while (true) {
+            // A queue must not hold up a shutdown: what is left runs after the restart.
+            app.io.checkCancel() catch app.store.stopping.store(true, .release);
+            if (app.store.stopping.load(.acquire)) return n;
             var state: std.heap.ArenaAllocator = .init(gpa);
             defer state.deinit();
             if (!try app.runNextJob(state.allocator())) return n;
@@ -1380,7 +1386,12 @@ pub const App = struct {
         const body = if (j.commit_token) |token| try std.json.Stringify.valueAlloc(arena, .{ .commit_token = token }, .{}) else j.input;
         const started = std.Io.Clock.real.now(app.io).nanoseconds;
         var rec: Recording = .{ .job_id = id };
-        const res: Response = if (app.find(j.op)) |r| blk: {
+        const res: Response = if (j.starts > max_job_starts and !try app.jobIsDone(arena, j)) blk: {
+            log.warn("job {s} ({s}) is given up: the server stopped during each of its {d} runs", .{ j.id, j.op, max_job_starts });
+            var p = Problem.framework(500, "job_abandoned", "The server stopped every time it ran this job");
+            p.detail = try std.fmt.allocPrint(arena, "it was started {d} times; its writes were not applied, but an outside service it calls may have acted", .{max_job_starts});
+            break :blk try problemResponse(arena, trace, p);
+        } else if (app.find(j.op)) |r| blk: {
             const out = if (j.commit_token != null)
                 app.commitLocked(arena, body, key, trace, r, &rec, true)
             else
@@ -1392,6 +1403,12 @@ pub const App = struct {
                 break :blk try problemResponse(arena, trace, p);
             };
         } else try problemResponse(arena, trace, Problem.framework(500, "internal", "The job's operation is no longer served"));
+        if (rec.interrupted) {
+            // Still `running`: the next server runs it again, with the same key outside.
+            j.starts -= 1;
+            try store_mod.saveJob(app.store, j);
+            return true;
+        }
         app.record(arena, trace, j.op, if (j.commit_token != null) "commit" else "live", body, key, started, res, rec, null);
         j.status = if (res.status == 200) "succeeded" else "failed";
         j.response = res.body;
@@ -1401,12 +1418,25 @@ pub const App = struct {
         return true;
     }
 
+    /// How often a job is started when the process dies during each run. Then it fails with
+    /// `job_abandoned`, or a job that kills the server would do so forever, and keep the
+    /// jobs behind it from running. Below systemd's default of five starts.
+    pub const max_job_starts = 3;
+
+    /// Whether an earlier run applied the job's writes and only the answer is missing.
+    fn jobIsDone(app: *const App, arena: std.mem.Allocator, j: store_mod.Job) !bool {
+        if (j.idem_key.len > 0) if (try app.store.recall(arena, j.op, j.idem_key) != null) return true;
+        const plan = (try app.store.loadPlan(arena, j.commit_token orelse return false)) orelse return false;
+        return plan.used and plan.externals.len == 0;
+    }
+
     /// Mark the next job to run as `running` under `trace`; its id, or null.
     fn claimJob(app: *const App, arena: std.mem.Allocator, trace: []const u8) !?[]const u8 {
         app.store.mutex.lockUncancelable(app.io);
         defer app.store.mutex.unlock(app.io);
         var j = (try store_mod.nextJob(app.store, arena)) orelse return null;
         j.status = "running";
+        j.starts +|= 1;
         j.trace = try arena.dupe(u8, trace);
         j.updated_ns = app.nowNs();
         try store_mod.saveJob(app.store, j);
@@ -1511,7 +1541,7 @@ pub const App = struct {
                 last.clearRetainingCapacity();
                 try last.appendSlice(gpa, doc);
             }
-            if (jobEnded(status)) return;
+            if (jobEnded(status) or app.store.stopping.load(.acquire)) return;
             try app.io.sleep(.fromNanoseconds(job_poll_ns), .awake);
         }
     }
@@ -1580,6 +1610,8 @@ pub const App = struct {
         externals: []const store_mod.ExternalCall = &.{},
         /// Set by the caller before a job's run: the job the handler's `Tx.progress`
         /// reports to. An input, kept when the rest is filled in.
+        /// The server stopped during an outside call; nothing was applied.
+        interrupted: bool = false,
         job_id: ?[]const u8 = null,
         /// Set by the caller: whose budget the call spends (`awaitBudget`).
         budget: ?[]const u8 = null,
@@ -1588,6 +1620,14 @@ pub const App = struct {
         /// Credentials the call issued: the trace holds "<credential>" in their place.
         issued: []const []const u8 = &.{},
     };
+
+    fn interrupted(arena: std.mem.Allocator, trace: []const u8, rec: *Recording) !Response {
+        rec.interrupted = true;
+        var p = Problem.framework(503, "shutting_down", "The server is shutting down");
+        p.detail = "an outside call was cut short and nothing was applied; send the call again with the same Idempotency-Key";
+        p.retryable = true;
+        return problemResponse(arena, trace, p);
+    }
 
     /// `run` with the lock held already and without the trace. `id_seed` overrides the seed for new
     /// ids (trace replay); otherwise it is the key, or random.
@@ -1657,16 +1697,22 @@ pub const App = struct {
                         defer app.store.mutex.lockUncancelable(app.io);
                         const ext = app.externals.?;
                         const from = std.Io.Clock.awake.now(app.io).nanoseconds;
-                        const got = ext.call(ext.ctx, out.request) catch null;
+                        const got = ext.call(ext.ctx, out.request) catch |err| failed: {
+                            tx.interrupted = app.store.interrupted(err);
+                            break :failed null;
+                        };
                         if (app.metrics) |m| m.outside(app.io, out.request.service, got != null, std.Io.Clock.awake.now(app.io).nanoseconds - from);
                         break :blk got;
                     };
+                    // Not the service's failure, so the handler does not get to decide on it.
+                    if (tx.interrupted) return interrupted(arena, trace, rec);
                     try tx.attempts.append(arena, .{ .service = out.request.service, .request = out.request.request, .money = out.money, .response = response });
                 },
             }
             known = tx.attempts.items;
         };
         defer if (!done) app.store.rollback();
+        if (tx.interrupted) return interrupted(arena, trace, rec);
         rec.* = .{ .id_seed = tx.id_seed, .now_ns = now, .reads = tx.observed.items, .executed = true, .externals = tx.calls.items, .job_id = inputs.job_id, .budget = inputs.budget, .issued = tx.issued.items };
         const data, const next_cursor = switch (outcome) {
             .err => |p| return problemResponse(arena, trace, p),
@@ -4324,6 +4370,8 @@ const outside_test = struct {
     const routes = [_]Route{
         .{ .name = "pay", .call = pay, .idempotency_key_required = true, .cost = 1 },
         .{ .name = "invite", .call = invite, .idempotency_key_required = true },
+        .{ .name = "pay_job", .call = pay, .idempotency_key_required = true, .job = true },
+        .{ .name = "read_job", .call = read, .job = true },
         .{ .name = "touch", .call = touch, .idempotency_key_required = true },
         .{ .name = "read", .call = read },
     };
@@ -4546,4 +4594,86 @@ test "metrics and health: counted by op, outside call and job; the token; a data
     try testing.expectEqual(@as(u16, 200), app.handle(arena, .{ .method = .GET, .path = App.health_path }).status);
     w.store.migrations = 7;
     try testing.expectEqual(@as(u16, 503), app.handle(arena, .{ .method = .GET, .path = App.health_path }).status);
+}
+
+test "shutdown: the worker stops during a job's outside call; the job and its queue run after the restart" {
+    var w = try outside_test.World.init();
+    defer w.deinit();
+    const arena = w.arena_state.allocator();
+    const app = w.app();
+    try testing.expectEqual(@as(u16, 202), w.send("/op/pay_job", "{\"id\":\"a\"}", "1"));
+    try testing.expectEqual(@as(u16, 202), w.send("/op/pay_job", "{\"id\":\"b\"}", "2"));
+
+    // More often than a job may be started: an orderly stop does not count.
+    for (0..App.max_job_starts + 1) |_| {
+        w.store.stopping.store(false, .release);
+        var worker = try testing.io.concurrent(runWorker, .{ testing.io, testing.allocator, &app });
+        try w.svc.entered.wait(testing.io);
+        try testing.expectError(error.Canceled, worker.cancel(testing.io));
+        const jobs = try store_mod.listJobs(&w.store, arena, false, 10);
+        try testing.expectEqual(@as(usize, 2), jobs.len);
+        for (jobs) |j| {
+            try testing.expect(!jobEnded(j.status));
+            try testing.expectEqual(@as(u32, 0), j.starts);
+        }
+    }
+    try testing.expectEqualStrings(outside_test.unpaid, try w.invoice("a"));
+
+    // An event stream of a waiting job ends too, instead of holding the server.
+    const Sink = struct {
+        pub fn send(_: @This(), _: []const u8) !void {}
+    };
+    try app.streamJob(testing.allocator, (try store_mod.listJobs(&w.store, arena, true, 1))[0].id, Sink{});
+
+    w.store.stopping.store(false, .release);
+    w.svc.answer = .{ .permits = 10 };
+    try testing.expectEqual(@as(usize, 2), try app.runJobs(testing.allocator));
+    for ([_][]const u8{ "a", "b" }) |id| try testing.expectEqualStrings(outside_test.paid, try w.invoice(id));
+}
+
+test "shutdown: a call cut short outside answers a retryable 503, applies nothing, and its retry runs" {
+    var w = try outside_test.World.init();
+    defer w.deinit();
+    var call = try w.start("pay", "{\"id\":\"a\"}", "1");
+    try w.svc.entered.wait(testing.io);
+    try testing.expectEqual(@as(u16, 503), call.cancel(testing.io));
+    try testing.expectEqualStrings(outside_test.unpaid, try w.invoice("a"));
+    w.store.stopping.store(false, .release);
+    w.svc.answer = .{ .permits = 10 };
+    try testing.expectEqual(@as(u16, 200), w.send("/op/pay", "{\"id\":\"a\"}", "1"));
+    try testing.expectEqualStrings(outside_test.paid, try w.invoice("a"));
+}
+
+test "jobs: one that never survives its runs is given up and the next one runs; one that was done is not" {
+    var w = try outside_test.World.init();
+    defer w.deinit();
+    const arena = w.arena_state.allocator();
+    const app = w.app();
+    w.svc.answer = .{ .permits = 10 };
+    try testing.expectEqual(@as(u16, 202), w.send("/op/pay_job", "{\"id\":\"a\"}", "1"));
+    try testing.expectEqual(@as(u16, 202), w.send("/op/read_job", "{\"id\":\"c\"}", ""));
+    var trace: [App.trace_len]u8 = undefined;
+    // The process dies during the run: the job stays `running`.
+    const id = for (0..App.max_job_starts) |_| {
+        const id = (try app.claimJob(arena, app.newTraceId(&trace))).?;
+        try testing.expectEqualStrings("pay_job", (try store_mod.loadJob(&w.store, arena, id)).?.op);
+    } else (try store_mod.nextJob(&w.store, arena)).?.id;
+    try testing.expectEqual(@as(usize, 2), try app.runJobs(testing.allocator));
+    try testing.expectEqual(@as(usize, 0), w.svc.calls.load(.monotonic));
+    var j = (try store_mod.loadJob(&w.store, arena, id)).?;
+    try testing.expectEqualStrings("failed", j.status);
+    try testing.expect(std.mem.indexOf(u8, j.response.?, "\"code\":\"job_abandoned\"") != null);
+    for (try store_mod.listJobs(&w.store, arena, false, 10)) |other| if (!std.mem.eql(u8, other.id, id))
+        try testing.expectEqualStrings("succeeded", other.status);
+
+    // It paid each time and died before the job was marked.
+    try testing.expectEqual(@as(u16, 202), w.send("/op/pay_job", "{\"id\":\"b\"}", "2"));
+    _ = try app.runJobs(testing.allocator);
+    j = (try store_mod.jobFor(&w.store, arena, "pay_job", "2")).?;
+    j.status = "running";
+    j.starts = App.max_job_starts;
+    try store_mod.saveJob(&w.store, j);
+    _ = try app.runJobs(testing.allocator);
+    try testing.expectEqualStrings("succeeded", (try store_mod.loadJob(&w.store, arena, j.id)).?.status);
+    try testing.expectEqual(@as(usize, 1), w.svc.calls.load(.monotonic));
 }
