@@ -9,6 +9,7 @@ const Item = struct {
     id: []const u8 = "",
     owner: []const u8,
     n: i64 = 0,
+    note: []const u8 = "",
 };
 
 const SlowRequest = struct { id: []const u8 };
@@ -59,6 +60,55 @@ fn get(ctx: *bf.Ctx, in: Get.Input) Get.Result {
     return .{ .n = ((try ctx.read(Item, in.id)) orelse return error.ItemNotFound).n };
 }
 
+const Fill = bf.op(.{
+    .name = "item.fill",
+    .doc = "Insert items i<from> and on, 20 per owner, about 100 bytes each.",
+    .effects = &.{.write},
+    .idempotency = .key_required,
+    .Input = struct { from: u32, count: u32 },
+    .Output = struct {},
+    .Errors = error{Taken},
+});
+fn fill(ctx: *bf.Ctx, in: Fill.Input) Fill.Result {
+    for (in.from..in.from + in.count) |i| {
+        const id = try std.fmt.allocPrint(ctx.arena, "i{d}", .{i});
+        const owner = try std.fmt.allocPrint(ctx.arena, "o{d}", .{i / 20});
+        ctx.insertAs(Item, id, .{ .owner = owner, .note = "forty bytes of text, more or less a line" }) catch |err| return switch (err) {
+            error.Conflict => error.Taken,
+            else => |e| e,
+        };
+    }
+    return .{};
+}
+
+const Page = bf.op(.{
+    .name = "item.page",
+    .doc = "An owner's items, 20 at most.",
+    .effects = &.{.read},
+    .Input = struct { owner: []const u8 },
+    .Output = struct { items: []const Item },
+    .Errors = error{},
+});
+fn page(ctx: *bf.Ctx, in: Page.Input) Page.Result {
+    return .{ .items = (try ctx.query(Item, .{ .where = .{ .owner = in.owner }, .limit = 20 })).items };
+}
+
+const Scan = bf.op(.{
+    .name = "item.scan_job",
+    .doc = "Read every item, as a job.",
+    .effects = &.{.read},
+    .job = true,
+    .Input = struct {},
+    .Output = struct { items: usize, n: i64 },
+    .Errors = error{},
+});
+fn scan(ctx: *bf.Ctx, _: Scan.Input) Scan.Result {
+    const all = try ctx.list(Item, 10_000_000);
+    var n: i64 = 0;
+    for (all) |i| n += i.n;
+    return .{ .items = all.len, .n = n };
+}
+
 fn Ship(comptime name: []const u8, comptime job: bool, comptime gated: bool) type {
     return struct {
         const Op = bf.op(.{
@@ -89,7 +139,7 @@ pub fn main(init: std.process.Init) !void {
     if (init.environ_map.get("BENCH_OUTSIDE_MS")) |v| outside_ms = try std.fmt.parseInt(u32, v, 10);
     outside_down = init.environ_map.get("BENCH_OUTSIDE_DOWN") != null;
     const quiet = init.environ_map.get("BENCH_TRACE_WRITES") != null;
-    return bf.run(init, .{ .{ Add, add }, .{ Get, get }, .{ ShipNow.Op, ShipNow.handle }, .{ ShipJob.Op, ShipJob.handle }, .{ ShipGated.Op, ShipGated.handle } }, .{
+    return bf.run(init, .{ .{ Add, add }, .{ Get, get }, .{ Fill, fill }, .{ Page, page }, .{ Scan, scan }, .{ ShipNow.Op, ShipNow.handle }, .{ ShipJob.Op, ShipJob.handle }, .{ ShipGated.Op, ShipGated.handle } }, .{
         .port = 8099,
         .db_path = "bench.sqlite",
         .externals = bf.externals(.{.{ Slow, slow }}),

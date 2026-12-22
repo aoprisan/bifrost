@@ -408,8 +408,11 @@ pub const Store = struct {
     pub fn saveTrace(s: *Store, id: []const u8, owner: []const u8, body: []const u8, replay: []const u8) Error!void {
         s.sync(false);
         defer s.sync(true);
+        s.db.exec("BEGIN IMMEDIATE") catch return error.StoreFailed;
+        errdefer s.rollback();
         s.db.run("INSERT OR REPLACE INTO traces (id, owner, body, replay) VALUES (?, ?, ?, ?)", .{ id, owner, body, replay }) catch return error.StoreFailed;
         s.db.run("DELETE FROM traces WHERE seq <= (SELECT max(seq) FROM traces) - ?", .{@as(i64, trace_retention)}) catch return error.StoreFailed;
+        try s.commit();
     }
 
     /// `owner`: the subject whose call it was; "" when the op takes no credential.
