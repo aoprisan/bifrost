@@ -24,8 +24,8 @@ Use disposable databases and fake outside services. Stop real processes; do not 
 - [x] Decide what a power loss may cost: nothing that was answered. `synchronous = FULL` for calls, `ServeOptions.durable_writes` to turn it off, cost in [bench.md](bench.md).
 - [x] Bound the growth of the store. A retry key is honoured for `ServeOptions.retry_window_ns` (30 days), and jobs and approvals are kept as long; expired plans and budget windows go after a day ([DECISIONS.md](DECISIONS.md), 2026-12-22).
 - [x] Test an approval from the CLI while the server is writing. It stopped the server's writes, which failed after 5 s; now the server runs the call ([DECISIONS.md](DECISIONS.md), 2026-12-22). `<app> call` still holds the database during an outside call.
-- [ ] Create fixtures with v0.8.1 and v0.9.0 holding durable records, retry keys, plans, approvals and jobs. Reopen them with the candidate build and verify repeated startup preserves state.
-- [ ] Rehearse a stopped-server backup, restore and rollback. Verify record versions, replayed responses, pending work and the expected loss of memory-only records.
+- [x] Create fixtures with v0.8.1 and v0.9.0 holding durable records, retry keys, plans, approvals and jobs, and reopen them with this version: `just upgrade`, in CI on both transports (`tests/fixtures`).
+- [x] Rehearse a stopped-server backup, restore and rollback: in `just upgrade`, with record versions, replayed answers, pending work and records in memory. Going back to the old binary without a restore was tried by hand ([deployment.md](deployment.md), Upgrade).
 
 **Exit when** automated restart tests pass for every path above and a contributor can recover the fixtures using the written procedure. A completed effect reported as failed is a bug to fix, not an outcome to document.
 

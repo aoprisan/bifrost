@@ -71,6 +71,7 @@ sim/norn            separate package: a bifrost server and clients in a norn wor
 | `just rest` | `tests/rest.hurl` (the example's REST routes) on a fresh server (`just rest std_io`). |
 | `just test-norn` | `sim/norn`: a bifrost server and its clients under norn, through partitions and swarm faults. |
 | `just crash` | `tests/crash.py`: kills a server around its outside calls, once per way a call can run (`just crash std_io`). |
+| `just upgrade` | `tests/upgrade.py`: databases written by released versions, and a backup and restore (`just upgrade std_io`). |
 | `just bench` | `bench/`: latency of reads and writes at a fixed rate, with and without slow outside calls (`docs/bench.md`). |
 
 Run `just check && just test` after every change. Never declare a milestone done with
@@ -253,7 +254,8 @@ Design and the spike that motivated it: `docs/feeds.md`.
 
 ## Definition of done
 
-`just check`, `just test` and `just conformance` pass; new public API has a doc comment
+`just check`, `just test` and `just conformance` pass; before a release, record its database for
+`just upgrade` (`docs/deployment.md`, Upgrade); new public API has a doc comment
 written for an agent reader; `docs/DECISIONS.md` notes any deviation from the contract.
 
 - [x] **Embedded sites (v0.9.0).** Optional `ServeOptions.site` serves public files

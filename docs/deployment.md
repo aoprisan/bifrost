@@ -191,7 +191,15 @@ takes one.
 3. Compare the contract with the last release: `bifrost contract diff`.
 4. Replace the binary and restart. There is a short gap: two versions must not run on one
    database.
-5. To go back after a migration, restore the backup.
+5. To go back after a migration, restore the backup. Without one the old binary can take the
+   database back: v0.8.1 and v0.9.0 both did, and answered retries of calls the new version
+   had made. Go back with no call waiting to be run (`app approvals`, `app jobs` show none):
+   an old version does not know every state a newer one writes.
+
+`just upgrade` opens databases written by v0.8.1 and v0.9.0 (`tests/fixtures`): records, retries,
+plans, approvals, jobs and traces are as the old version left them, and a job it left
+unfinished ends. Older versions were not tried. To add a release, build its invoicing example
+and record: `python3 tests/upgrade.py record OLD/zig-out/bin/invoicing v0.10.0`.
 
 ## Capacity and retention
 

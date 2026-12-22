@@ -67,3 +67,5 @@ jobs:
       - run: just conformance std_io
       - run: just crash
       - run: just crash std_io
+      - run: just upgrade
+      - run: just upgrade std_io

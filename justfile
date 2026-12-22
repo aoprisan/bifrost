@@ -130,6 +130,12 @@ crash transport="httpz" port="8098":
     zig build crash --prefix zig-out/crash
     python3 tests/crash.py zig-out/crash/bin/crash {{transport}} {{port}}
 
+# Open databases that released versions wrote, finish what was under way in them, and
+# rehearse a backup and restore (tests/upgrade.py). Ports 8080 and 8090.
+upgrade transport="httpz":
+    zig build
+    python3 tests/upgrade.py check zig-out/bin {{transport}}
+
 # Latency at a fixed request rate, with and without slow outside calls (docs/bench.md)
 bench transport="httpz" seconds="5":
     zig build bench -Doptimize=ReleaseSafe --prefix zig-out/bench
