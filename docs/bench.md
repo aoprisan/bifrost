@@ -92,6 +92,90 @@ disk once, a read never. This virtual disk syncs in 0.1 ms; the slow one is simu
 At this rate the setting makes no difference that rises above the noise. It does limit
 writes per second: they run one at a time, so at most about 200 on a disk that takes 5 ms.
 
-Not measured yet: the highest rate the server sustains, larger databases, lock wait and hold
-times. Many outside calls at once: see
-`docs/DECISIONS.md`, 2026-12-22, operating a server.
+## 2026-12-22: the target workload and the limits
+
+`just bench-matrix`: 100,000 records, 0.5 s of warm-up, then three runs of 2 s per row (median;
+the highest maximum; the sum of errors). Client and server share the machine above, so the
+highest rates are lower bounds. "Lock busy" is the share of time some call held the store
+lock, "Server CPU" is of one processor. "p99 during a job" counts only requests due while the
+job ran, and gives how long it took from request to answer.
+
+**Against the target**
+
+- No job, or one that waits for a service: **met**. p99 is at most 7 ms and the maximum 28 ms.
+- While a job reads the whole table: **p99 narrowly missed**, 102 to 118 ms against 100 ms; the
+  maximum is within its target. It was about twice that, because the call's trace, with every
+  record it read, was written out under the lock. That now happens after the call lets go of it:
+
+| Transport | Connections | p99 before | after | Maximum before | after |
+| --- | --- | --- | --- | --- | --- |
+| httpz | 1 | 212.8 | 103.2 | 215.4 | 116.6 |
+| httpz | 8 | 221.0 | 111.6 | 233.8 | 117.1 |
+| httpz | 32 | 206.7 | 102.8 | 237.1 | 128.9 |
+| std_io | 1 | 181.4 | 112.1 | 209.1 | 127.1 |
+| std_io | 8 | 193.5 | 104.5 | 218.4 | 111.2 |
+| std_io | 32 | 195.7 | 112.2 | 221.9 | 121.4 |
+
+What is left is the read itself, about 1 µs per record, during which nobody else is served.
+
+**The limit is the store lock**, busy 80 to 90% of the time at full load. Requests per second
+with 32 connections, by `ServeOptions.trace`:
+
+| Requests | `.all`, httpz | `.all`, std_io | `.writes`, httpz | `.writes`, std_io |
+| --- | --- | --- | --- | --- |
+| one record | 5420 | 5510 | 11280 | 24080 |
+| reads | 4206 | 4950 | 10686 | 16720 |
+| reads, 10% writes | 3561 | 4359 | 9214 | 9279 |
+| writes | 2046 | 2150 | 2271 | 2316 |
+
+Runs of the versions before and after the change, by turns, with 20,000 records: reads and the
+mix gained 13% (medians of four), writes kept their rate, and their p99 at full load rose from
+25 to 34 ms, because a call now takes the lock twice.
+
+**Rare stalls.** In runs made only of table-reading jobs on a new copy of the database, about
+one in four had a p99 of 200 to 400 ms, before and after the change, and none of five with
+`.trace = .writes`. The trace of such a job is about 19 MB, and saving it needs the lock. The
+three-run table does not show them.
+
+httpz, after the change:
+
+| Traces | Workload | Connections | Due/s | Done/s | p50 ms | p95 | p99 | max | Errors | Lock wait ms | Lock hold ms | Lock busy | Server CPU | p99 during a job, its ms |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| all | reads | 1 | 100 | 100 | 1.8 | 2.7 | 3.0 | 26.0 | 0 | 0.00 | 0.10 | 2% | 4% |  |
+| all | reads, 10% writes | 1 | 100 | 100 | 1.8 | 3.1 | 4.0 | 5.1 | 0 | 0.00 | 0.13 | 3% | 5% |  |
+| all | the same, a job waits for a service | 1 | 100 | 100 | 1.7 | 2.7 | 3.6 | 5.0 | 0 | 0.00 | 0.10 | 2% | 4% |  |
+| all | the same, a job reads the table | 1 | 100 | 100 | 2.1 | 67.4 | 93.6 | 116.6 | 0 | 2.01 | 1.17 | 24% | 29% | 103.2, job 218 |
+| all | reads | 8 | 500 | 500 | 1.2 | 1.8 | 4.4 | 8.8 | 0 | 0.03 | 0.10 | 10% | 16% |  |
+| all | reads, 10% writes | 8 | 500 | 500 | 1.3 | 2.1 | 4.0 | 28.0 | 0 | 0.02 | 0.13 | 13% | 18% |  |
+| all | the same, a job waits for a service | 8 | 500 | 500 | 1.2 | 1.9 | 6.0 | 18.2 | 0 | 0.05 | 0.11 | 11% | 18% |  |
+| all | the same, a job reads the table | 8 | 500 | 500 | 1.4 | 83.5 | 106.7 | 117.1 | 0 | 4.08 | 0.36 | 36% | 48% | 111.6, job 254 |
+| all | reads | 32 | 500 | 500 | 1.2 | 1.7 | 4.9 | 8.4 | 0 | 0.04 | 0.10 | 10% | 15% |  |
+| all | reads, 10% writes | 32 | 500 | 500 | 1.2 | 1.9 | 6.3 | 11.0 | 0 | 0.06 | 0.12 | 12% | 16% |  |
+| all | the same, a job waits for a service | 32 | 500 | 500 | 1.2 | 2.3 | 6.5 | 13.7 | 0 | 0.08 | 0.12 | 12% | 17% |  |
+| all | the same, a job reads the table | 32 | 500 | 500 | 1.4 | 67.7 | 91.2 | 128.9 | 0 | 9.27 | 0.33 | 33% | 43% | 102.8, job 239 |
+| all | retries of writes | 32 | 500 | 500 | 1.2 | 1.8 | 5.0 | 11.3 | 0 | 0.05 | 0.09 | 9% | 13% |  |
+| all | polls of a finished job | 32 | 500 | 500 | 1.0 | 1.5 | 2.1 | 5.6 | 0 | 0.00 | 0.00 | 0% | 7% |  |
+| all | one record | 32 | full | 5420 | 5.0 | 13.1 | 17.7 | 29.9 | 0 | 2.61 | 0.07 | 80% | 118% |  |
+| all | reads | 32 | full | 4206 | 6.6 | 16.4 | 21.7 | 44.9 | 0 | 3.54 | 0.10 | 82% | 125% |  |
+| all | reads, 10% writes | 32 | full | 3561 | 8.4 | 17.8 | 23.5 | 42.7 | 0 | 4.31 | 0.12 | 83% | 117% |  |
+| all | writes | 32 | full | 2046 | 14.0 | 32.4 | 41.8 | 90.0 | 0 | 8.74 | 0.22 | 89% | 86% |  |
+| writes | reads | 1 | 100 | 100 | 1.6 | 2.5 | 2.8 | 3.9 | 0 | 0.00 | 0.10 | 1% | 3% |  |
+| writes | reads, 10% writes | 1 | 100 | 100 | 1.7 | 2.8 | 3.6 | 5.4 | 0 | 0.00 | 0.17 | 2% | 3% |  |
+| writes | the same, a job waits for a service | 1 | 100 | 100 | 1.7 | 2.6 | 3.9 | 20.1 | 0 | 0.01 | 0.12 | 1% | 4% |  |
+| writes | the same, a job reads the table | 1 | 100 | 100 | 1.8 | 80.4 | 102.2 | 113.5 | 0 | 1.59 | 1.57 | 18% | 20% | 109.6, job 138 |
+| writes | reads | 8 | 500 | 500 | 1.0 | 1.6 | 2.0 | 4.1 | 0 | 0.00 | 0.09 | 4% | 9% |  |
+| writes | reads, 10% writes | 8 | 500 | 500 | 1.1 | 2.0 | 3.0 | 14.9 | 0 | 0.03 | 0.15 | 8% | 11% |  |
+| writes | the same, a job waits for a service | 8 | 500 | 500 | 1.0 | 1.5 | 1.7 | 3.8 | 0 | 0.00 | 0.08 | 5% | 10% |  |
+| writes | the same, a job reads the table | 8 | 500 | 500 | 1.1 | 74.0 | 105.3 | 120.8 | 0 | 2.52 | 0.37 | 21% | 26% | 110.9, job 138 |
+| writes | reads | 32 | 500 | 500 | 1.0 | 1.5 | 1.8 | 8.2 | 0 | 0.00 | 0.08 | 4% | 8% |  |
+| writes | reads, 10% writes | 32 | 500 | 500 | 1.0 | 1.4 | 2.2 | 4.7 | 0 | 0.00 | 0.08 | 4% | 9% |  |
+| writes | the same, a job waits for a service | 32 | 500 | 500 | 1.0 | 1.5 | 2.7 | 14.6 | 0 | 0.00 | 0.09 | 5% | 10% |  |
+| writes | the same, a job reads the table | 32 | 500 | 500 | 1.1 | 75.0 | 109.7 | 127.7 | 0 | 8.55 | 0.43 | 24% | 30% | 117.6, job 126 |
+| writes | retries of writes | 32 | 500 | 500 | 1.0 | 1.6 | 3.1 | 7.7 | 0 | 0.01 | 0.06 | 6% | 11% |  |
+| writes | polls of a finished job | 32 | 500 | 500 | 0.9 | 1.4 | 1.6 | 4.4 | 0 | 0.00 | 0.00 | 0% | 6% |  |
+| writes | one record | 32 | full | 11280 | 2.8 | 5.7 | 7.9 | 16.5 | 0 | 1.33 | 0.05 | 63% | 247% |  |
+| writes | reads | 32 | full | 10686 | 2.9 | 6.6 | 9.6 | 24.6 | 0 | 2.17 | 0.06 | 71% | 215% |  |
+| writes | reads, 10% writes | 32 | full | 9214 | 3.0 | 8.4 | 12.2 | 28.8 | 0 | 2.84 | 0.08 | 81% | 134% |  |
+| writes | writes | 32 | full | 2271 | 13.1 | 26.0 | 35.7 | 69.7 | 0 | 7.45 | 0.19 | 88% | 89% |  |
+
+Many outside calls at once: see `docs/DECISIONS.md`, 2026-12-22, operating a server.
