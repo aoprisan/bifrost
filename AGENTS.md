@@ -73,6 +73,7 @@ sim/norn            separate package: a bifrost server and clients in a norn wor
 | `just crash` | `tests/crash.py`: kills a server around its outside calls, once per way a call can run (`just crash std_io`). |
 | `just access` | `tests/access.py`: who can call, read and subscribe to what, on both transports (`docs/deployment.md`). |
 | `just upgrade` | `tests/upgrade.py`: databases written by released versions, and a backup and restore (`just upgrade std_io`). |
+| `python3 tests/smoke.py BIN TRANSPORT` | A few calls, a kill and a restart; CI runs it on Windows. |
 | `just walkthrough` | `tests/walkthrough.py`: the README's "Getting started" in a fresh app, its contract snapshot and its generated guide. |
 | `just doctor` | Installed tools against the versions CI uses. |
 | `just bench` | `bench/`: latency of reads and writes at a fixed rate, with and without slow outside calls (`docs/bench.md`). |
@@ -255,6 +256,11 @@ Design and the spike that motivated it: `docs/feeds.md`.
       `docs/deployment.md`. Checked 2026-12-22 by host tests and, on both transports, by
       stopping a server during an outside call, killing it during a job, backing it up under
       writes, restoring, and running a static build in an empty root.
+
+- [x] **v0.10.0.** The work above since 0.9.0, listed in `CHANGELOG.md`; `just walkthrough`,
+      `just doctor`, `docs/compatibility.md`, and a database of this version for
+      `just upgrade`. Reads beside other calls, records in doubt after a crash, Windows.
+      Version 0.10.0 (checked 2026-12-22).
 
 ## Definition of done
 

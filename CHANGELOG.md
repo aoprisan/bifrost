@@ -3,7 +3,7 @@
 Why things are as they are: [docs/DECISIONS.md](docs/DECISIONS.md). What stays the same between
 versions: [docs/compatibility.md](docs/compatibility.md).
 
-## Unreleased (since 0.9.0)
+## 0.10.0 (2026-12-22)
 
 **Look at these before upgrading**
 

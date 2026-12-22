@@ -1,0 +1,379 @@
+{
+ "database": "app.sqlite",
+ "recorded_ns": 1797974477267584135,
+ "calls": [
+  {
+   "path": "customer.create",
+   "body": {
+    "name": "Acme SRL",
+    "currency": "EUR",
+    "vat_code": "RO1"
+   },
+   "key": "c1",
+   "status": 200,
+   "answer": {
+    "ok": true,
+    "data": {
+     "customer_id": "cus_61fa58dfe772d908"
+    },
+    "trace": "tr_baea2ecfbabc5022",
+    "truncated": false
+   }
+  },
+  {
+   "path": "customer.create",
+   "body": {
+    "name": "Bëta",
+    "currency": "RON"
+   },
+   "key": "c2",
+   "status": 200,
+   "answer": {
+    "ok": true,
+    "data": {
+     "customer_id": "cus_6daf2f3f8eb12b09"
+    },
+    "trace": "tr_e6ff520578c01a75",
+    "truncated": false
+   }
+  },
+  {
+   "path": "invoice.create",
+   "body": {
+    "customer_id": "cus_61fa58dfe772d908",
+    "lines": [
+     {
+      "description": "Work 1",
+      "amount_cents": 100
+     }
+    ]
+   },
+   "key": "i1",
+   "status": 200,
+   "answer": {
+    "ok": true,
+    "data": {
+     "invoice_id": "inv_e53a086e3951bd42",
+     "total_cents": 100
+    },
+    "trace": "tr_eb9cdc2712465cf6",
+    "truncated": false
+   }
+  },
+  {
+   "path": "invoice.create",
+   "body": {
+    "customer_id": "cus_61fa58dfe772d908",
+    "lines": [
+     {
+      "description": "Work 2",
+      "amount_cents": 200
+     }
+    ]
+   },
+   "key": "i2",
+   "status": 200,
+   "answer": {
+    "ok": true,
+    "data": {
+     "invoice_id": "inv_8e6c533cff1194ad",
+     "total_cents": 200
+    },
+    "trace": "tr_5f5816112186dc1c",
+    "truncated": false
+   }
+  },
+  {
+   "path": "invoice.create",
+   "body": {
+    "customer_id": "cus_61fa58dfe772d908",
+    "lines": [
+     {
+      "description": "Work 3",
+      "amount_cents": 300
+     }
+    ]
+   },
+   "key": "i3",
+   "status": 200,
+   "answer": {
+    "ok": true,
+    "data": {
+     "invoice_id": "inv_c441331f21625806",
+     "total_cents": 300
+    },
+    "trace": "tr_eab71472a67a30fd",
+    "truncated": false
+   }
+  },
+  {
+   "path": "invoice.issue",
+   "body": {
+    "invoice_id": "inv_e53a086e3951bd42"
+   },
+   "key": "issue1",
+   "status": 200,
+   "answer": {
+    "ok": true,
+    "data": {
+     "invoice_id": "inv_e53a086e3951bd42",
+     "status": "issued",
+     "number": "INV-e53a086e3951bd42"
+    },
+    "trace": "tr_80aa08ad65b64cbf",
+    "truncated": false
+   }
+  },
+  {
+   "path": "invoice.send",
+   "body": {
+    "invoice_id": "inv_e53a086e3951bd42",
+    "to": "a@example.com"
+   },
+   "key": "send1",
+   "status": 200,
+   "answer": {
+    "ok": true,
+    "data": {
+     "invoice_id": "inv_e53a086e3951bd42",
+     "message_id": "msg_53e380c6b355b23b"
+    },
+    "trace": "tr_7b88526f1a744fb8",
+    "truncated": false
+   }
+  }
+ ],
+ "reads": {
+  "[\"invoice.get\", {\"invoice_id\": \"inv_e53a086e3951bd42\"}]": {
+   "invoice_id": "inv_e53a086e3951bd42",
+   "customer_id": "cus_61fa58dfe772d908",
+   "currency": "EUR",
+   "total_cents": 100,
+   "status": "issued",
+   "lines": [
+    {
+     "description": {
+      "untrusted": "Work 1"
+     },
+     "amount_cents": 100
+    }
+   ]
+  },
+  "[\"invoice.get\", {\"invoice_id\": \"inv_8e6c533cff1194ad\"}]": {
+   "invoice_id": "inv_8e6c533cff1194ad",
+   "customer_id": "cus_61fa58dfe772d908",
+   "currency": "EUR",
+   "total_cents": 200,
+   "status": "draft",
+   "lines": [
+    {
+     "description": {
+      "untrusted": "Work 2"
+     },
+     "amount_cents": 200
+    }
+   ]
+  },
+  "[\"invoice.get\", {\"invoice_id\": \"inv_c441331f21625806\"}]": {
+   "invoice_id": "inv_c441331f21625806",
+   "customer_id": "cus_61fa58dfe772d908",
+   "currency": "EUR",
+   "total_cents": 300,
+   "status": "draft",
+   "lines": [
+    {
+     "description": {
+      "untrusted": "Work 3"
+     },
+     "amount_cents": 300
+    }
+   ]
+  },
+  "[\"invoice.list\", {}]": {
+   "items": [
+    {
+     "invoice_id": "inv_6694d623feddbd44",
+     "customer_id": "cus_61fa58dfe772d908",
+     "total_cents": 400,
+     "status": "draft"
+    },
+    {
+     "invoice_id": "inv_8e6c533cff1194ad",
+     "customer_id": "cus_61fa58dfe772d908",
+     "total_cents": 200,
+     "status": "draft"
+    },
+    {
+     "invoice_id": "inv_c441331f21625806",
+     "customer_id": "cus_61fa58dfe772d908",
+     "total_cents": 300,
+     "status": "draft"
+    },
+    {
+     "invoice_id": "inv_e53a086e3951bd42",
+     "customer_id": "cus_61fa58dfe772d908",
+     "total_cents": 100,
+     "status": "issued"
+    }
+   ]
+  },
+  "[\"customer.search\", {\"query\": \"Acme\"}]": {
+   "items": [
+    {
+     "customer_id": "cus_61fa58dfe772d908",
+     "name": {
+      "untrusted": "Acme SRL"
+     },
+     "currency": "EUR"
+    }
+   ]
+  }
+ },
+ "documents": {
+  "/_agent/jobs/job_14b0af3895067deade102ebd": {
+   "id": "job_14b0af3895067deade102ebd",
+   "op": "invoice.totals",
+   "status": "succeeded",
+   "created_at": "2026-12-22T21:21:17Z",
+   "updated_at": "2026-12-22T21:21:17Z",
+   "trace": "tr_c19ea0e67dda090a",
+   "response": {
+    "ok": true,
+    "data": {
+     "customer_id": "cus_61fa58dfe772d908",
+     "invoices": 4,
+     "total_cents": 1000
+    },
+    "trace": "tr_c19ea0e67dda090a",
+    "truncated": false
+   }
+  },
+  "/_agent/approvals/ap_6f43f7ab78c13f68374b57f3": {
+   "id": "ap_6f43f7ab78c13f68374b57f3",
+   "op": "invoice.issue",
+   "status": "approved",
+   "input": {
+    "invoice_id": "inv_e53a086e3951bd42"
+   },
+   "effects": [
+    {
+     "kind": "irreversible",
+     "target": "invoice",
+     "summary": "invoice.issue is irreversible: update invoice inv_e53a086e3951bd42"
+    },
+    {
+     "kind": "update",
+     "target": "invoice",
+     "summary": "update invoice inv_e53a086e3951bd42"
+    }
+   ],
+   "requested_at": "2026-12-22T21:21:17Z",
+   "expires_at": "2026-12-23T21:21:17Z",
+   "decided_at": "2026-12-22T21:21:17Z",
+   "reason": {
+    "untrusted": "for the fixture"
+   },
+   "trace": "tr_a41f9528b1468b51",
+   "response": {
+    "ok": true,
+    "data": {
+     "invoice_id": "inv_e53a086e3951bd42",
+     "status": "issued",
+     "number": "INV-e53a086e3951bd42"
+    },
+    "trace": "tr_46f6171ac5fe40d6",
+    "truncated": false
+   }
+  },
+  "/_agent/approvals/ap_6d5bdcc098f44ee4e5696189": {
+   "id": "ap_6d5bdcc098f44ee4e5696189",
+   "op": "invoice.delete",
+   "status": "rejected",
+   "input": {
+    "invoice_id": "inv_8e6c533cff1194ad"
+   },
+   "effects": [
+    {
+     "kind": "irreversible",
+     "target": "invoice",
+     "summary": "invoice.delete is irreversible: delete invoice inv_8e6c533cff1194ad"
+    },
+    {
+     "kind": "delete",
+     "target": "invoice",
+     "summary": "delete invoice inv_8e6c533cff1194ad"
+    }
+   ],
+   "requested_at": "2026-12-22T21:21:17Z",
+   "expires_at": "2026-12-23T21:21:17Z",
+   "decided_at": "2026-12-22T21:21:17Z",
+   "reason": {
+    "untrusted": "for the fixture"
+   },
+   "trace": "tr_4e0465f9e6334239"
+  },
+  "/_agent/approvals/ap_5f38a1a9a09e4e4f64ac5e0c": {
+   "id": "ap_5f38a1a9a09e4e4f64ac5e0c",
+   "op": "invoice.issue",
+   "status": "pending",
+   "input": {
+    "invoice_id": "inv_c441331f21625806"
+   },
+   "effects": [
+    {
+     "kind": "irreversible",
+     "target": "invoice",
+     "summary": "invoice.issue is irreversible: update invoice inv_c441331f21625806"
+    },
+    {
+     "kind": "update",
+     "target": "invoice",
+     "summary": "update invoice inv_c441331f21625806"
+    }
+   ],
+   "requested_at": "2026-12-22T21:21:17Z",
+   "expires_at": "2026-12-23T21:21:17Z",
+   "trace": "tr_1b2f46e8013d3faf"
+  }
+ },
+ "approvals": {
+  "approved": "/_agent/approvals/ap_6f43f7ab78c13f68374b57f3",
+  "rejected": "/_agent/approvals/ap_6d5bdcc098f44ee4e5696189",
+  "pending": "/_agent/approvals/ap_5f38a1a9a09e4e4f64ac5e0c"
+ },
+ "used_plan": {
+  "key": "p4",
+  "token": "ct_c8b0c947065fa61b9d740f503fdde1b5",
+  "id": "inv_6694d623feddbd44",
+  "body": {
+   "customer_id": "cus_61fa58dfe772d908",
+   "lines": [
+    {
+     "description": "Work 4",
+     "amount_cents": 400
+    }
+   ]
+  }
+ },
+ "waiting_plan": {
+  "key": "p5",
+  "token": "ct_ae01747657c69e7f7f55b29ea0bed2c3",
+  "id": "inv_6b7e9330b717a17d",
+  "body": {
+   "customer_id": "cus_61fa58dfe772d908",
+   "lines": [
+    {
+     "description": "Work 5",
+     "amount_cents": 500
+    }
+   ]
+  }
+ },
+ "job_done": "/_agent/jobs/job_14b0af3895067deade102ebd",
+ "job_left": "/_agent/jobs/job_929afc06ad3711f414160691",
+ "invoices": [
+  "inv_e53a086e3951bd42",
+  "inv_8e6c533cff1194ad",
+  "inv_c441331f21625806"
+ ]
+}
