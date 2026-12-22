@@ -54,6 +54,25 @@ After, with the lock released and claims held instead:
 | std_io | reads, 10% writes, outside calls | 32 | 200 | 200 | 1.1 | 1.6 | 2.5 | 8.4 | 0 |
 | std_io | reads during a job | 32 | 200 | 200 | 1.1 | 1.7 | 1.8 | 7.9 | 0 |
 
+## 2026-12-22: waiting for the disk
+
+`ServeOptions.durable_writes` on (the default) and off (`BENCH_NOT_DURABLE=1`), runs of 4 s on
+the same machine, httpz, 32 connections, 400/s, reads with 10% writes. A write waits for the
+disk once, a read never. This virtual disk syncs in 0.1 ms; the slow one is simulated with
+`strace`, which adds 5 ms to each sync and some noise.
+
+| Disk | Durable | p50 ms | p95 | p99 | max |
+| --- | --- | --- | --- | --- | --- |
+| 0.1 ms, first run | on | 1.1 | 1.7 | 2.2 | 5.1 |
+| 0.1 ms, first run | off | 1.1 | 1.7 | 3.0 | 6.4 |
+| 0.1 ms, second run | on | 1.1 | 1.8 | 2.5 | 3.7 |
+| 0.1 ms, second run | off | 1.1 | 1.6 | 2.0 | 7.8 |
+| 5 ms | on | 1.4 | 8.6 | 16.0 | 25.1 |
+| 5 ms | off | 2.6 | 13.1 | 23.1 | 35.9 |
+
+At this rate the setting makes no difference that rises above the noise. It does limit
+writes per second: they run one at a time, so at most about 200 on a disk that takes 5 ms.
+
 Not measured yet: the highest rate the server sustains, larger databases, lock wait and hold
 times. Many outside calls at once: see
 `docs/DECISIONS.md`, 2026-12-22, operating a server.

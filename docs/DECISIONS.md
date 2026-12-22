@@ -3,6 +3,22 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-22: What a crash or a power loss leaves behind (`just crash`, `tests/crash.py`).
+  - A commit sent again with its key is answered like a live call's retry (contract section
+    6): the stored response, or its approval, or, when the server died or the service failed
+    during the outside call, the call runs with the same key for the service. It was 410 "already
+    committed", also when nothing had been applied: the caller could only plan again, and
+    with a new key charge twice. A used token with another key is still 410.
+  - An approval whose call was applied before the process died is `approved` at the next
+    start, not `pending`. An approved job starts in one transaction with its approval's end.
+  - `busy_timeout` is set before the journal mode: a server restarted after a crash while a
+    shell command had the database open could fail with "database is locked".
+  - Calls commit with `synchronous = FULL`. With `NORMAL` a power loss could undo a payment
+    that its client had an answer for, so nobody would send it again. Traces, budgets, "last
+    seen" and feeds stay at `NORMAL`; `ServeOptions.durable_writes = false` puts calls there
+    too. The wait for the disk happens under the store lock.
+  - Not solved: nothing durable says that a call is outside, so after a crash another call
+    can use the records it had claimed before its retry comes (`docs/deployment.md`).
 - 2026-12-22: The server runs the calls approved in a shell.
   - `<app> approvals approve` ran the call itself and held the database while a service
     answered: with a 7 s service the server's writes froze and failed after 5 s. It could not

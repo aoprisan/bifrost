@@ -98,6 +98,18 @@ pub fn build(b: *std.Build) void {
     });
     b.step("bench", "Build the benchmark server").dependOn(&b.addInstallArtifact(bench, .{}).step);
 
+    // The server `just crash` kills (tests/crash.py).
+    const crash = b.addExecutable(.{
+        .name = "crash",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/crash/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "bifrost", .module = bifrost }},
+        }),
+    });
+    b.step("crash", "Build the server that `just crash` kills").dependOn(&b.addInstallArtifact(crash, .{}).step);
+
     // The author-agent CLI (`bifrost check`, `bifrost test`, ...). Depends on std only:
     // it drives `zig` as a child process and reads source text.
     const cli = b.addExecutable(.{

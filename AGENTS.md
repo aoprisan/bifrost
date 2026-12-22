@@ -70,6 +70,7 @@ sim/norn            separate package: a bifrost server and clients in a norn wor
 | `just quotes` | `examples/quotes` with its fake source: `tests/quotes.hurl`, `tests/quotes_live.py`, SIGTERM (`just quotes std_io`). |
 | `just rest` | `tests/rest.hurl` (the example's REST routes) on a fresh server (`just rest std_io`). |
 | `just test-norn` | `sim/norn`: a bifrost server and its clients under norn, through partitions and swarm faults. |
+| `just crash` | `tests/crash.py`: kills a server around its outside calls, once per way a call can run (`just crash std_io`). |
 | `just bench` | `bench/`: latency of reads and writes at a fixed rate, with and without slow outside calls (`docs/bench.md`). |
 
 Run `just check && just test` after every change. Never declare a milestone done with

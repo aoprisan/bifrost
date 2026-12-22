@@ -29,6 +29,7 @@ The app decides its options in `main`. The ones a deployment sets:
 | `trusted_proxies` | The proxy's address when it is not on this machine. |
 | `metrics` | `.{ .token = ... }`, see below. |
 | `auto_approve` | Never in production. |
+| `durable_writes` | Leave it on unless losing the last calls in a power loss is acceptable (see Durability). |
 
 ## Run
 
@@ -153,11 +154,35 @@ are as they were at the backup. Two consequences:
   that retries with its old key runs the call again, with the same key for the service.
 - Records in memory (`durability = .memory`) are empty after any restart.
 
-**Durability.** A killed process loses nothing committed. A power loss or a kernel crash can
-lose the last commits without damaging the file, because SQLite does not flush each one to disk
-in the mode used here (WAL, `synchronous = NORMAL`; see
-[SQLite's documentation](https://www.sqlite.org/pragma.html#pragma_synchronous)). A lost commit
-may include a payment's record: the retry then sends the same key.
+**Durability.** An answered call is on the disk: neither a killed process nor a power loss
+undoes it, as long as the disk keeps what it said it wrote. `durable_writes = false` saves the
+wait on a slow disk, and then a power loss can undo the last calls after they were answered
+([SQLite's documentation](https://www.sqlite.org/pragma.html#pragma_synchronous)). Traces, cost
+budgets, "last seen" times and what tasks write through `Feed` never wait, so a power loss can
+undo the last of them.
+
+## When the server dies during an outside call
+
+The charge may have happened while its record was not written. What finishes the call:
+
+| The call ran as | After the restart |
+| --- | --- |
+| A call | The client sends it again with the same key. |
+| A plan's commit | The client sends the commit again with the same key. |
+| A job, also one from a commit or an approval | The server runs it again by itself, three times at most. |
+| An approval | It is `pending` again for a human to approve, or `approved` if its writes were applied. |
+
+Each asks the service with the same `key` as before, so **the service must deduplicate by that
+key**: send it as the service's idempotency key. With a service that has none, a crash between
+its act and its answer makes it act twice.
+
+Until the call is sent again, nothing in the database says that a charge may be under way. A
+client that gives up, or sends a new key, can cause a second charge; so can another caller that
+pays the same invoice in between. Have clients keep the key until they have an answer, and give
+the service an identifier of its own to reject duplicates by, such as the invoice number, if it
+takes one.
+
+`just crash` kills a server at each of these points and checks the result.
 
 ## Upgrade
 

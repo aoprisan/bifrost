@@ -1961,8 +1961,14 @@ test "plan applies nothing; commit applies the same ids once" {
     try expectEqual(@as(?i64, 0), try h.countOf(id));
 
     const again = try h.post("/op/counter.create/commit", "", "k1", commit_body);
-    try expectEqual(@as(u16, 410), again.status);
-    try expectEqualStrings("plan_expired", again.env.get("error").?.object.get("code").?.string);
+    // Sent again with its key, as after a lost answer: the stored response.
+    try expectEqual(@as(u16, 200), again.status);
+    try std.testing.expect(again.replayed);
+    try expectEqualStrings(id, again.env.get("data").?.object.get("id").?.string);
+    // With another key the token is used up.
+    const other = try h.post("/op/counter.create/commit", "", "k2", commit_body);
+    try expectEqual(@as(u16, 410), other.status);
+    try expectEqualStrings("plan_expired", other.env.get("error").?.object.get("code").?.string);
 
     // A live retry with the plan's key and body replays the committed response.
     const live = try h.post("/op/counter.create", "", "k1", "{}");

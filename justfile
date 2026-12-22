@@ -7,7 +7,7 @@ default: check test
 
 check:
     zig build
-    zig fmt --check build.zig src examples bench sim --exclude sim/norn/zig-pkg --exclude sim/norn/.zig-cache
+    zig fmt --check build.zig src examples bench tests sim --exclude sim/norn/zig-pkg --exclude sim/norn/.zig-cache
     ./zig-out/bin/bifrost check
 
 # The same diagnostics as JSON lines {"file","line","col","rule","message","fix"}
@@ -123,6 +123,12 @@ rest transport="httpz":
     trap 'kill $pid 2>/dev/null; rm -rf "$dir"' EXIT
     for _ in $(seq 50); do curl -sf --noproxy '*' http://localhost:8080/llms.txt >/dev/null && break; sleep 0.1; done
     hurl --test --noproxy '*' --variable base=http://localhost:8080 --variable run_id=$(date +%s%N) tests/rest.hurl
+
+# Kill a server around its outside calls, in each way a call can run, and check that a
+# restart leaves one charge and a true answer (tests/crash.py).
+crash transport="httpz" port="8098":
+    zig build crash --prefix zig-out/crash
+    python3 tests/crash.py zig-out/crash/bin/crash {{transport}} {{port}}
 
 # Latency at a fixed request rate, with and without slow outside calls (docs/bench.md)
 bench transport="httpz" seconds="5":
