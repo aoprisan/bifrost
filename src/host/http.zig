@@ -12,8 +12,8 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const host.App, options: 
         std.log.err("bifrost: invalid listen address \"{s}\"", .{options.address});
         return error.InvalidAddress;
     };
-    var worker = try io.concurrent(runJobs, .{ io, gpa, app });
-    defer worker.cancel(io);
+    var worker = try io.concurrent(host.runWorker, .{ io, gpa, app });
+    defer worker.cancel(io) catch {};
     var adapter: Adapter = .{ .app = app, .gpa = gpa };
     const max_message = if (app.live) |l| l.max_message else 64 << 10;
     var server = try httpz.Server(*Adapter).init(io, gpa, .{
@@ -40,14 +40,6 @@ fn stopOnShutdown(io: std.Io, app: *const host.App, sd: *const host.Shutdown, se
     if (app.hub) |h| h.closeAll(1001);
     io.sleep(.fromNanoseconds(2 * host.job_poll_ns), .awake) catch {};
     server.stop();
-}
-
-/// The job worker: run queued jobs, then wait `job_poll_ns`, until cancelled.
-fn runJobs(io: std.Io, gpa: std.mem.Allocator, app: *const host.App) void {
-    while (true) {
-        _ = app.runJobs(gpa) catch |err| std.log.err("bifrost: running jobs failed: {s}", .{@errorName(err)});
-        io.sleep(.fromNanoseconds(host.job_poll_ns), .awake) catch return;
-    }
 }
 
 /// http.zig handler that takes over dispatch (no httpz routing) and defers to `App`.

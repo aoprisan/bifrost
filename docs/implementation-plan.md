@@ -22,7 +22,7 @@ Use disposable databases and fake outside services. Stop real processes; do not 
 - [ ] Limit how often a job is started. [`nextJob`](../src/host/store.zig) picks the oldest `running` job first, so a job that stops the process runs again at every start and the jobs behind it never run. Count attempts, mark the job `failed` past a limit, and test that the next job runs.
 - [ ] Interrupt a process before and after a fake service acknowledges a request, for each path: a live call, a commit, a job, a job started by a commit, and an approval. Record the key the service saw and the effects after restart. Document where deduplication depends on the provider.
 - [ ] Decide what a power loss may cost. The store uses WAL with `synchronous = NORMAL`; killing a process does not exercise what that setting risks. Check SQLite's documentation, then keep the setting and document it, or offer `FULL` and include its cost in step 4.
-- [ ] Bound the growth of the store. Only traces are pruned: plans, idempotency rows, jobs, approvals and budgets are kept forever. Define a retention for each, and how long a retry key is honoured.
+- [x] Bound the growth of the store. A retry key is honoured for `ServeOptions.retry_window_ns` (30 days), and jobs and approvals are kept as long; expired plans and budget windows go after a day ([DECISIONS.md](DECISIONS.md), 2026-12-22).
 - [ ] Test an approval from the CLI while the server is writing. `<app> approvals approve` runs the call in its own process, and an outside call longer than the 5 s busy timeout may make the server's writes fail.
 - [ ] Create fixtures with v0.8.1 and v0.9.0 holding durable records, retry keys, plans, approvals and jobs. Reopen them with the candidate build and verify repeated startup preserves state.
 - [ ] Rehearse a stopped-server backup, restore and rollback. Verify record versions, replayed responses, pending work and the expected loss of memory-only records.
@@ -33,7 +33,7 @@ Use disposable databases and fake outside services. Stop real processes; do not 
 
 Run alongside step 2.
 
-- [ ] Decide whether `/_agent/trace/{id}`, its `/replay`, `/_agent/jobs/{id}` and `/_agent/approvals/{id}` stay readable by anyone who has the id. They have no login check, even for ops declared `.auth = .required`, and traces hold inputs and the records read. Record the decision and its reason.
+- [x] Traces, jobs and approvals of a call made with a credential are readable by the same subject only; the rest stay readable by whoever has the id ([DECISIONS.md](DECISIONS.md), 2026-12-22).
 - [ ] Map which callers can invoke operations, inspect traces and jobs, subscribe to live topics and read embedded site files (`ServeOptions.site`). Cover REST, MCP, native operations and operator-only commands. Distinguish framework guarantees from application responsibilities.
 - [ ] Add tests with two identities and an anonymous caller for documented restrictions. Check rejected requests for unintended writes, outside calls and disclosure of credentials in responses or traces.
 - [ ] Exercise allowed and denied origins and request size limits on both transports. Review any proposed HTTP change against the pinned contract before implementation.
