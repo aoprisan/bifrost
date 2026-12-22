@@ -6,6 +6,11 @@
 //! call that would write one of them, or go outside having read one, waits; reads go on.
 //! So calls still act as if they ran one after another, and two calls never both charge
 //! for the same invoice.
+//!
+//! What a call claims before it goes outside is also stored (`Store.saveHeld`). When the
+//! server dies during the call, the next one starts with those claims in the hands of an
+//! orphan: a holder without a call. The call sent again with its key adopts them; others
+//! that need the records are refused until then, or until the orphan's time is up.
 
 const std = @import("std");
 
@@ -26,7 +31,16 @@ pub const Holder = struct {
     listed: bool = false,
     next: ?*Holder = null,
     waits_for: ?*Holder = null,
+    /// The call's claims are stored, and must be forgotten when it ends.
+    stored: bool = false,
+    /// Not null for an orphan: when others may stop caring (Unix ns).
+    until_ns: ?i64 = null,
 };
+
+/// Held by whoever runs the call `op` with `idem_key`.
+pub fn keyItem(arena: std.mem.Allocator, op: []const u8, idem_key: []const u8) error{OutOfMemory}!Item {
+    return .{ .table = "\x00key", .id = try std.fmt.allocPrint(arena, "{s}\x00{s}", .{ op, idem_key }) };
+}
 
 /// Every call that holds claims. Used under the store lock only.
 pub const Claims = struct {
@@ -59,15 +73,26 @@ pub const Claims = struct {
     }
 
     /// Wait until nobody but `self` claims `item`; `mutex` (the store lock, held) is
-    /// released meanwhile. `error.Deadlock` when the holder itself waits for `self`.
-    pub fn wait(c: *Claims, io: std.Io, mutex: *std.Io.Mutex, self: *Holder, item: Item) error{Deadlock}!void {
+    /// released meanwhile. `error.Deadlock` when the holder itself waits for `self`,
+    /// `error.InDoubt` when it is an orphan.
+    pub fn wait(c: *Claims, io: std.Io, mutex: *std.Io.Mutex, self: *Holder, item: Item) error{ Deadlock, InDoubt }!void {
         while (c.conflict(self, item)) |other| {
+            if (other.until_ns != null) return error.InDoubt;
             var at: ?*Holder = other;
             while (at) |h| : (at = h.waits_for) if (h == self) return error.Deadlock;
             self.waits_for = other;
             c.released.waitUncancelable(io, mutex);
             self.waits_for = null;
         }
+    }
+
+    /// Hand the claims of the orphan that holds `key` to `h`, its call sent again.
+    pub fn adopt(c: *Claims, io: std.Io, arena: std.mem.Allocator, h: *Holder, key: Item) error{OutOfMemory}!void {
+        const o = c.conflict(h, key) orelse return;
+        if (o.until_ns == null) return;
+        for (o.items.items) |i| try c.add(arena, h, i);
+        h.stored = true;
+        c.release(io, o);
     }
 
     /// Give up `h`'s claims and wake the calls that wait.

@@ -47,6 +47,9 @@ const schema =
     \\CREATE INDEX IF NOT EXISTS jobs_by_token ON jobs (commit_token);
     \\CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs (status, created_ns);
     \\CREATE TABLE IF NOT EXISTS migrations (seq INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, applied_ns INTEGER NOT NULL);
+    \\CREATE TABLE IF NOT EXISTS held (
+    \\  op TEXT NOT NULL, idem_key TEXT NOT NULL, items TEXT NOT NULL, created_ns INTEGER NOT NULL,
+    \\  PRIMARY KEY (op, idem_key)) WITHOUT ROWID;
     \\CREATE TABLE IF NOT EXISTS budgets (
     \\  caller TEXT PRIMARY KEY, window_start_ns INTEGER NOT NULL, used INTEGER NOT NULL) WITHOUT ROWID;
     \\CREATE TABLE IF NOT EXISTS credentials (
@@ -406,6 +409,7 @@ pub const Store = struct {
         s.db.exec("DELETE FROM mem.records") catch return error.StoreFailed;
         s.mutex = .init;
         s.running = .{};
+        s.claims = .{};
         s.stopping = .init(false);
         s.memory_len = 0;
         s.mem_version = (try s.diskVersion()) + (1 << 40);
@@ -495,6 +499,45 @@ pub const Store = struct {
         s.db.run("INSERT OR REPLACE INTO mem.records (tbl, id, version, body) VALUES (?, ?, ?, ?)", .{ table, id, ver, body }) catch return error.StoreFailed;
         s.mem_version = @max(s.mem_version, ver);
         s.db.run("UPDATE meta SET v = max(v, ?) WHERE k = 'version'", .{ver}) catch return error.StoreFailed;
+    }
+
+    // ---- claims of calls that are outside (claims.zig) ----
+
+    /// Remember what the call `op` with `idem_key` claims, on disk before it goes
+    /// outside. Not in a transaction.
+    pub fn saveHeld(s: *Store, arena: std.mem.Allocator, op: []const u8, idem_key: []const u8, items: []const claims_mod.Item, now_ns: i64) Error!void {
+        const json = try std.json.Stringify.valueAlloc(arena, items, .{});
+        s.db.run("INSERT OR REPLACE INTO held (op, idem_key, items, created_ns) VALUES (?, ?, ?, ?)", .{ op, idem_key, json, now_ns }) catch return error.StoreFailed;
+    }
+
+    /// The call ended.
+    pub fn dropHeld(s: *Store, op: []const u8, idem_key: []const u8) Error!void {
+        s.db.run("DELETE FROM held WHERE op = ? AND idem_key = ?", .{ op, idem_key }) catch return error.StoreFailed;
+    }
+
+    /// Give the stored claims to orphans until `until_ns`. Everything lives in `arena`.
+    /// Returns how many calls they are of.
+    pub fn loadHeld(s: *Store, arena: std.mem.Allocator, until_ns: i64) Error!usize {
+        var st = s.db.prepare("SELECT op, idem_key, items FROM held") catch return error.StoreFailed;
+        defer st.deinit();
+        var n: usize = 0;
+        while (st.step() catch return error.StoreFailed) : (n += 1) {
+            const h = try arena.create(claims_mod.Holder);
+            h.* = .{ .until_ns = until_ns };
+            const items = std.json.parseFromSliceLeaky([]const claims_mod.Item, arena, (try st.text(arena, 2)).?, .{ .allocate = .alloc_always }) catch return error.StoreFailed;
+            try s.claims.add(arena, h, try claims_mod.keyItem(arena, (try st.text(arena, 0)).?, (try st.text(arena, 1)).?));
+            for (items) |i| try s.claims.add(arena, h, i);
+        }
+        return n;
+    }
+
+    /// Forget the orphans of `loadHeld`; the stored claims stay.
+    pub fn dropOrphans(s: *Store, io: std.Io) void {
+        while (true) {
+            var at = s.claims.first;
+            while (at) |h| : (at = h.next) if (h.until_ns != null) break;
+            s.claims.release(io, at orelse return);
+        }
     }
 
     // ---- traces ----
@@ -669,6 +712,7 @@ pub const Store = struct {
         full = try s.pruneOne("DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE updated_ns < ?1 AND status NOT IN ('queued', 'running') LIMIT ?2)", before, n) or full;
         full = try s.pruneOne("DELETE FROM approvals WHERE id IN (SELECT id FROM approvals WHERE max(expires_ns, decided_ns) < ?1 LIMIT ?2)", before, n) or full;
         full = try s.pruneOne("DELETE FROM plans WHERE token IN (SELECT token FROM plans WHERE expires_ns < ?1 AND NOT EXISTS (SELECT 1 FROM jobs WHERE commit_token = token AND status IN ('queued', 'running')) LIMIT ?2)", plans_before, n) or full;
+        full = try s.pruneOne("DELETE FROM held WHERE (op, idem_key) IN (SELECT op, idem_key FROM held WHERE created_ns < ?1 LIMIT ?2)", plans_before, n) or full;
         full = try s.pruneOne("DELETE FROM budgets WHERE caller IN (SELECT caller FROM budgets WHERE window_start_ns < ?1 LIMIT ?2)", budget_before_ns, n) or full;
         return full;
     }
@@ -1059,9 +1103,10 @@ pub fn jobForToken(s: *Store, arena: std.mem.Allocator, token: []const u8) Error
     return oneJob(s, arena, "commit_token = ?", .{token});
 }
 
-/// The oldest job still to run: `queued`, or `running` left behind by a stopped process.
+/// The next job to run: one left `running` by a stopped process, else the `queued` one that
+/// waits longest (`updated_ns`: one put back waits behind the others).
 pub fn nextJob(s: *Store, arena: std.mem.Allocator) Error!?Job {
-    return oneJob(s, arena, "status IN ('queued', 'running') ORDER BY created_ns, id", .{});
+    return oneJob(s, arena, "status IN ('queued', 'running') ORDER BY status = 'running' DESC, updated_ns, id", .{});
 }
 
 /// Jobs, newest first; only queued and running ones when `active_only`.
@@ -1577,6 +1622,13 @@ pub const Tx = struct {
             if (tx.needsMain()) return error.ExternalFailed;
             if (tx.leaves) {
                 tx.halted = .{ .outside = .{ .request = req, .money = moves_money } };
+                return error.ExternalFailed;
+            }
+            // It keeps the store, so only claims stored by another process are left.
+            for (tx.observed.items) |o| {
+                const item: claims_mod.Item = .{ .table = o.table, .id = if (o.kind == .get) o.id else null };
+                if (tx.store.claims.conflict(tx.holder, item) == null) continue;
+                tx.halted = .{ .blocked = item };
                 return error.ExternalFailed;
             }
             break :blk ext.call(ext.ctx, req) catch |err| {
