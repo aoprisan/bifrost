@@ -4931,4 +4931,5 @@ test "approvals: the server runs what a shell approved; a passing failure can be
     try store_mod.saveApproval(&served, a);
     try testing.expectEqual(@as(usize, 1), try store_mod.returnRunningApprovals(&served));
     try testing.expectEqualStrings("pending", (try store_mod.loadApproval(&served, arena, second)).?.status);
+    try H.has((try shell.approvalFailure(arena, second)).?, "died during the call");
 }

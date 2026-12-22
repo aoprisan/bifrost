@@ -902,7 +902,8 @@ pub fn nextApproving(s: *Store, arena: std.mem.Allocator) Error!?Approval {
 
 /// Hand calls whose run was cut off by the end of the process back to a human; how many.
 pub fn returnRunningApprovals(s: *Store) Error!usize {
-    s.db.run("UPDATE approvals SET status = 'pending', decided_ns = 0, reason = NULL WHERE status = 'running'", .{}) catch return error.StoreFailed;
+    const why = "{\"ok\":false,\"error\":{\"code\":\"internal\",\"title\":\"The server died during the call\",\"retryable\":true}}";
+    s.db.run("UPDATE approvals SET status = 'pending', decided_ns = 0, reason = NULL, response = ? WHERE status = 'running'", .{why}) catch return error.StoreFailed;
     return @intCast(s.db.changes());
 }
 
