@@ -883,7 +883,7 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, comptime ops: anytype, options:
 /// - `contract`: print `{"ops":[descriptor...]}` (the `/_agent/ops` descriptors, each
 ///   with the op's `breaking` text) and exit; input for `bifrost contract diff`.
 /// - `approvals [list [--all]]`: print pending (or all) approval documents, one JSON
-///   per line. `approvals approve ID [--reason TEXT]` runs the waiting call and prints
+///   per line. `approvals approve ID [--reason TEXT]` runs the waiting call (in the server, if one runs) and prints
 ///   the approval with its `response`; `approvals reject ID [--reason TEXT]` refuses it.
 ///   This is how a human decides: it works on the app's database directly and is not
 ///   reachable over HTTP, so an agent cannot approve its own request.
@@ -1056,7 +1056,7 @@ fn approvalsCommand(init: std.process.Init, comptime ops: anytype, options: host
     const approve = std.mem.eql(u8, sub, "approve");
     if ((approve or std.mem.eql(u8, sub, "reject")) and (args.len == 2 or (args.len == 4 and std.mem.eql(u8, args[2], "--reason")))) {
         const reason: ?[]const u8 = if (args.len == 4) args[3] else null;
-        const doc = app.decide(arena, args[1], approve, reason) catch |err| {
+        const doc = app.decideBeside(arena, args[1], approve, reason) catch |err| {
             const msg = switch (err) {
                 error.ApprovalNotFound => "no such approval\n",
                 error.ApprovalNotPending => "approval is not pending (already decided or expired)\n",
@@ -1065,7 +1065,12 @@ fn approvalsCommand(init: std.process.Init, comptime ops: anytype, options: host
             try std.Io.File.stderr().writeStreamingAll(init.io, msg);
             std.process.exit(1);
         };
-        return out.writeStreamingAll(init.io, try std.mem.concat(arena, u8, &.{ doc, "\n" }));
+        try out.writeStreamingAll(init.io, try std.mem.concat(arena, u8, &.{ doc, "\n" }));
+        if (try app.approvalFailure(arena, args[1])) |why| {
+            try std.Io.File.stderr().writeStreamingAll(init.io, try std.mem.concat(arena, u8, &.{ "the call failed and nothing was applied; it can be approved again: ", why, "\n" }));
+            std.process.exit(1);
+        }
+        return;
     }
     try std.Io.File.stderr().writeStreamingAll(init.io, usage);
     std.process.exit(2);

@@ -36,6 +36,7 @@ const schema =
     \\  expires_ns INTEGER NOT NULL, decided_ns INTEGER NOT NULL DEFAULT 0, reason TEXT,
     \\  trace TEXT NOT NULL, response TEXT, owner TEXT NOT NULL DEFAULT '') WITHOUT ROWID;
     \\CREATE INDEX IF NOT EXISTS approvals_by_key ON approvals (op, idem_key);
+    \\CREATE INDEX IF NOT EXISTS approvals_by_status ON approvals (status, decided_ns);
     \\CREATE TABLE IF NOT EXISTS jobs (
     \\  id TEXT PRIMARY KEY, op TEXT NOT NULL, idem_key TEXT NOT NULL, input TEXT NOT NULL,
     \\  input_hash TEXT NOT NULL, commit_token TEXT, status TEXT NOT NULL,
@@ -303,6 +304,14 @@ pub const Store = struct {
         s.stopping = .init(false);
         s.memory_len = 0;
         s.mem_version = (try s.diskVersion()) + (1 << 40);
+    }
+
+    /// The database file's absolute path; "" in memory.
+    pub fn filePath(s: *Store, arena: std.mem.Allocator) Error![]const u8 {
+        var st = s.db.prepare("SELECT file FROM pragma_database_list WHERE name = 'main'") catch return error.StoreFailed;
+        defer st.deinit();
+        if (!(st.step() catch return error.StoreFailed)) return error.StoreFailed;
+        return (try st.text(arena, 0)) orelse "";
     }
 
     /// Fails when another process migrated the database since this one opened it: this
@@ -623,7 +632,9 @@ pub const Approval = struct {
     input: []const u8,
     /// JSON array of effects.
     effects: []const u8,
-    /// `pending`, `approved` or `rejected` as stored; `expired` is derived on read.
+    /// `pending`, `approved` or `rejected` as stored; `expired` is derived on read. Between
+    /// a human's yes and the end of the call also `approving` (for the server to run) and
+    /// `running`, both shown as `pending`.
     status: []const u8,
     requested_ns: i64,
     expires_ns: i64,
@@ -631,7 +642,8 @@ pub const Approval = struct {
     decided_ns: i64 = 0,
     reason: ?[]const u8 = null,
     trace: []const u8,
-    /// The envelope of the call once it ran after approval.
+    /// The envelope of the call once it ran after approval. While `pending`: how the last
+    /// run failed (never shown to callers).
     response: ?[]const u8 = null,
     /// The subject who asked, for an op with `Route.auth`; "" otherwise.
     owner: []const u8 = "",
@@ -680,9 +692,9 @@ pub fn approvalFor(s: *Store, arena: std.mem.Allocator, op: []const u8, key: []c
     return try approvalRow(st, arena);
 }
 
-/// Approvals, newest first; only stored-`pending` ones when `pending_only`.
+/// Approvals, newest first; only those without an outcome when `pending_only`.
 pub fn listApprovals(s: *Store, arena: std.mem.Allocator, pending_only: bool, limit: usize) Error![]const Approval {
-    var st = s.db.prepare("SELECT " ++ approval_columns ++ " FROM approvals WHERE (? = 0 OR status = 'pending') ORDER BY requested_ns DESC LIMIT ?") catch return error.StoreFailed;
+    var st = s.db.prepare("SELECT " ++ approval_columns ++ " FROM approvals WHERE (? = 0 OR status IN ('pending', 'approving', 'running')) ORDER BY requested_ns DESC LIMIT ?") catch return error.StoreFailed;
     defer st.deinit();
     st.bindAll(.{ pending_only, limit }) catch return error.StoreFailed;
     var out: std.ArrayList(Approval) = .empty;
@@ -878,6 +890,21 @@ fn oneJob(s: *Store, arena: std.mem.Allocator, comptime where: []const u8, args:
 
 pub fn loadJob(s: *Store, arena: std.mem.Allocator, id: []const u8) Error!?Job {
     return oneJob(s, arena, "id = ?", .{id});
+}
+
+/// The approval that waits longest for the server to run its call.
+pub fn nextApproving(s: *Store, arena: std.mem.Allocator) Error!?Approval {
+    var st = s.db.prepare("SELECT " ++ approval_columns ++ " FROM approvals WHERE status = 'approving' ORDER BY decided_ns LIMIT 1") catch return error.StoreFailed;
+    defer st.deinit();
+    if (!(st.step() catch return error.StoreFailed)) return null;
+    return try approvalRow(st, arena);
+}
+
+/// Hand calls whose run was cut off by the end of the process back to a human; how many.
+pub fn returnRunningApprovals(s: *Store) Error!usize {
+    const why = "{\"ok\":false,\"error\":{\"code\":\"internal\",\"title\":\"The server died during the call\",\"retryable\":true}}";
+    s.db.run("UPDATE approvals SET status = 'pending', decided_ns = 0, reason = NULL, response = ? WHERE status = 'running'", .{why}) catch return error.StoreFailed;
+    return @intCast(s.db.changes());
 }
 
 /// The newest job started for `op` with Idempotency-Key `key`.

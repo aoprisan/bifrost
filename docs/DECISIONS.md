@@ -3,6 +3,21 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-22: The server runs the calls approved in a shell.
+  - `<app> approvals approve` ran the call itself and held the database while a service
+    answered: with a 7 s service the server's writes froze and failed after 5 s. It could not
+    see which records the server's calls had claimed either, so one invoice could be charged
+    by both. Now the command stores the human's yes, a task in the server runs the call with
+    claims like any other, and the command waits (`App.decideBeside`). Callers see `pending`
+    until the call has ended.
+  - Whether a server runs is told by a lock on `<database>-server` (`src/host/lock.zig`),
+    which the system releases when a process dies. It also keeps a second server out.
+  - An approved call that fails for a passing reason leaves its approval `pending`. It became
+    `approved` with a failed response, so the only way on was a new request with a new key,
+    which could charge a second time if the service had acted before failing.
+  - A call during which the server died goes back to a human instead of running again by
+    itself: it may be what killed the server. After an orderly stop the next server runs it.
+
 - 2026-12-22: Stopping with a job running, and jobs that kill the server.
   - A server told to stop during a job's outside call never exited. `std.Io` delivers a
     cancelation once, the call took it for a failure of the service, and the worker went on.

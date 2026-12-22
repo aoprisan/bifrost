@@ -23,7 +23,7 @@ Use disposable databases and fake outside services. Stop real processes; do not 
 - [ ] Interrupt a process before and after a fake service acknowledges a request, for each path: a live call, a commit, a job, a job started by a commit, and an approval. Record the key the service saw and the effects after restart. Document where deduplication depends on the provider.
 - [ ] Decide what a power loss may cost. The store uses WAL with `synchronous = NORMAL`; killing a process does not exercise what that setting risks. Check SQLite's documentation, then keep the setting and document it, or offer `FULL` and include its cost in step 4.
 - [x] Bound the growth of the store. A retry key is honoured for `ServeOptions.retry_window_ns` (30 days), and jobs and approvals are kept as long; expired plans and budget windows go after a day ([DECISIONS.md](DECISIONS.md), 2026-12-22).
-- [ ] Test an approval from the CLI while the server is writing. `<app> approvals approve` runs the call in its own process, and an outside call longer than the 5 s busy timeout may make the server's writes fail.
+- [x] Test an approval from the CLI while the server is writing. It stopped the server's writes, which failed after 5 s; now the server runs the call ([DECISIONS.md](DECISIONS.md), 2026-12-22). `<app> call` still holds the database during an outside call.
 - [ ] Create fixtures with v0.8.1 and v0.9.0 holding durable records, retry keys, plans, approvals and jobs. Reopen them with the candidate build and verify repeated startup preserves state.
 - [ ] Rehearse a stopped-server backup, restore and rollback. Verify record versions, replayed responses, pending work and the expected loss of memory-only records.
 

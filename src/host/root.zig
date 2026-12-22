@@ -45,6 +45,8 @@ fn migrateStore(gpa: std.mem.Allocator, store: *Store, list: []const migrate.Mig
 pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const App, options: ServeOptions) !void {
     var a = app.*;
     a.store.stopping.store(false, .release);
+    const lock = try lockDatabase(io, gpa, a.store);
+    defer lock.release(io);
     if (a.site == null) a.site = options.site;
     if (a.cors == null) a.cors = options.cors;
     if (a.live == null) a.live = options.live;
@@ -54,6 +56,8 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const App, options: Serve
     for (options.memory_tables) |t| a.store.markMemory(t);
     for (options.indexes) |t| a.store.declareIndexes(t.table, t.indexes);
     try migrateStore(gpa, a.store, options.migrations, a.nowNs());
+    const cut = try store_mod.returnRunningApprovals(a.store);
+    if (cut > 0) log.warn("{d} approved calls were cut off when the server died; they wait for approval again", .{cut});
     if (options.max_body != (ServeOptions{}).max_body) a.max_body = options.max_body;
     if (a.context_headers.len == 0) a.context_headers = options.context_headers;
     if (options.trusted_proxies.ptr != (ServeOptions{}).trusted_proxies.ptr) a.trusted_proxies = options.trusted_proxies;
@@ -84,6 +88,9 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const App, options: Serve
     if (a.hub) |h| ticker = try io.concurrent(live_mod.Hub.tick, .{ h, (a.live orelse live_mod.Options{}).ping_ns, job_poll_ns });
     defer if (ticker) |*t| t.cancel(io) catch {};
 
+    var approver = try io.concurrent(runApprovals, .{ io, gpa, &a });
+    defer approver.cancel(io) catch {};
+
     switch (options.transport) {
         .httpz => return Transport.serve(io, gpa, &a, o),
         .std_io => {
@@ -113,6 +120,29 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const App, options: Serve
                 },
             }
         },
+    }
+}
+
+/// Claims on records live in the server's memory, so two servers on one database could
+/// both charge for one invoice. Waits 15 s, for a restart that overlaps, or for an
+/// approval that runs its call in the shell (`App.decideBeside`).
+fn lockDatabase(io: std.Io, gpa: std.mem.Allocator, store: *Store) !ServerLock {
+    var state: std.heap.ArenaAllocator = .init(gpa);
+    defer state.deinit();
+    for (0..300) |_| {
+        if (try ServerLock.take(io, state.allocator(), store)) |l| return l;
+        try io.sleep(.fromMilliseconds(50), .awake);
+    }
+    log.err("another process is serving this database", .{});
+    return error.DatabaseInUse;
+}
+
+/// Runs the calls that `App.decideBeside` left for the server, until canceled.
+fn runApprovals(io: std.Io, gpa: std.mem.Allocator, app: *const App) std.Io.Cancelable!void {
+    while (true) {
+        _ = app.runApproved(gpa) catch |err| log.err("running an approved call failed: {s}", .{@errorName(err)});
+        if (app.store.stopping.load(.acquire)) return error.Canceled;
+        try io.sleep(.fromNanoseconds(job_poll_ns), .awake);
     }
 }
 
@@ -290,6 +320,7 @@ const live_mod = @import("live.zig");
 const claims_mod = @import("claims.zig");
 pub const migrate = @import("migrate.zig");
 pub const metrics = @import("metrics.zig");
+pub const ServerLock = @import("lock.zig").ServerLock;
 
 /// The answer to a cursor `Tx.select` cannot use: the caller's mistake.
 pub fn invalidCursor() Problem {
@@ -689,7 +720,7 @@ pub const App = struct {
     /// Who a caller is for `cost_budget` (`Request.caller` when null).
     caller_of: ?CallerFn = null,
     /// Hold the store lock while outside services answer, as before 0.10. For a process
-    /// beside the server (`<app> approvals approve`): the server cannot see its claims,
+    /// beside the server (`<app> call`): the server cannot see its claims,
     /// but the database lock it then keeps stops the server's writes.
     hold_lock: bool = false,
     /// Counts calls when set; served at `metrics_options.path`. `serve` sets both.
@@ -1317,37 +1348,154 @@ pub const App = struct {
 
     /// A human's decision on pending approval `id`. Approving runs the call (as a live
     /// call with the original Idempotency-Key, recorded under a new trace) and stores
-    /// its envelope in the approval; rejecting runs nothing. `reason` is the human's
+    /// its envelope in the approval; rejecting runs nothing. When the call fails for a
+    /// passing reason (`retryable`), the approval stays pending: approving it again sends
+    /// outside services the same key, which a new request could not. `reason` is the human's
     /// free text, served as untrusted. Returns the approval document afterwards.
-    /// Not reachable over HTTP: an agent must not approve its own request.
+    /// Not reachable over HTTP: an agent must not approve its own request. From another
+    /// process than the server, use `decideBeside`.
     pub fn decide(app: *const App, arena: std.mem.Allocator, id: []const u8, approve: bool, reason: ?[]const u8) ![]const u8 {
         app.store.mutex.lockUncancelable(app.io);
         defer app.store.mutex.unlock(app.io);
-        const now = app.nowNs();
-        var a = (try store_mod.loadApproval(app.store, arena, id)) orelse return error.ApprovalNotFound;
-        if (!std.mem.eql(u8, approvalStatus(a, now), "pending")) return error.ApprovalNotPending;
-        a.decided_ns = now;
+        var a = try app.pendingApproval(arena, id);
+        if (approve and app.find(a.op) == null) return error.UnknownOp;
+        a.decided_ns = app.nowNs();
         a.reason = reason;
         if (approve) {
-            const r = app.find(a.op) orelse return error.UnknownOp;
-            var trace_buf: [trace_len]u8 = undefined;
-            const trace = app.newTraceId(&trace_buf);
-            const started = std.Io.Clock.real.now(app.io).nanoseconds;
-            var rec: Recording = .{};
-            // A job op's approval starts its job (contract 2.1); the approval's response
-            // is then the 202 job_started envelope.
-            const res = if (r.job)
-                try app.enqueueJob(arena, r.name, a.input, a.idem_key, null, trace, now)
-            else
-                try app.execute(arena, r, .live, a.input, a.idem_key, trace, null, null, null, &rec);
-            app.record(arena, trace, r.name, "live", a.input, a.idem_key, started, res, rec, null);
-            a.status = "approved";
-            a.response = res.body;
+            try app.runApproval(arena, &a);
         } else {
             a.status = "rejected";
+            try store_mod.saveApproval(app.store, a);
         }
-        try store_mod.saveApproval(app.store, a);
-        return approvalJson(arena, a, now);
+        return approvalJson(arena, a, app.nowNs());
+    }
+
+    /// `decide` for a shell command beside the server. A server that is running runs the
+    /// call, because only it knows which records its other calls hold, and this waits for
+    /// the end. Without one the call runs here.
+    pub fn decideBeside(app: *const App, arena: std.mem.Allocator, id: []const u8, approve: bool, reason: ?[]const u8) ![]const u8 {
+        if (!approve) return app.decide(arena, id, false, reason);
+        var handed = false;
+        var alone_since: ?i96 = null;
+        while (true) {
+            if (try ServerLock.take(app.io, arena, app.store)) |l| {
+                defer l.release(app.io);
+                if (handed) blk: {
+                    // The server ended. After a restart the next one finishes the call, so
+                    // give it time; else it is finished here.
+                    const now = std.Io.Clock.awake.now(app.io).nanoseconds;
+                    if (alone_since == null) alone_since = now;
+                    if (now - alone_since.? < restart_grace_ns) break :blk;
+                    app.store.mutex.lockUncancelable(app.io);
+                    defer app.store.mutex.unlock(app.io);
+                    var a = (try store_mod.loadApproval(app.store, arena, id)) orelse return error.ApprovalNotFound;
+                    if (!isUnderWay(a)) return approvalJson(arena, a, app.nowNs());
+                    a.decided_ns = app.nowNs();
+                    try app.runApproval(arena, &a);
+                    return approvalJson(arena, a, app.nowNs());
+                } else return app.decide(arena, id, true, reason);
+            } else alone_since = null;
+            if (!handed) {
+                app.store.mutex.lockUncancelable(app.io);
+                defer app.store.mutex.unlock(app.io);
+                try app.store.begin();
+                errdefer app.store.rollback();
+                var a = try app.pendingApproval(arena, id);
+                if (app.find(a.op) == null) return error.UnknownOp;
+                a.status = "approving";
+                a.decided_ns = app.nowNs();
+                a.reason = reason;
+                try store_mod.saveApproval(app.store, a);
+                try app.store.commit();
+                handed = true;
+            } else {
+                app.store.mutex.lockUncancelable(app.io);
+                defer app.store.mutex.unlock(app.io);
+                const a = (try store_mod.loadApproval(app.store, arena, id)) orelse return error.ApprovalNotFound;
+                if (!isUnderWay(a)) return approvalJson(arena, a, app.nowNs());
+            }
+            try app.io.sleep(.fromNanoseconds(job_poll_ns), .awake);
+        }
+    }
+
+    const restart_grace_ns = 10 * std.time.ns_per_s;
+
+    /// Why the last run of a still pending approval failed (an envelope), for the human.
+    pub fn approvalFailure(app: *const App, arena: std.mem.Allocator, id: []const u8) !?[]const u8 {
+        app.store.mutex.lockUncancelable(app.io);
+        defer app.store.mutex.unlock(app.io);
+        const a = (try store_mod.loadApproval(app.store, arena, id)) orelse return null;
+        return if (std.mem.eql(u8, a.status, "pending")) a.response else null;
+    }
+
+    /// Run the calls approved by `decideBeside`; how many ran. The server's task calls it.
+    pub fn runApproved(app: *const App, gpa: std.mem.Allocator) !usize {
+        var n: usize = 0;
+        while (!app.store.stopping.load(.acquire)) : (n += 1) {
+            var state: std.heap.ArenaAllocator = .init(gpa);
+            defer state.deinit();
+            const arena = state.allocator();
+            app.store.mutex.lockUncancelable(app.io);
+            defer app.store.mutex.unlock(app.io);
+            var a = (try store_mod.nextApproving(app.store, arena)) orelse return n;
+            a.status = "running";
+            try store_mod.saveApproval(app.store, a);
+            try app.runApproval(arena, &a);
+        }
+        return n;
+    }
+
+    fn pendingApproval(app: *const App, arena: std.mem.Allocator, id: []const u8) !store_mod.Approval {
+        const a = (try store_mod.loadApproval(app.store, arena, id)) orelse return error.ApprovalNotFound;
+        if (isUnderWay(a) or !std.mem.eql(u8, approvalStatus(a, app.nowNs()), "pending")) return error.ApprovalNotPending;
+        return a;
+    }
+
+    /// Run the call of `a`, which a human approved, and store what became of it.
+    fn runApproval(app: *const App, arena: std.mem.Allocator, a: *store_mod.Approval) !void {
+        var trace_buf: [trace_len]u8 = undefined;
+        const trace = app.newTraceId(&trace_buf);
+        const started = std.Io.Clock.real.now(app.io).nanoseconds;
+        var rec: Recording = .{};
+        const res: Response = if (app.find(a.op)) |r| blk: {
+            // A job op's approval starts its job (contract 2.1); the approval's response
+            // is then the 202 job_started envelope.
+            const out = if (r.job)
+                app.enqueueJob(arena, r.name, a.input, a.idem_key, null, trace, app.nowNs())
+            else
+                app.execute(arena, r, .live, a.input, a.idem_key, trace, null, null, null, &rec);
+            break :blk out catch |err| {
+                var p = Problem.framework(500, "internal", "Internal error");
+                p.detail = @errorName(err);
+                p.retryable = true;
+                break :blk try problemResponse(arena, trace, p);
+            };
+        } else try problemResponse(arena, trace, Problem.framework(500, "internal", "The operation is no longer served"));
+        if (rec.interrupted) {
+            // The next server runs it: the human's yes stands.
+            a.status = "approving";
+        } else {
+            app.record(arena, trace, a.op, "live", a.input, a.idem_key, started, res, rec, null);
+            a.response = res.body;
+            a.status = "approved";
+            if (res.status >= 500 and try isRetryable(arena, res.body)) {
+                a.status = "pending";
+                a.decided_ns = 0;
+                a.reason = null;
+            }
+        }
+        try store_mod.saveApproval(app.store, a.*);
+    }
+
+    fn isRetryable(arena: std.mem.Allocator, envelope: []const u8) !bool {
+        const E = struct { @"error": struct { retryable: bool = false } };
+        const e = std.json.parseFromSliceLeaky(E, arena, envelope, .{ .ignore_unknown_fields = true }) catch return false;
+        return e.@"error".retryable;
+    }
+
+    /// Approved, and its call not ended yet.
+    fn isUnderWay(a: store_mod.Approval) bool {
+        return std.mem.eql(u8, a.status, "approving") or std.mem.eql(u8, a.status, "running");
     }
 
     /// Run queued jobs one after another until none is left, and return how many ran.
@@ -2639,6 +2787,7 @@ pub fn okEnvelopeCursor(arena: std.mem.Allocator, trace: []const u8, data: []con
 
 /// `stored` status, or `expired` for a pending approval past its deadline.
 fn approvalStatus(a: store_mod.Approval, now: i64) []const u8 {
+    if (App.isUnderWay(a)) return "pending"; // until the call has ended (contract 2.2)
     if (std.mem.eql(u8, a.status, "pending") and now >= a.expires_ns) return "expired";
     return a.status;
 }
@@ -2758,7 +2907,7 @@ fn approvalJson(arena: std.mem.Allocator, a: store_mod.Approval, now: i64) ![]co
     try std.json.Stringify.value(try rfc3339(arena, a.requested_ns), .{}, w);
     try w.writeAll(",\"expires_at\":");
     try std.json.Stringify.value(try rfc3339(arena, a.expires_ns), .{}, w);
-    if (a.decided_ns != 0) {
+    if (a.decided_ns != 0 and !App.isUnderWay(a)) {
         try w.writeAll(",\"decided_at\":");
         try std.json.Stringify.value(try rfc3339(arena, a.decided_ns), .{}, w);
     }
@@ -4676,4 +4825,111 @@ test "jobs: one that never survives its runs is given up and the next one runs; 
     _ = try app.runJobs(testing.allocator);
     try testing.expectEqualStrings("succeeded", (try store_mod.loadJob(&w.store, arena, j.id)).?.status);
     try testing.expectEqual(@as(usize, 1), w.svc.calls.load(.monotonic));
+}
+
+test "approvals: the server runs what a shell approved; a passing failure can be approved again with the same key" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var dir: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const file = try std.fmt.allocPrintSentinel(arena, "{s}/a.sqlite", .{dir[0..try tmp.dir.realPath(testing.io, &dir)]}, 0);
+
+    const gated = [_]Route{
+        .{ .name = "pay", .call = struct {
+            fn pay(c: *const Call) Outcome {
+                return outside_test.payOr(c) catch {
+                    var p = Problem.framework(500, "internal", "External call failed");
+                    p.retryable = true;
+                    return .{ .err = p };
+                };
+            }
+        }.pay, .idempotency_key_required = true, .gated_effects = &.{.money} },
+    };
+    var served = try Store.open(file);
+    defer served.close();
+    for ([_][]const u8{ "a", "b" }) |id| try served.put("invoice", id, outside_test.unpaid);
+    var svc: outside_test.Service = .{};
+    const server: App = .{ .io = testing.io, .routes = &gated, .store = &served, .externals = .{ .ctx = &svc, .call = outside_test.Service.call } };
+    var beside = try Store.open(file);
+    defer beside.close();
+    // The shell's own service must not be called while a server runs.
+    const shell: App = .{ .io = testing.io, .routes = &gated, .store = &beside, .externals = null, .hold_lock = true };
+
+    const H = struct {
+        fn ask(app: *const App, a: std.mem.Allocator, body: []const u8, key: []const u8) ![]const u8 {
+            const res = app.handle(a, .{ .method = .POST, .path = "/op/pay", .body = body, .idempotency_key = key });
+            const v = try std.json.parseFromSliceLeaky(std.json.Value, a, res.body, .{});
+            return v.object.get("approval").?.string["/_agent/approvals/".len..];
+        }
+        fn approve(app: *const App, a: std.mem.Allocator, id: []const u8) anyerror![]const u8 {
+            return app.decideBeside(a, id, true, null);
+        }
+        fn has(doc: []const u8, part: []const u8) !void {
+            if (std.mem.indexOf(u8, doc, part) == null) {
+                std.debug.print("no {s} in {s}\n", .{ part, doc });
+                return error.TestUnexpectedResult;
+            }
+        }
+    };
+
+    var lock: ?ServerLock = (try ServerLock.take(testing.io, arena, &served)).?;
+    defer if (lock) |l| l.release(testing.io);
+    try testing.expect(try ServerLock.take(testing.io, arena, &beside) == null);
+    var runner = try testing.io.concurrent(runApprovals, .{ testing.io, testing.allocator, &server });
+    defer runner.cancel(testing.io) catch {};
+
+    // The service is down: the approval stays pending, and says so to the shell only.
+    const id = try H.ask(&server, arena, "{\"id\":\"a\"}", "1");
+    svc.fail = true;
+    var shell_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer shell_arena.deinit();
+    var call = try testing.io.concurrent(H.approve, .{ &shell, shell_arena.allocator(), id });
+    try svc.entered.wait(testing.io);
+    // Meanwhile it reads as pending and cannot be approved twice.
+    const during = (try server.approval(arena, id)).?;
+    try H.has(during, "\"status\":\"pending\"");
+    try testing.expect(std.mem.indexOf(u8, during, "decided_at") == null);
+    try testing.expectError(error.ApprovalNotPending, server.decide(arena, id, true, null));
+    svc.answer.post(testing.io);
+    const failed = try call.await(testing.io);
+    try H.has(failed, "\"status\":\"pending\"");
+    try testing.expect(std.mem.indexOf(u8, failed, "decided_at") == null and std.mem.indexOf(u8, failed, "\"response\"") == null);
+    try H.has((try shell.approvalFailure(arena, id)).?, "\"retryable\":true");
+    try testing.expectEqualStrings(id, try H.ask(&server, arena, "{\"id\":\"a\"}", "1"));
+
+    svc.fail = false;
+    call = try testing.io.concurrent(H.approve, .{ &shell, shell_arena.allocator(), id });
+    try svc.entered.wait(testing.io);
+    svc.answer.post(testing.io);
+    const paid = try call.await(testing.io);
+    try H.has(paid, "\"status\":\"approved\"");
+    try H.has(paid, "\"decided_at\"");
+    try testing.expect(try shell.approvalFailure(arena, id) == null);
+
+    // The server stops during the call: the yes stands, and the next server runs it.
+    const second = try H.ask(&server, arena, "{\"id\":\"b\"}", "2");
+    call = try testing.io.concurrent(H.approve, .{ &shell, shell_arena.allocator(), second });
+    try svc.entered.wait(testing.io);
+    try testing.expectError(error.Canceled, runner.cancel(testing.io));
+    lock.?.release(testing.io);
+    lock = null;
+    try testing.expectEqualStrings("approving", (try store_mod.loadApproval(&served, arena, second)).?.status);
+    lock = (try ServerLock.take(testing.io, arena, &served)) orelse blk: {
+        try testing.io.sleep(.fromMilliseconds(20), .awake); // the shell looked just then
+        break :blk (try ServerLock.take(testing.io, arena, &served)).?;
+    };
+    served.stopping.store(false, .release);
+    svc.answer.post(testing.io);
+    try testing.expectEqual(@as(usize, 1), try server.runApproved(testing.allocator));
+    try H.has(try call.await(testing.io), "\"status\":\"approved\"");
+
+    // It dies during the call: back to a human.
+    var a = (try store_mod.loadApproval(&served, arena, second)).?;
+    a.status = "running";
+    try store_mod.saveApproval(&served, a);
+    try testing.expectEqual(@as(usize, 1), try store_mod.returnRunningApprovals(&served));
+    try testing.expectEqualStrings("pending", (try store_mod.loadApproval(&served, arena, second)).?.status);
+    try H.has((try shell.approvalFailure(arena, second)).?, "died during the call");
 }

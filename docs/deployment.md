@@ -1,8 +1,9 @@
 # Deployment
 
-One process and one SQLite file on one machine. A second server process on the same file is
-not supported: calls that wait for outside services claim their records in memory
-([DECISIONS.md](DECISIONS.md), 2026-12-22). The stop, kill, backup, restore and empty-root
+One process and one SQLite file on one machine. A second server on the same file waits 15 s
+for the first to end and then exits with `DatabaseInUse`: calls that wait for outside
+services claim their records in memory ([DECISIONS.md](DECISIONS.md), 2026-12-22). The empty
+file `app.sqlite-server` holds that lock; leave it there. The stop, kill, backup, restore and empty-root
 steps below were run on 2026-12-22 on both transports. The systemd and Caddy files are
 examples that were not run.
 
@@ -115,6 +116,25 @@ A first set of alerts: health failing for a minute, any 5xx rate, the oldest que
 your limit, and a restart you did not make.
 
 Logs go to standard error.
+
+## Approve
+
+```bash
+app approvals
+app approvals approve ap_... --reason "checked with Ana"
+```
+
+The running server makes the call and the command waits for the end; the server goes on
+meanwhile. Interrupting the command does not stop the call. Without a server the command
+makes the call itself.
+
+When the call fails for a passing reason, such as a service that is down, the command exits
+with 1 and the approval stays pending: approve it again, and the service gets the same key.
+The same goes for a call during which the server died.
+
+`app call` makes its call in its own process and holds the database while a service answers,
+so the server's writes wait, and fail after 5 s. Stop the server first for ops that call
+services.
 
 ## Back up and restore
 

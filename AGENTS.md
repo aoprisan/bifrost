@@ -16,6 +16,7 @@ src/host/rest.zig   REST bindings: rules, route matching, input assembly, REST r
 src/host/live.zig   the live channel: WebSocket hub, presence, notices after commit
 src/host/store.zig  SQLite records, Tx (reads, writes, derived ids), plans, idempotency rows
 src/host/query.zig  filters, order, cursors and indexes behind Tx.select and Ctx.query
+src/host/lock.zig   which process serves a database: a lock file beside it
 src/host/metrics.zig Prometheus metrics (`ServeOptions.metrics`)
 src/host/migrate.zig migrations: changing stored records once, before the server starts
 src/host/claims.zig what calls hold while an outside service answers and the lock is free
