@@ -241,6 +241,18 @@ is a game's multiplayer server: accounts, CORS, WebSocket push and the rest of
 | `bifrost` | The framework applications import. |
 | `bifrost_host` | The shared host core (transport, store, idempotency, plans, jobs, approvals, traces). [galdr](https://github.com/aoprisan/galdr) uses it too. |
 
+## The stack
+
+bifrost is the middle of three repositories that make one web framework:
+
+| | |
+| --- | --- |
+| [galdr](https://github.com/aoprisan/galdr) | Write the app in Roc, as pure functions. Its host is `bifrost_host`. |
+| **bifrost** | The server: transport, store, idempotency, plans, jobs, discovery. Also usable from Zig directly. |
+| [norn](https://github.com/aoprisan/norn) | The simulated world both are tested in. |
+
+`just stack` in galdr tests the three checkouts against each other.
+
 ## Working on bifrost
 
 `just check` builds, checks formatting and lints. `just test` runs the unit tests.
@@ -253,8 +265,9 @@ the rules and the milestones.
 `docs/DECISIONS.md`. Op tests run on `host.Sim`. `sim/norn` runs a bifrost server on the
 `std_io` transport and its clients in a
 [norn](https://github.com/aoprisan/norn) world, through partitions and swarm faults
-(`just test-norn`). SQLite does its own I/O, which norn cannot see, so that test keeps
-the database in memory and does not crash the server.
+(`just test-norn`), and kills the server mid-call. SQLite does its own I/O, which norn
+cannot see, so the database is in memory: `Store.afterCrash` leaves it as a killed
+process would, but a power loss or a disk fault is not simulated.
 
 ## Embed a browser app
 

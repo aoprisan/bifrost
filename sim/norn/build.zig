@@ -11,15 +11,20 @@ pub fn build(b: *std.Build) void {
     const norn = b.dependency("norn", .{ .target = target, .optimize = optimize });
     const step = b.step("test", "Run bifrost under norn");
     for ([_][]const u8{ "orders.zig", "quotes.zig" }) |file| {
-        const tests = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path(file),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "bifrost", .module = bifrost.module("bifrost") },
-                .{ .name = "norn", .module = norn.module("norn") },
-            },
-        }) });
+        const tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(file),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "bifrost", .module = bifrost.module("bifrost") },
+                    .{ .name = "bifrost_host", .module = bifrost.module("bifrost_host") },
+                    .{ .name = "norn", .module = norn.module("norn") },
+                },
+            }),
+            // Sends each host's log lines to norn's trace and failure report.
+            .test_runner = .{ .path = norn.path("src/test_runner.zig"), .mode = .simple },
+        });
         step.dependOn(&b.addRunArtifact(tests).step);
     }
 }

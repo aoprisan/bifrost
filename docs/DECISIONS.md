@@ -3,6 +3,14 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-22: `sim/norn` pins norn by its tag `v0.2.0` and kills the server. SQLite's
+  I/O is invisible to norn, so the test keeps an in-memory `Store` across the crash and
+  `Store.afterCrash` (new) does what reopening the file after a kill does: rolls back an
+  open transaction, empties memory tables, forgets locks and running jobs. It does not
+  model a power loss. One kill is aimed at a commit whose answer is still in flight,
+  with the clients cut off; random kills almost never hit that window, and without it
+  the test passed even when the idempotency rows were deleted. galdr's `sim` command
+  uses the same call.
 - 2026-12-22: A job started by a commit finishes after a restart. A run cut short after
   its plan was marked used came back as 410 `plan_expired`, although its writes were
   applied or its outside call was made. `App.commitLocked` now finishes that run: a plan
