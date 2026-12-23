@@ -123,9 +123,16 @@ class Bifrost(Server):
         return {"ECONOMY_PORT": str(PORT)}
 
     def keys(self):
-        out = subprocess.run([self.binary, "call", "world.open", '{"treasury_cents":100000000000000}'], cwd=self.dir, check=True, capture_output=True)
+        out = subprocess.run([self.binary, "call", "world.open", '{"treasury_cents":100000000000000}'], cwd=self.dir, env={**os.environ, **self.env()}, check=True, stdout=subprocess.PIPE)
         d = json.loads(out.stdout)["data"]
         self.operator, self.game = d["operator_key"], d["game_key"]
+
+
+class Galdr(Bifrost):
+    name, args = "galdr", []
+
+    def env(self):
+        return {"PORT": str(PORT), "GALDR_DB": "economy.db", "GALDR_TRANSPORT": os.environ.get("TRANSPORT", "httpz"), "GALDR_TRACE": "writes"}
 
 
 class Fehu(Server):
@@ -447,10 +454,6 @@ def main():
     for name, digest in walks.items():
         if digest != WALK:
             sys.exit(f"{name} answered the random calls differently: {digest}, expected {WALK} (WALK_LOG=/tmp/walk writes what each said)")
-
-
-class Galdr(Bifrost):
-    name = "galdr"
 
 
 if __name__ == "__main__":
