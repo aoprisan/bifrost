@@ -3,6 +3,12 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-23: A token that could not be checked answers 500 `internal`, `retryable` true. It answered
+  401 as if none had been sent, and a client that believes a 401 throws a good token away.
+  - The check failed now and then since 0.10.0: it wrote (when the caller was last seen) with its
+    read still open, and then SQLite does not wait for the write lock but fails at once. A reader
+    connection takes that lock for a moment when it catches a commit half way. The read is now over
+    first, and the writes are one transaction. A write outside `begin` must not have a read open.
 - 2026-12-23: Each connection keeps the SQL statements it has compiled, up to 128; the one unused
   longest goes first. Compiling them for every call was over half the work of a small one.
   - `Stmt.deinit` resets the statement and clears its values instead of finalizing it, so it holds

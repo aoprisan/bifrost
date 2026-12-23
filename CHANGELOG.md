@@ -3,6 +3,13 @@
 Why things are as they are: [docs/DECISIONS.md](docs/DECISIONS.md). What stays the same between
 versions: [docs/compatibility.md](docs/compatibility.md).
 
+## Unreleased
+
+**Fixed**
+
+- Now and then a call with a good token was answered 401, on a database file with readers (since
+  0.10.0). A token the server fails to check is now a 500 with `retryable` true.
+
 ## 0.11.0 (2026-12-23)
 
 Nothing to do before upgrading: no API, contract or database change.
