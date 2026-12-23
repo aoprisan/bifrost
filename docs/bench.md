@@ -282,7 +282,7 @@ times slower.
 ## 2026-12-23: writes share the wait for the disk
 
 `just bench-compare BASE NEW` runs two builds by turns on the same data, so a change of the
-machine's speed meets both. Here: v0.11.0 against this version, which shares flushes
+machine's speed meets both. Here: v0.11.0 against v0.12.0, which shares flushes
 (`group_commit`); 32 connections at full rate, 100,000 records, httpz, median of three runs of
 2 s. Requests per second, and p99 in ms:
 

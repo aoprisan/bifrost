@@ -3,7 +3,11 @@
 Why things are as they are: [docs/DECISIONS.md](docs/DECISIONS.md). What stays the same between
 versions: [docs/compatibility.md](docs/compatibility.md).
 
-## Unreleased
+## 0.12.0 (2026-12-23)
+
+Nothing to change in an app, and no database change. Two things behave differently: a read may show
+another call's write up to one flush before it is on the disk (`group_commit = false` turns that
+off), and `/mcp` refuses a protocol version it does not know instead of ignoring the header.
 
 - `/mcp` also speaks MCP 2026-07-28, which has no handshake: `server/discover`, a version in every
   request, checked `Mcp-Method` and `Mcp-Name` headers. Older clients work as before.
