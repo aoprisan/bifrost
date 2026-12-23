@@ -230,7 +230,7 @@ What stays the same between versions: [compatibility.md](compatibility.md).
    had made. Go back with no call waiting to be run (`app approvals`, `app jobs` show none):
    an old version does not know every state a newer one writes.
 
-`just upgrade` opens databases written by v0.8.1, v0.9.0, v0.10.0 and v0.11.0 (`tests/fixtures`): records, retries,
+`just upgrade` opens databases written by v0.8.1, v0.9.0, v0.10.0, v0.11.0 and v0.11.1 (`tests/fixtures`): records, retries,
 plans, approvals, jobs and traces are as the old version left them, and a job it left
 unfinished ends. Older versions were not tried. To add a release, build its invoicing example
 and record: `python3 tests/upgrade.py record OLD/zig-out/bin/invoicing v0.12.0`.

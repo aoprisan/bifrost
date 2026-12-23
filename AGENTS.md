@@ -271,6 +271,9 @@ Design and the spike that motivated it: `docs/feeds.md`.
       (`docs/bench.md`), sites at `/`, the shared garden; a database of this version for
       `just upgrade`. Version 0.11.0 (checked 2026-12-23).
 
+- [x] **v0.11.1.** A token that could not be checked is a 500 to retry, not a 401, and the
+      check waits for the write lock. Version 0.11.1 (checked 2026-12-23).
+
 ## Definition of done
 
 `just check`, `just test` and `just conformance` pass; before a release, record its database for

@@ -3,7 +3,9 @@
 Why things are as they are: [docs/DECISIONS.md](docs/DECISIONS.md). What stays the same between
 versions: [docs/compatibility.md](docs/compatibility.md).
 
-## Unreleased
+## 0.11.1 (2026-12-23)
+
+Upgrade from 0.10.0 or 0.11.0 if callers sign in with tokens. No API or database change.
 
 **Fixed**
 
