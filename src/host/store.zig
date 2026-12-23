@@ -816,7 +816,9 @@ pub const Store = struct {
         return now_ns - c.seen_ns >= seen_every_ns or now_ns < c.seen_ns;
     }
 
-    /// Note that `c` was used at `now_ns`. Not in a transaction.
+    /// Note that `c` was used at `now_ns`. Not in a transaction, and not with a read open:
+    /// SQLite would then not wait for the write lock (`busy_timeout`) but fail at once, and a
+    /// reader connection holds that lock for a moment when it catches a commit half way.
     pub fn sawCredential(s: *Store, c: Credential, now_ns: i64) Error!void {
         s.sync(false);
         defer s.sync(true);
@@ -2139,4 +2141,34 @@ test "credentials: a use is noted at most once a second, and not after a revocat
     const v = try s.version(Store.seen_table, "ana");
     try s.sawCredential(c, 20 * second);
     try std.testing.expectEqual(v, try s.version(Store.seen_table, "ana"));
+}
+
+test "noting a credential waits for another connection's short write lock" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var dir: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const file = try std.fmt.allocPrintSentinel(arena, "{s}/a.sqlite", .{dir[0..try tmp.dir.realPath(testing.io, &dir)]}, 0);
+    var s = try Store.open(file);
+    defer s.close();
+    try s.saveCredential(arena, "tok", "ana", 1);
+    var beside = try Store.open(file);
+    defer beside.close();
+    try beside.begin();
+    const H = struct {
+        fn letGo(other: *Store) void {
+            testing.io.sleep(.fromMilliseconds(100), .awake) catch {};
+            other.rollback();
+        }
+    };
+    var held = try testing.io.concurrent(H.letGo, .{&beside});
+    const c = (try s.credential(arena, "tok")).?;
+    const noted = s.sawCredential(c, 2);
+    held.await(testing.io);
+    try noted;
+    try testing.expectEqualStrings("ana", c.subject);
+    try testing.expectEqual(@as(usize, 1), try s.activeSince(2));
+    try testing.expectEqual(@as(?[]const u8, null), if (try s.credential(arena, "other")) |x| x.subject else null);
 }

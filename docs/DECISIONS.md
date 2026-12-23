@@ -48,11 +48,22 @@ here, newest first, one short entry each: date, decision, why.
     server is started again and SQLite has read the log.
   - `just power-loss` checks it: a library under the server keeps a copy of what was flushed,
     the server is killed under writes, and every answered write must be in the copy.
-- 2026-12-23: Prepared statements are kept, 96 per connection, the least recently used leaving
-  first. SQLite was compiling about a dozen statements per call. An index that is gone now shows
-  at a statement's first step instead of when it is prepared; `Store.select` handles both.
+- 2026-12-23: An index that another process dropped shows at a kept statement's first step instead
+  of when it is prepared; `Store.select` handles both.
 - 2026-12-23: A credential is looked up on a reader, and `last seen` is written at most once a
   second per subject. It was a write under the lock for every request with a token, reads too.
+- 2026-12-23: A token that could not be checked answers 500 `internal`, `retryable` true. It answered
+  401 as if none had been sent, and a client that believes a 401 throws a good token away.
+  - The check failed now and then since 0.10.0: it wrote (when the caller was last seen) with its
+    read still open, and then SQLite does not wait for the write lock but fails at once. A reader
+    connection takes that lock for a moment when it catches a commit half way. The read is now over
+    first, and the writes are one transaction. A write outside `begin` must not have a read open.
+- 2026-12-23: Each connection keeps the SQL statements it has compiled, up to 128; the one unused
+  longest goes first. Compiling them for every call was over half the work of a small one.
+  - `Stmt.deinit` resets the statement and clears its values instead of finalizing it, so it holds
+    no read lock and no copy of a record. SQLite compiles it again by itself when the schema changed.
+  - Whether a body names a reserved member (`_caller`, `_request`) is found by looking for its
+    characters; only a body that may is parsed for it. The op's decoding refuses what is not JSON.
 - 2026-12-23: `examples/garden` is an app of its own instead of a port of the Garden game's server.
   - The port proved that bifrost could take over an existing API. It had done that, and an example
     that copies another product's routes, words and rules teaches little about designing one.

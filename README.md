@@ -74,7 +74,7 @@ zig init --minimal
 ```
 
 ```bash
-zig fetch --save=bifrost https://github.com/aoprisan/bifrost/archive/refs/tags/v0.10.0.tar.gz
+zig fetch --save=bifrost https://github.com/aoprisan/bifrost/archive/refs/tags/v0.11.0.tar.gz
 ```
 
 Replace `build.zig` with the following. It builds the app, installs the `bifrost` CLI
@@ -270,8 +270,10 @@ the rules and the milestones.
 
 ## Status
 
-0.10.0 is about running a server for real: recovery after crashes, private traces, queries with
-indexes, migrations, metrics, and other requests going on while an outside service answers. Read
+0.11.0 does less work per call, so writes at full load are 16 to 24% faster, and serves an
+embedded site at `/` as well as below a prefix. 0.10.0 was about running a server for real:
+recovery after crashes, private traces, queries with indexes, migrations, metrics, and other
+requests going on while an outside service answers. Read
 [the changelog](CHANGELOG.md) before upgrading. Public API names are kept stable:
 [docs/compatibility.md](docs/compatibility.md) says what you can rely on when you upgrade. Op tests run on `host.Sim`. `sim/norn` runs a bifrost server on the
 `std_io` transport and its clients in a

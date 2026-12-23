@@ -250,30 +250,51 @@ p99 7.4 ms (Zig: 1.3 and 6.4).
 
 Many outside calls at once: see `docs/DECISIONS.md`, 2026-12-22, operating a server.
 
+## 2026-12-23: where a call's time goes
+
+Profiles (callgrind, ReleaseSafe) of a server with small records, 1.2 MB JSON documents and 6 MB
+uploads. Over half the work of a small call was compiling the same SQL again, so each connection
+now keeps its statements (`src/host/sqlite.zig`). Highest rates with 32 connections, httpz,
+20,000 records, two runs of 1.5 s each, by turns, on the machine above:
+
+| Traces | Requests | before | after | |
+| --- | --- | --- | --- | --- |
+| all | one record | 11,614 | 12,972 | +12% |
+| all | reads | 8,777 | 9,341 | +6% |
+| all | reads, 10% writes | 6,903 | 7,961 | +15% |
+| all | writes | 2,751 | 3,418 | +24% |
+| writes | reads, 10% writes | 18,095 | 19,432 | +7% |
+| writes | writes | 3,008 | 3,477 | +16% |
+
+Reads that keep no trace did not get faster (about 28,000 a second before and after, four runs
+each): the server's own work fell from 25 to 19 µs per request, but the kernel's, for the sockets,
+is about 80.
+
+A big body costs one pass over it for each time it is parsed or written, 5 to 10 ms per MB. Two
+passes are gone: a PUT of 1.2 MB took 84 ms and takes 69, an upload of 6 MB 113 and 95. What is
+left for a document sent as a route's whole body: parsed twice (`rest.assemble`, the op's input),
+written twice (the input, the record) and hashed once; one that is read is parsed and written
+twice, since a REST answer is taken out of the envelope (`rest.respond`).
+
+**Measure a release build.** The same server built without `-Doptimize=ReleaseSafe` is 3 to 12
+times slower.
+
 ## 2026-12-23: writes share the wait for the disk
 
 `just bench-compare BASE NEW` runs two builds by turns on the same data, so a change of the
-machine's speed meets both. Here: 32 connections at full rate, 100,000 records, httpz, median of
-three, the machine above. "Statements" keeps prepared statements; "group" also shares flushes
-(`group_commit`). Requests per second, and p99 in ms:
+machine's speed meets both. Here: v0.11.0 against this version, which shares flushes
+(`group_commit`); 32 connections at full rate, 100,000 records, httpz, median of three runs of
+2 s. Requests per second, and p99 in ms:
 
-| Traces | Requests | 0.10.0 | Statements | Group |
-| --- | --- | --- | --- | --- |
-| all | writes | 1,059 (113.5) | 1,302 | 2,286 (42.3) |
-| all | reads, 10% writes | 3,184 | 3,808 | 4,964 |
-| all | one record | 5,128 | 6,226 | |
-| writes | writes | 958 (116.7) | 1,172 | 2,521 (37.5) |
-| writes | reads, 10% writes | 7,938 | 8,970 | 11,990 |
+| Traces | Requests | 0.11.0 | Shared |
+| --- | --- | --- | --- |
+| all | writes | 2,072 (46.5) | 3,819 (24.7) |
+| all | reads, 10% writes | 5,432 (21.7) | 6,147 (25.8) |
+| writes | writes | 1,638 (64.1) | 3,673 (25.4) |
+| writes | reads, 10% writes | 12,296 (34.9) | 16,744 (12.9) |
+| writes | writes, each flush 2 ms longer (`--sync-ms 2`) | 336 (289.7) | 2,914 (29.8) |
+| writes | writes, one connection | 1,149 (2.9) | 1,063 (3.7) |
 
-A flush takes 0.1 ms on this virtual disk. With 2 ms added to each (`--sync-ms 2`), as on a
-network disk:
-
-| Requests | 0.10.0 | Group |
-| --- | --- | --- |
-| writes | 292 (340.0) | 2,068 (39.8) |
-| reads, 10% writes | 2,962 | 12,175 |
-
-- One connection gains nothing from sharing, only from the statements: 705 to 802 writes per second.
-- The first column is below the one of 2026-12-22 (1,572 to 2,046 writes): another machine of
-  the same kind. Compare within a table.
+- A flush takes 0.1 ms on this virtual disk; 2 ms more is like a network disk.
+- One connection has nobody to share with and gains nothing.
 - A page cache of 16 MB instead of 2 made no difference that could be measured, and was left out.

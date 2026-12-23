@@ -272,8 +272,12 @@ Design and the spike that motivated it: `docs/feeds.md`.
       be served at `/`. Checked 2026-12-23 by its tests, `just garden` on both transports, and
       two people in a browser, one with a lost answer.
 
-- [x] **Writes together, and work at a time.** Prepared statements per connection, one flush of
-      the log for the calls that wait at the same moment (`src/host/flush.zig`), and scheduled
+- [x] **v0.11.0.** Compiled SQL statements are kept, two passes fewer over big bodies
+      (`docs/bench.md`), sites at `/`, the shared garden; a database of this version for
+      `just upgrade`. Version 0.11.0 (checked 2026-12-23).
+
+- [x] **Writes together, and work at a time.** One flush of the log for
+      the calls that wait at the same moment (`src/host/flush.zig`), and scheduled
       ops (`.every_ms`, `host.Route.every_ns`). Checked 2026-12-23 by `just bench-compare`,
       `just power-loss` on both transports, and host and framework tests.
 

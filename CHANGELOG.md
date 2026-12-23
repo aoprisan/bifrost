@@ -11,21 +11,30 @@ versions: [docs/compatibility.md](docs/compatibility.md).
   checks that both give the same answers ([docs/economy.md](docs/economy.md)).
 - Scheduled ops: with `.every_ms = 1000` the server calls an op itself once in each interval, for
   work that is due at a time (`host.Route.every_ns` for galdr, `Harness.runSchedules` in tests).
-- Writes at the same time share one wait for the disk (`ServeOptions.group_commit`, on): 2.4 times
-  as many writes per second as 0.10.0 with 32 connections, 7 times on a disk that takes 2 ms
+- Writes at the same time share one wait for the disk (`ServeOptions.group_commit`, on): about twice
+  as many writes per second as 0.11.0 with 32 connections, 9 times on a disk that takes 2 ms
   ([docs/bench.md](docs/bench.md)). A call is still answered only when its writes are on the disk,
   but others can see them up to one flush earlier.
-- Prepared statements are kept: a fifth more calls per second when each is a write or leaves a trace.
-- A record's version is counted without `RETURNING`, for which SQLite made a temporary table per
-  record written: 7 to 20% more writes in `examples/economy`, and more than half as many again in
-  galdr's, whose C library mapped new memory for each.
 - Requests with a credential no longer write at each call; `ctx.lastSeen` is exact to the second.
 - `just power-loss` cuts the power of a server under writes and looks for every answered one;
   `just bench-compare` measures two builds by turns.
+
+**Fixed**
+
+- Now and then a call with a good token was answered 401, on a database file with readers (since
+  0.10.0). A token the server fails to check is now a 500 with `retryable` true.
+
+## 0.11.0 (2026-12-23)
+
+Nothing to do before upgrading: no API, contract or database change.
+
 - `ServeOptions.site` can be served at the root: `.prefix = "/"`. Ops and the server's own
   paths come first.
 - `examples/garden` is no longer a port of a game's server but an app of its own, with a web
   page: a shared garden ([docs/garden.md](docs/garden.md)). The port is in v0.10.0.
+- Less work per call: compiled SQL statements are kept per connection, a body with a caller or
+  request context is no longer parsed an extra time, and an uploaded file is written into the
+  input once. Writes at full load gain 16 to 24% ([docs/bench.md](docs/bench.md)).
 
 ## 0.10.0 (2026-12-22)
 

@@ -24,9 +24,11 @@ extern fn sqlite3_close_v2(db: *sqlite3) c_int;
 extern fn sqlite3_errmsg(db: *sqlite3) [*:0]const u8;
 extern fn sqlite3_exec(db: *sqlite3, sql: [*:0]const u8, cb: ?*anyopaque, arg: ?*anyopaque, err: ?*[*:0]u8) c_int;
 extern fn sqlite3_prepare_v3(db: *sqlite3, sql: [*]const u8, n: c_int, flags: c_uint, stmt: *?*sqlite3_stmt, tail: ?*[*]const u8) c_int;
-extern fn sqlite3_sql(stmt: *sqlite3_stmt) ?[*:0]const u8;
 extern fn sqlite3_reset(stmt: *sqlite3_stmt) c_int;
 extern fn sqlite3_clear_bindings(stmt: *sqlite3_stmt) c_int;
+extern fn sqlite3_sql(stmt: *sqlite3_stmt) [*:0]const u8;
+extern fn sqlite3_malloc64(n: u64) ?*anyopaque;
+extern fn sqlite3_free(p: ?*anyopaque) void;
 extern fn sqlite3_finalize(stmt: *sqlite3_stmt) c_int;
 extern fn sqlite3_step(stmt: *sqlite3_stmt) c_int;
 extern fn sqlite3_bind_text(stmt: *sqlite3_stmt, i: c_int, text: [*]const u8, n: c_int, destructor: ?*align(1) const fn (?*anyopaque) callconv(.c) void) c_int;
@@ -39,67 +41,56 @@ extern fn sqlite3_column_type(stmt: *sqlite3_stmt, i: c_int) c_int;
 extern fn sqlite3_changes(db: *sqlite3) c_int;
 
 const SQLITE_NULL = 5;
-/// The statement will be kept: SQLite then takes its memory from the heap and not from the
-/// connection's small pool.
+/// The statement will be kept: SQLite does not take its memory from the small fast pool.
 const SQLITE_PREPARE_PERSISTENT = 0x01;
 
 pub const Error = error{SqliteFailed};
 
-/// Prepared statements of one connection that nobody is using, for `Db.prepare` to hand
-/// out again: compiling the SQL of a small write costs more than running it. A statement
-/// is out of the cache while it is in use, so the same SQL can be stepped twice at once.
-/// SQLite itself compiles a kept statement again when the schema changed.
-const Cache = struct {
-    slots: [size]Slot = @splat(.{}),
+/// Statements a connection has compiled and nobody is using. Compiling the same few dozen
+/// again for every call was over half the work of a small one. SQLite itself compiles a kept
+/// statement again when the schema has changed.
+const Kept = struct {
+    /// Enough for the store's own statements and the queries of a large app; past it, the
+    /// one unused longest goes.
+    const max = 128;
+    const Slot = struct { hash: u64, used: u64, handle: ?*sqlite3_stmt };
+
     clock: u64 = 0,
+    slots: [max]Slot = @splat(.{ .hash = 0, .used = 0, .handle = null }),
 
-    /// More than the store has statements; an app's queries take the rest, and the one
-    /// unused for longest makes room.
-    const size = 96;
-    const Slot = struct { hash: u64 = 0, stmt: ?*sqlite3_stmt = null, used: u64 = 0 };
-
-    fn take(c: *Cache, sql: []const u8) ?*sqlite3_stmt {
+    fn take(k: *Kept, sql: []const u8) ?*sqlite3_stmt {
         const hash = std.hash.Wyhash.hash(0, sql);
-        for (&c.slots) |*slot| if (slot.stmt) |st| if (slot.hash == hash) {
-            if (!std.mem.eql(u8, std.mem.span(sqlite3_sql(st) orelse continue), sql)) continue;
-            slot.stmt = null;
-            return st;
-        };
+        for (&k.slots) |*s| {
+            const h = s.handle orelse continue;
+            if (s.hash != hash or !std.mem.eql(u8, std.mem.span(sqlite3_sql(h)), sql)) continue;
+            s.handle = null;
+            return h;
+        }
         return null;
     }
 
-    fn give(c: *Cache, st: *sqlite3_stmt) void {
-        // Ends the statement's read of the database and frees the text bound to it.
-        _ = sqlite3_reset(st);
-        _ = sqlite3_clear_bindings(st);
-        const sql = sqlite3_sql(st) orelse return finalize(st);
-        var into = &c.slots[0];
-        for (&c.slots) |*slot| {
-            if (slot.stmt == null) {
-                into = slot;
+    fn give(k: *Kept, handle: *sqlite3_stmt) void {
+        // Its last error, if any, was reported by `step`. Bound texts are copies: free them.
+        _ = sqlite3_reset(handle);
+        _ = sqlite3_clear_bindings(handle);
+        var to = &k.slots[0];
+        for (&k.slots) |*s| {
+            if (s.handle == null) {
+                to = s;
                 break;
             }
-            if (slot.used < into.used) into = slot;
+            if (s.used < to.used) to = s;
         }
-        if (into.stmt) |old| finalize(old);
-        c.clock += 1;
-        into.* = .{ .hash = std.hash.Wyhash.hash(0, std.mem.span(sql)), .stmt = st, .used = c.clock };
-    }
-
-    fn finalize(st: *sqlite3_stmt) void {
-        _ = sqlite3_finalize(st);
-    }
-
-    fn clear(c: *Cache) void {
-        for (&c.slots) |*slot| if (slot.stmt) |st| finalize(st);
-        c.slots = @splat(.{});
+        if (to.handle) |old| _ = sqlite3_finalize(old);
+        k.clock += 1;
+        to.* = .{ .hash = std.hash.Wyhash.hash(0, std.mem.span(sqlite3_sql(handle))), .used = k.clock, .handle = handle };
     }
 };
 
 /// One connection. Not thread-safe: callers serialise access (`Store` holds a mutex).
 pub const Db = struct {
     handle: *sqlite3,
-    cache: *Cache,
+    kept: *Kept,
 
     /// Open (creating if needed) the database at `path`; `":memory:"` for a private
     /// in-memory database.
@@ -113,17 +104,19 @@ pub const Db = struct {
             }
             return error.SqliteFailed;
         }
-        const cache = std.heap.c_allocator.create(Cache) catch {
+        const kept: *Kept = @ptrCast(@alignCast(sqlite3_malloc64(@sizeOf(Kept)) orelse {
             _ = sqlite3_close_v2(h.?);
             return error.SqliteFailed;
-        };
-        cache.* = .{};
-        return .{ .handle = h.?, .cache = cache };
+        }));
+        kept.* = .{};
+        return .{ .handle = h.?, .kept = kept };
     }
 
     pub fn close(db: Db) void {
-        db.cache.clear();
-        std.heap.c_allocator.destroy(db.cache);
+        for (db.kept.slots) |s| if (s.handle) |st| {
+            _ = sqlite3_finalize(st);
+        };
+        sqlite3_free(db.kept);
         _ = sqlite3_close_v2(db.handle);
     }
 
@@ -132,9 +125,9 @@ pub const Db = struct {
         if (sqlite3_exec(db.handle, sql.ptr, null, null, null) != SQLITE_OK) return db.fail(sql);
     }
 
-    /// One statement, compiled now or kept from an earlier use. `Stmt.deinit` gives it back.
+    /// One statement, compiled now or kept from an earlier use (`Stmt.deinit`).
     pub fn prepare(db: Db, sql: []const u8) Error!Stmt {
-        if (db.cache.take(sql)) |st| return .{ .db = db, .handle = st };
+        if (db.kept.take(sql)) |h| return .{ .db = db, .handle = h };
         var s: ?*sqlite3_stmt = null;
         if (sqlite3_prepare_v3(db.handle, sql.ptr, @intCast(sql.len), SQLITE_PREPARE_PERSISTENT, &s, null) != SQLITE_OK) return db.fail(sql);
         return .{ .db = db, .handle = s.? };
@@ -164,8 +157,9 @@ pub const Stmt = struct {
     db: Db,
     handle: *sqlite3_stmt,
 
+    /// Done with it for now; the connection keeps it for the next `prepare` of the same SQL.
     pub fn deinit(st: Stmt) void {
-        st.db.cache.give(st.handle);
+        st.db.kept.give(st.handle);
     }
 
     pub fn bindAll(st: Stmt, args: anytype) Error!void {
@@ -211,6 +205,49 @@ pub const Stmt = struct {
     }
 };
 
+test "statements are kept: reused, cleared, compiled again after a schema change, bounded" {
+    const db = try Db.open(":memory:");
+    defer db.close();
+    try db.exec("CREATE TABLE t (a TEXT, n INTEGER); INSERT INTO t VALUES ('x', 1), ('y', 2);");
+    const sql = "SELECT * FROM t WHERE n >= ? ORDER BY n";
+    const first = try db.prepare(sql);
+    try first.bindAll(.{1});
+    try std.testing.expect(try first.step());
+    // The same SQL while the first is in use is a statement of its own.
+    const other = try db.prepare(sql);
+    try std.testing.expect(other.handle != first.handle);
+    try other.bindAll(.{2});
+    try std.testing.expect(try other.step());
+    try std.testing.expectEqual(@as(i64, 2), other.int(1));
+    try std.testing.expect(try first.step());
+    try std.testing.expectEqual(@as(i64, 2), first.int(1));
+    other.deinit();
+    first.deinit();
+
+    // Used again it starts over, with nothing bound.
+    const again = try db.prepare(sql);
+    try std.testing.expect(again.handle == first.handle or again.handle == other.handle);
+    try std.testing.expect(!try again.step());
+    again.deinit();
+
+    // A statement that failed can be used again; one left half read blocks nothing.
+    try db.exec("CREATE UNIQUE INDEX one ON t (n)");
+    try std.testing.expectError(error.SqliteFailed, db.run("INSERT INTO t (n) VALUES (?)", .{2}));
+    try db.run("INSERT INTO t (n) VALUES (?)", .{3});
+    try db.exec("ALTER TABLE t ADD COLUMN b TEXT DEFAULT 'new'; DROP INDEX one;");
+    const after = try db.prepare(sql);
+    try after.bindAll(.{3});
+    try std.testing.expect(try after.step());
+    const b = (try after.text(std.testing.allocator, 2)).?;
+    defer std.testing.allocator.free(b);
+    try std.testing.expectEqualStrings("new", b);
+    after.deinit();
+
+    var buf: [64]u8 = undefined;
+    for (0..3 * Kept.max) |i| try db.run(try std.fmt.bufPrint(&buf, "SELECT {d}", .{i}), .{});
+    try db.exec("DROP TABLE t; VACUUM;");
+}
+
 test "sqlite round trip" {
     const testing = std.testing;
     const db = try Db.open(":memory:");
@@ -231,51 +268,4 @@ test "sqlite round trip" {
     try testing.expect(!try st.step());
 
     try testing.expectError(error.SqliteFailed, db.exec("NOT SQL"));
-}
-
-test "statements are kept: used again, twice at once, after a schema change, and evicted" {
-    const testing = std.testing;
-    const db = try Db.open(":memory:");
-    defer db.close();
-    try db.exec("CREATE TABLE t (k INTEGER PRIMARY KEY, s TEXT)");
-    for (1..4) |k| try db.run("INSERT INTO t VALUES (?, ?)", .{ k, "x" });
-    // A constraint failure does not spoil the statement for the next use.
-    try testing.expectError(error.SqliteFailed, db.run("INSERT INTO t VALUES (?, ?)", .{ 3, "x" }));
-    try db.run("INSERT INTO t VALUES (?, ?)", .{ 4, "y" });
-
-    const sql = "SELECT k, s FROM t WHERE k >= ? ORDER BY k";
-    const first = try db.prepare(sql);
-    try first.bindAll(.{2});
-    try testing.expect(try first.step());
-    {
-        const second = try db.prepare(sql);
-        defer second.deinit();
-        try testing.expect(second.handle != first.handle);
-        try second.bindAll(.{4});
-        try testing.expect(try second.step());
-        try testing.expectEqual(@as(i64, 4), second.int(0));
-    }
-    try testing.expect(try first.step());
-    try testing.expectEqual(@as(i64, 3), first.int(0));
-    first.deinit();
-
-    // Kept without its old binding: nothing is >= NULL.
-    {
-        const again = try db.prepare(sql);
-        defer again.deinit();
-        try testing.expect(!try again.step());
-    }
-    try db.exec("ALTER TABLE t ADD COLUMN more TEXT DEFAULT 'm'; CREATE INDEX by_s ON t (s);");
-    {
-        const after = try db.prepare("SELECT more FROM t WHERE s = ?");
-        defer after.deinit();
-        try after.bindAll(.{"y"});
-        try testing.expect(try after.step());
-    }
-    // An idle statement does not keep a table from being dropped.
-    try db.exec("DROP INDEX by_s");
-    var buf: [64]u8 = undefined;
-    for (0..Cache.size * 2) |i| try db.run(try std.fmt.bufPrint(&buf, "UPDATE t SET s = 'z' WHERE k = {d}", .{i}), .{});
-    try db.run("INSERT INTO t (k, s) VALUES (?, ?)", .{ 99, "last" });
-    try testing.expectEqual(@as(usize, 1), db.changes());
 }
