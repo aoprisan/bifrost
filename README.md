@@ -44,6 +44,7 @@ pub fn handle(ctx: *bf.Ctx, in: Op.Input) Op.Result { ... }
 | Errors | Zig error sets become problem+json, with `.next` hints and `.paths` pointers. A bad input gives `invalid_input` with the pointer to the first bad member. |
 | Store | SQLite: versioned JSON records through `ctx.read / list / insert / update / delete`. |
 | Queries | `ctx.query(Order, .{ .where = .{ .customer = c, .total = .{ .gte = 100 } }, .order_by = .created_ns, .desc = true, .after = in.cursor, .limit = 20 })` returns one page and the cursor of the next. `pub const indexes = .{.{ .customer, .created_ns }};` on the record type keeps it fast as the table grows. |
+| Scheduled ops | Ops declared with `.every_ms = 1000` are called by the server itself, once in each interval even if it dies in between, for work that is due at a time. Clients cannot call them. |
 | Jobs | Ops declared with `.job = true` answer 202 `job_started`. Their status is at `/_agent/jobs/{id}`, as JSON or server-sent events. Handlers report progress with `ctx.progress`. |
 | Approvals | Ops with `money` or `irreversible` effects wait for a human: 202 `approval_required`, then `<app> approvals approve ID`. The running server makes the call. |
 | Cost budgets | An op declares `.cost = N`, and `ServeOptions.cost_budget` caps what each caller spends per window (429 `budget_exceeded`). `caller_of` decides who the caller is. |

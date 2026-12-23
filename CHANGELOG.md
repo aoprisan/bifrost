@@ -5,6 +5,8 @@ versions: [docs/compatibility.md](docs/compatibility.md).
 
 ## Unreleased
 
+- Scheduled ops: with `.every_ms = 1000` the server calls an op itself once in each interval, for
+  work that is due at a time (`host.Route.every_ns` for galdr, `Harness.runSchedules` in tests).
 - Writes at the same time share one wait for the disk (`ServeOptions.group_commit`, on): 2.4 times
   as many writes per second as 0.10.0 with 32 connections, 7 times on a disk that takes 2 ms
   ([docs/bench.md](docs/bench.md)). A call is still answered only when its writes are on the disk,

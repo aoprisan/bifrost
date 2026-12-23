@@ -245,6 +245,8 @@ and record: `python3 tests/upgrade.py record OLD/zig-out/bin/invoicing v0.11.0`.
   100,000 records, that allowed about 3,500 requests per second with 10% writes, or 9,000 with
   `.trace = .writes`, and 2,300 writes ([bench.md](bench.md)). Yours depend on your ops and disk:
   watch the rate of `bifrost_store_hold_seconds_sum`.
+- Ops with `.every_ms` run one after another, each as a call of its own. Those that find nothing to
+  do cost a read. A failure is in the log and in `bifrost_calls_total`, and keeps its trace.
 - Ops that only read run beside the others, at most `readers` (4) at once. One that also writes
   holds up the rest while it reads: about 0.1 s per 100,000 records, also as a job. Read by an
   index or a page at a time.

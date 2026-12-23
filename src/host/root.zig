@@ -104,6 +104,14 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const App, options: Serve
     var approver = try io.concurrent(runApprovals, .{ io, gpa, &a });
     defer approver.cancel(io) catch {};
 
+    // Scheduled ops, on both transports.
+    const schedule = try gpa.alloc(Scheduled, a.routes.len);
+    defer gpa.free(schedule);
+    @memset(schedule, .{});
+    var clockwork: ?std.Io.Future(std.Io.Cancelable!void) = null;
+    if (a.hasSchedules()) clockwork = try io.concurrent(runSchedule, .{ io, gpa, &a, schedule });
+    defer if (clockwork) |*c| c.cancel(io) catch {};
+
     switch (options.transport) {
         .httpz => return Transport.serve(io, gpa, &a, o),
         .std_io => {
@@ -155,6 +163,15 @@ fn runApprovals(io: std.Io, gpa: std.mem.Allocator, app: *const App) std.Io.Canc
     while (true) {
         _ = app.runApproved(gpa) catch |err| log.err("running an approved call failed: {s}", .{@errorName(err)});
         if (app.store.stopping.load(.acquire)) return error.Canceled;
+        try io.sleep(.fromNanoseconds(job_poll_ns), .awake);
+    }
+}
+
+/// Runs the scheduled ops (`Route.every_ns`) as they come due, until canceled.
+fn runSchedule(io: std.Io, gpa: std.mem.Allocator, app: *const App, state: []Scheduled) std.Io.Cancelable!void {
+    while (true) {
+        if (app.store.stopping.load(.acquire)) return error.Canceled;
+        _ = app.runSchedules(gpa, state) catch |err| log.err("running scheduled ops failed: {s}", .{@errorName(err)});
         try io.sleep(.fromNanoseconds(job_poll_ns), .awake);
     }
 }
@@ -696,6 +713,29 @@ pub const Route = struct {
     /// for a client frame with the connection at hand (`Tx.subscribe`, `Tx.reply`).
     /// Not served at `/op`, over MCP or REST.
     live: bool = false,
+    /// The server itself calls the op with input `{}` once in each interval of this many
+    /// nanoseconds, counted from 1970 (`App.runSchedules`); null for never. No client can
+    /// call such an op. `call` must accept `{}`.
+    every_ns: ?i64 = null,
+
+    /// No client can call it at `/op`, over MCP or REST.
+    pub fn internal(r: Route) bool {
+        return r.live or r.every_ns != null;
+    }
+};
+
+/// How far a scheduled op got (`App.runSchedules`). Kept in memory: after a restart the
+/// interval under way is tried again, and its key finds what the last server did.
+pub const Scheduled = struct {
+    /// The start of the last interval whose call ended, in nanoseconds since 1970.
+    done: i64 = std.math.minInt(i64),
+    /// The interval whose call failed and is to be tried again, not before `retry_at`.
+    failing: i64 = std.math.minInt(i64),
+    retry_at: i64 = 0,
+    wait_ns: i64 = 0,
+
+    pub const first_retry_ns: i64 = std.time.ns_per_s;
+    pub const last_retry_ns: i64 = std.time.ns_per_min;
 };
 
 /// A cost budget (contract sections 3 and 4): each caller (`Request.caller`) may spend
@@ -1753,6 +1793,78 @@ pub const App = struct {
         return true;
     }
 
+    fn hasSchedules(app: *const App) bool {
+        for (app.routes) |r| if (r.every_ns != null) return true;
+        return false;
+    }
+
+    /// Call every scheduled op (`Route.every_ns`) whose current interval has not had its
+    /// call yet, one after another, and return how many calls changed something. `serve`
+    /// does this every `job_poll_ns`; `state` has one entry per route and is the caller's
+    /// to keep between calls. `gpa` backs one arena per call.
+    ///
+    /// - The Idempotency-Key is `schedule:{op}:{start of the interval in ms}`, so an
+    ///   interval's changes are made once, also when the server dies in between.
+    /// - Intervals that passed while the server was down or busy are skipped: the op gets
+    ///   one call and does what is due by `Call.now_ns`.
+    /// - A call that changes nothing leaves nothing: no key, no trace, no wait for the
+    ///   disk. An op that looks for work every second costs one read when there is none.
+    /// - One that fails with a retryable problem is called again for the same interval,
+    ///   after 1 s and up to 60 s, until the next begins. Any other problem ends it.
+    pub fn runSchedules(app: *const App, gpa: std.mem.Allocator, state: []Scheduled) !usize {
+        std.debug.assert(state.len == app.routes.len);
+        var n: usize = 0;
+        for (app.routes, state) |r, *s| {
+            const every = r.every_ns orelse continue;
+            if (app.store.stopping.load(.acquire)) return n;
+            const now = app.nowNs();
+            const start = @divFloor(now, every) * every;
+            // Equal, or the clock was set back: wait until it is past what was done.
+            if (start <= s.done) continue;
+            if (s.failing == start and now < s.retry_at) continue;
+            var arena_state: std.heap.ArenaAllocator = .init(gpa);
+            defer arena_state.deinit();
+            switch (try app.runScheduled(arena_state.allocator(), r, start)) {
+                .idle => s.done = start,
+                .changed => {
+                    s.done = start;
+                    n += 1;
+                },
+                .again => {
+                    s.wait_ns = if (s.failing == start) @min(s.wait_ns * 2, Scheduled.last_retry_ns) else Scheduled.first_retry_ns;
+                    s.failing = start;
+                    s.retry_at = app.nowNs() +| s.wait_ns;
+                },
+            }
+        }
+        return n;
+    }
+
+    fn runScheduled(app: *const App, arena: std.mem.Allocator, r: Route, start: i64) !enum { idle, changed, again } {
+        var trace_buf: [trace_len]u8 = undefined;
+        const trace = app.newTraceId(&trace_buf);
+        const key = try std.fmt.allocPrint(arena, "schedule:{s}:{d}", .{ r.name, @divFloor(start, std.time.ns_per_ms) });
+        const started = std.Io.Clock.real.now(app.io).nanoseconds;
+        var rec: Recording = .{ .quiet = true };
+        const res = res: {
+            app.lockForCall();
+            defer app.unlockAfterCall();
+            break :res app.execute(arena, r, .live, "{}", key, trace, null, null, null, &rec) catch |err| {
+                var p = Problem.framework(500, "internal", "Internal error");
+                p.detail = @errorName(err);
+                p.retryable = true;
+                break :res try problemResponse(arena, trace, p);
+            };
+        };
+        if (rec.interrupted) return .again; // the next server goes on with it
+        if (res.status == 200 and (rec.idle or res.replayed)) return .idle;
+        app.record(arena, trace, r.name, "live", "{}", key, started, res, rec, null);
+        if (res.status == 200) return .changed;
+        const again = res.status >= 500 or try isRetryable(arena, res.body);
+        log.warn("scheduled {s} failed{s}: {s}", .{ r.name, if (again) ", to be tried again" else "", res.body });
+        return if (again) .again else .idle;
+    }
+
     /// How often a job is started when the process dies during each run. Then it fails with
     /// `job_abandoned`, or a job that kills the server would do so forever, and keep the
     /// jobs behind it from running. Below systemd's default of five starts.
@@ -1953,6 +2065,10 @@ pub const App = struct {
         /// Set by the caller: it waits for the disk itself, after it let go of the store
         /// lock, so the call's commit need not (flush.zig).
         may_defer: bool = false,
+        /// Set by the caller: a call that changes nothing leaves nothing (`runSchedules`),
+        /// and is then `idle`.
+        quiet: bool = false,
+        idle: bool = false,
         /// Set by the caller: whose budget the call spends (`awaitBudget`).
         budget: ?[]const u8 = null,
         /// The subject of a call refused before its body said who made it (`ownerOf`).
@@ -2003,7 +2119,7 @@ pub const App = struct {
 
         const seed = id_seed orelse key orelse try app.randomHex(arena, 16);
         const now: i64 = now_ns orelse @intCast(std.Io.Clock.real.now(app.io).nanoseconds);
-        const inputs = .{ .job_id = rec.job_id, .budget = rec.budget };
+        const inputs = .{ .job_id = rec.job_id, .budget = rec.budget, .quiet = rec.quiet };
         const may_defer = for_real and rec.may_defer and !app.hold_lock;
         var deferred = false;
         defer if (deferred) app.store.sync(true);
@@ -2100,13 +2216,17 @@ pub const App = struct {
         };
         defer if (!done) app.store.rollback();
         if (tx.interrupted) return interrupted(arena, trace, rec);
-        rec.* = .{ .id_seed = tx.id_seed, .now_ns = now, .reads = tx.observed.items, .executed = true, .externals = tx.calls.items, .job_id = inputs.job_id, .budget = inputs.budget, .issued = tx.issued.items };
+        rec.* = .{ .id_seed = tx.id_seed, .now_ns = now, .reads = tx.observed.items, .executed = true, .externals = tx.calls.items, .job_id = inputs.job_id, .budget = inputs.budget, .issued = tx.issued.items, .quiet = inputs.quiet };
         const data, const next_cursor = switch (outcome) {
             .err => |p| return problemResponse(arena, trace, p),
             .ok => |ok| .{ ok.data, ok.next_cursor },
         };
         // A trace lists applied effects only; a plan applies none (contract section 9).
         if (mode == .live) rec.effects = try tx.effects();
+        if (rec.quiet and tx.writes.items.len == 0 and tx.attempts.items.len == 0 and tx.calls.items.len == 0 and tx.issued.items.len == 0 and tx.notices.items.len == 0) {
+            rec.idle = true;
+            return .{ .status = 200, .body = "" };
+        }
 
         switch (mode) {
             .live => {
@@ -2577,9 +2697,9 @@ pub const App = struct {
     }
 
     /// The route named `name`, if served.
-    /// Live-channel ops (`Route.live`) are not found: they are not called this way.
+    /// Live-channel and scheduled ops are not found: they are not called this way.
     pub fn find(app: *const App, name: []const u8) ?Route {
-        for (app.routes) |r| if (!r.live and std.mem.eql(u8, r.name, name)) return r;
+        for (app.routes) |r| if (!r.internal() and std.mem.eql(u8, r.name, name)) return r;
         return null;
     }
 
@@ -2646,8 +2766,8 @@ pub const App = struct {
         const resource = name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
         for (app.routes) |r| {
             if (out.items.len == 3) break;
-            // Live-channel commands cannot be called as operations: never suggest one.
-            if (r.live) continue;
+            // Live-channel commands and scheduled ops cannot be called: never suggest one.
+            if (r.internal()) continue;
             const same_resource = resource.len > 0 and std.mem.startsWith(u8, r.name, resource) and
                 r.name.len > resource.len and r.name[resource.len] == '.';
             if (same_resource or editDistanceAtMost(name, r.name, 3)) {
@@ -2688,7 +2808,7 @@ pub fn replay(io: std.Io, routes: []const Route, arena: std.mem.Allocator, trace
     const t = (std.json.parseFromSliceLeaky(std.json.Value, arena, trace_json, .{}) catch return error.BadTrace).object;
     if (!(t.get("replayable") orelse return error.BadTrace).bool) return error.NotReplayable;
     const probe: App = .{ .io = io, .routes = routes, .store = undefined };
-    const r = probe.find(t.get("op").?.string) orelse return error.UnknownOp;
+    const r = probe.findAny(t.get("op").?.string) orelse return error.UnknownOp;
     const mode = std.meta.stringToEnum(Mode, t.get("mode").?.string) orelse return error.NotReplayable;
 
     var store = try Store.open(":memory:");

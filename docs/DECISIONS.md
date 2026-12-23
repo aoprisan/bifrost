@@ -3,6 +3,21 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-23: Scheduled ops: `.every_ms` (`host.Route.every_ns`), called by the server itself.
+  - Work that is due at a time had no good place. A task's `Feed` writes are no call: not flushed to
+    disk, not repeatable by key, not replayable, and what they read may have changed when they
+    write. A client polling an op depends on that client.
+  - A tick is an ordinary live call, in the store lock, with the key
+    `schedule:{op}:{start of the interval in ms}`. So ids and outside keys are stable, an
+    interval's changes are made once, and a trace of it replays.
+  - A tick that changed nothing stores nothing, not even its key: calling it again is harmless, and
+    a second-by-second look for work would otherwise leave 86,400 rows a day.
+  - Missed intervals are skipped, not made up for. An op finds what is due by time, so one call
+    does it, and a server that was down for a day does not start with a day of calls.
+  - Closed to clients, because `{}` from anybody would be a way to run it early, and because there
+    is no caller to authenticate. `money` and `irreversible` are refused: nobody is there to approve.
+  - One after another, in declaration order. An op that waits long for an outside service delays
+    the others; put that work in a job.
 - 2026-12-23: Calls at the same time share one wait for the disk (`ServeOptions.group_commit`).
   - A call used to hold the store lock while its commit was flushed, so writes per second were at
     most one per flush. Now it commits without a flush (`synchronous = NORMAL`, which leaves the
