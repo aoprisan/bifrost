@@ -301,8 +301,8 @@ To mount your own public frontend, pass this field to `bf.run` or `bf.serve`:
 },
 ```
 
-Use a dedicated prefix without a trailing slash and absolute asset URLs
-such as `/ui/app.js`. GET requests to the prefix (with or without a slash)
+Use `"/"` for a page at the root, or a prefix without a trailing slash, and absolute
+asset URLs such as `/ui/app.js`. GET requests to the prefix (with or without a slash)
 serve index.html. Other paths match relative file names literally. With
 `.spa = true`, extensionless paths with a bare `text/html` entry in Accept
 also serve index.html. API routes take precedence. Files are public and

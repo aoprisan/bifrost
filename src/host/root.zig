@@ -254,7 +254,7 @@ pub const Docs = struct {
 const default_in_doubt_ns = 10 * std.time.ns_per_min;
 
 pub const ServeOptions = struct {
-    /// Optional public files on a dedicated URL prefix.
+    /// Optional public files below a URL prefix, or at `/`.
     site: ?Site = null,
     /// IPv4 or IPv6 literal to bind.
     address: []const u8 = "127.0.0.1",
