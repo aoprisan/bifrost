@@ -73,13 +73,13 @@ python3 tests/economy.py fehu=PATH bifrost=zig-out/bin/economy galdr=PATH
 
 Transfers per second, each answered only when it is on the disk: the median of three runs by turns,
 on a shared machine with 4 cores that also ran the clients (2026-12-23). Runs differed by up to a
-factor of 1.7, and fehu's single client by 2.8, so read them as sizes.
+factor of 1.6, so read them as sizes.
 
 | Connections | fehu (Rust) | bifrost (Zig) | galdr (Roc) |
 | --- | --- | --- | --- |
-| 1 | 914 | 563 | 473 |
-| 32 | 6,938 | 1,398 | 1,135 |
-| 128 | 8,015 | 1,350 | 1,019 |
+| 1 | 740 | 554 | 525 |
+| 32 | 6,205 | 1,402 | 1,023 |
+| 128 | 7,402 | 1,287 | 996 |
 
 fehu keeps its state in memory and writes a journal. bifrost and galdr write six records per
 transfer to SQLite, one call after another, with the answer kept for retries and a trace. They
