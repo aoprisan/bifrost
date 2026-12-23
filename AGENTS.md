@@ -16,6 +16,7 @@ src/host/rest.zig   REST bindings: rules, route matching, input assembly, REST r
 src/host/live.zig   the live channel: WebSocket hub, presence, notices after commit
 src/host/store.zig  SQLite records, Tx (reads, writes, derived ids), plans, idempotency rows
 src/host/query.zig  filters, order, cursors and indexes behind Tx.select and Ctx.query
+src/host/flush.zig  group commit: one fsync of the log for every call that waits
 src/host/lock.zig   which process serves a database: a lock file beside it
 src/host/metrics.zig Prometheus metrics (`ServeOptions.metrics`)
 src/host/migrate.zig migrations: changing stored records once, before the server starts
@@ -77,6 +78,8 @@ sim/norn            separate package: a bifrost server and clients in a norn wor
 | `just walkthrough` | `tests/walkthrough.py`: the README's "Getting started" in a fresh app, its contract snapshot and its generated guide. |
 | `just doctor` | Installed tools against the versions CI uses. |
 | `just bench` | `bench/`: latency of reads and writes at a fixed rate, with and without slow outside calls (`docs/bench.md`). |
+| `just bench-compare BASE NEW` | Two builds of `bench/` by turns, also with slower flushes (`--sync-ms`). |
+| `just power-loss` | `tests/power_loss.py`: cuts the power of a server under writes and looks for every answered one. |
 | `just bench-matrix` | The target workload of `docs/bench.md` with 100,000 records, lock and CPU use, and the highest rates (about 8 minutes). |
 
 Run `just check && just test` after every change. Never declare a milestone done with

@@ -131,6 +131,12 @@ crash transport="httpz" port="8098":
     zig build crash --prefix zig-out/crash
     python3 tests/crash.py zig-out/crash/bin/crash {{transport}} {{port}}
 
+# Pull the plug on a server under writes and look for every answered one on the disk
+# (tests/power_loss.py). Linux, needs `cc`. Port 8099.
+power-loss rounds="6":
+    zig build bench -Doptimize=ReleaseSafe --prefix zig-out/bench
+    python3 tests/power_loss.py zig-out/bench/bin/bench {{rounds}}
+
 # Two users, an anonymous caller and an operator try what each may do (tests/access.py),
 # on both transports, one after the other. Port 8097.
 access:
@@ -154,6 +160,11 @@ bench transport="httpz" seconds="5":
 bench-matrix transport="httpz" runs="3" seconds="3":
     zig build bench -Doptimize=ReleaseSafe --prefix zig-out/bench
     python3 bench/matrix.py zig-out/bench/bin/bench {{transport}} {{runs}} {{seconds}}
+
+# Builds of the benchmark server against each other, by turns (bench/compare.py), e.g.
+# `just bench-compare old/bench zig-out/bench/bin/bench --sync-ms 2`
+bench-compare *args:
+    python3 bench/compare.py {{args}}
 
 # README.md's walkthrough in a fresh app, on bifrost as packaged from this checkout (port 8080)
 walkthrough:

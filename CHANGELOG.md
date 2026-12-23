@@ -5,6 +5,14 @@ versions: [docs/compatibility.md](docs/compatibility.md).
 
 ## Unreleased
 
+- Writes at the same time share one wait for the disk (`ServeOptions.group_commit`, on): 2.4 times
+  as many writes per second as 0.10.0 with 32 connections, 7 times on a disk that takes 2 ms
+  ([docs/bench.md](docs/bench.md)). A call is still answered only when its writes are on the disk,
+  but others can see them up to one flush earlier.
+- Prepared statements are kept: a fifth more calls per second when each is a write or leaves a trace.
+- Requests with a credential no longer write at each call; `ctx.lastSeen` is exact to the second.
+- `just power-loss` cuts the power of a server under writes and looks for every answered one;
+  `just bench-compare` measures two builds by turns.
 - `ServeOptions.site` can be served at the root: `.prefix = "/"`. Ops and the server's own
   paths come first.
 - `examples/garden` is no longer a port of a game's server but an app of its own, with a web

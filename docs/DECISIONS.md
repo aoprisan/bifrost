@@ -3,6 +3,28 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-23: Calls at the same time share one wait for the disk (`ServeOptions.group_commit`).
+  - A call used to hold the store lock while its commit was flushed, so writes per second were at
+    most one per flush. Now it commits without a flush (`synchronous = NORMAL`, which leaves the
+    commit in the write-ahead log), lets go of the lock, and waits until one `fsync` of the log
+    has covered its commit. Whoever comes first makes that `fsync` for everyone committed so far
+    (`flush.zig`).
+  - The promise is the same: no call is answered before its writes are on the disk, and neither
+    is a retry that repeats an answer. New is what others see: a read or a live notice may show
+    a write up to one flush before it is on the disk. After a power loss that write may be gone,
+    and its caller never had an answer.
+  - Commits that nobody waits for with the lock free still flush by themselves: calls that went
+    outside, plans' commits, jobs, approvals.
+  - A flush that fails cannot be tried again: the kernel may have dropped the pages and report
+    success the next time. From then on writes answer 500 and `/_agent/health` 503 until the
+    server is started again and SQLite has read the log.
+  - `just power-loss` checks it: a library under the server keeps a copy of what was flushed,
+    the server is killed under writes, and every answered write must be in the copy.
+- 2026-12-23: Prepared statements are kept, 96 per connection, the least recently used leaving
+  first. SQLite was compiling about a dozen statements per call. An index that is gone now shows
+  at a statement's first step instead of when it is prepared; `Store.select` handles both.
+- 2026-12-23: A credential is looked up on a reader, and `last seen` is written at most once a
+  second per subject. It was a write under the lock for every request with a token, reads too.
 - 2026-12-23: `examples/garden` is an app of its own instead of a port of the Garden game's server.
   - The port proved that bifrost could take over an existing API. It had done that, and an example
     that copies another product's routes, words and rules teaches little about designing one.

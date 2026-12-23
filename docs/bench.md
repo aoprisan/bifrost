@@ -249,3 +249,31 @@ At 500 requests per second, 10% writes, over 32 connections, Roc ops answer with
 p99 7.4 ms (Zig: 1.3 and 6.4).
 
 Many outside calls at once: see `docs/DECISIONS.md`, 2026-12-22, operating a server.
+
+## 2026-12-23: writes share the wait for the disk
+
+`just bench-compare BASE NEW` runs two builds by turns on the same data, so a change of the
+machine's speed meets both. Here: 32 connections at full rate, 100,000 records, httpz, median of
+three, the machine above. "Statements" keeps prepared statements; "group" also shares flushes
+(`group_commit`). Requests per second, and p99 in ms:
+
+| Traces | Requests | 0.10.0 | Statements | Group |
+| --- | --- | --- | --- | --- |
+| all | writes | 1,059 (113.5) | 1,302 | 2,286 (42.3) |
+| all | reads, 10% writes | 3,184 | 3,808 | 4,964 |
+| all | one record | 5,128 | 6,226 | |
+| writes | writes | 958 (116.7) | 1,172 | 2,521 (37.5) |
+| writes | reads, 10% writes | 7,938 | 8,970 | 11,990 |
+
+A flush takes 0.1 ms on this virtual disk. With 2 ms added to each (`--sync-ms 2`), as on a
+network disk:
+
+| Requests | 0.10.0 | Group |
+| --- | --- | --- |
+| writes | 292 (340.0) | 2,068 (39.8) |
+| reads, 10% writes | 2,962 | 12,175 |
+
+- One connection gains nothing from sharing, only from the statements: 705 to 802 writes per second.
+- The first column is below the one of 2026-12-22 (1,572 to 2,046 writes): another machine of
+  the same kind. Compare within a table.
+- A page cache of 16 MB instead of 2 made no difference that could be measured, and was left out.
