@@ -79,6 +79,8 @@ conformance transport="httpz":
     just garden {{transport}}
     # The quotes example: app tasks, memory records, live topics, quiet reads, SIGTERM.
     just quotes {{transport}}
+    # The economy: rules, races, a random walk whose answers fehu's gave, kills.
+    just economy {{transport}}
 
 # The shared garden (examples/garden) end to end on a fresh server on :8787: its page,
 # invitations, races, the live WebSocket (`just garden std_io` on the std.Io transport)
@@ -93,6 +95,12 @@ garden transport="httpz":
     trap 'kill $pid 2>/dev/null; rm -rf "$dir"' EXIT
     for _ in $(seq 50); do curl -sf --noproxy '*' http://localhost:8787/api/health >/dev/null && break; sleep 0.1; done
     python3 tests/garden_live.py http://localhost:8787 "$code"
+
+# The economy example (examples/economy) end to end on fresh databases on :8788
+# (`just economy std_io` on the std.Io transport)
+economy transport="httpz":
+    zig build -Doptimize=ReleaseSafe
+    TRANSPORT={{transport}} python3 tests/economy.py bifrost=zig-out/bin/economy
 
 # The quotes example (examples/quotes) end to end: its fake source on :9100, the server
 # on :8090, tests/quotes.hurl and tests/quotes_live.py (`just quotes std_io`)

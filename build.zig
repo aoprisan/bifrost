@@ -73,6 +73,19 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(garden);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = garden.root_module })).step);
 
+    // A game's economy: conserved money, goods, jobs and rewards (docs/economy.md).
+    const economy = b.addExecutable(.{
+        .name = "economy",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/economy/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "bifrost", .module = bifrost }},
+        }),
+    });
+    b.installArtifact(economy);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = economy.root_module })).step);
+
     // A septar-shaped quote server: app tasks, memory records, live topics (docs/feeds.md).
     const quotes = b.addExecutable(.{
         .name = "quotes",

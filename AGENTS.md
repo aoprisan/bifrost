@@ -29,6 +29,7 @@ src/testing.zig     bf.testing.Harness: call/commit/replay ops and traces on hos
 src/cli/            the `bifrost` CLI: check, test, new op, contract diff (std only)
 examples/invoicing  reference app from agent-contract/reference-app/invoicing.md
 examples/garden     a shared garden: a whole app with its web page (docs/garden.md)
+examples/economy    a game's economy with fehu-economy's API (docs/economy.md)
 examples/quotes     a septar-shaped quote relay: app tasks, memory records, live topics
 src/host/feed.zig   app tasks (supervised, restarted, stopped on shutdown) and feed writes
 sim/norn            separate package: a bifrost server and clients in a norn world
@@ -68,6 +69,7 @@ sim/norn            separate package: a bifrost server and clients in a norn wor
 | `just example` | Runs the invoicing reference app on :8080. |
 | `just conformance` | Runs the agent-contract Hurl suite against the example (`just conformance std_io` on the std.Io transport), then `tests/rest.hurl`. |
 | `just garden` | `examples/garden` on :8787 and `tests/garden_live.py` (`just garden std_io`). |
+| `just economy` | `examples/economy` on :8788 and `tests/economy.py`: rules, races, answers equal to fehu's, kills (`just economy std_io`). |
 | `just quotes` | `examples/quotes` with its fake source: `tests/quotes.hurl`, `tests/quotes_live.py`, SIGTERM (`just quotes std_io`). |
 | `just rest` | `tests/rest.hurl` (the example's REST routes) on a fresh server (`just rest std_io`). |
 | `just test-norn` | `sim/norn`: a bifrost server and its clients under norn, through partitions and swarm faults. |
@@ -269,6 +271,15 @@ Design and the spike that motivated it: `docs/feeds.md`.
       (`docs/garden.md`); the port of the Garden game's server ended with v0.10.0. Sites can
       be served at `/`. Checked 2026-12-23 by its tests, `just garden` on both transports, and
       two people in a browser, one with a lost answer.
+
+- [x] **Writes together, and work at a time.** Prepared statements per connection, one flush of
+      the log for the calls that wait at the same moment (`src/host/flush.zig`), and scheduled
+      ops (`.every_ms`, `host.Route.every_ns`). Checked 2026-12-23 by `just bench-compare`,
+      `just power-loss` on both transports, and host and framework tests.
+
+- [x] **An economy.** `examples/economy` (`docs/economy.md`) serves fehu-economy's API. Checked
+      2026-12-23 by its tests and `just economy` on both transports, which gives the answers of
+      the Rust server.
 
 ## Definition of done
 

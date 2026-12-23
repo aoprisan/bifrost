@@ -237,7 +237,8 @@ routes with `h.request(.POST, "/todos", .{ .body = ..., .key = ... })`, and
 `examples/invoicing` is the full reference app. It shows reads with paging, `.next`
 hints, approvals, jobs with progress, costs and an outside service. `examples/garden`
 is a whole app with its web page: a shared garden's members, beds, seeds and noticeboard
-(`docs/garden.md`).
+(`docs/garden.md`), and `examples/economy` a game's backend with conserved money, goods, jobs
+that finish later and rewards (`docs/economy.md`).
 
 ## Modules
 
