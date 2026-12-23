@@ -235,8 +235,8 @@ routes with `h.request(.POST, "/todos", .{ .body = ..., .key = ... })`, and
 
 `examples/invoicing` is the full reference app. It shows reads with paging, `.next`
 hints, approvals, jobs with progress, costs and an outside service. `examples/garden`
-is a game's multiplayer server: accounts, CORS, WebSocket push and the rest of
-`docs/garden-port.md`.
+is a whole app with its web page: a shared garden's members, beds, seeds and noticeboard
+(`docs/garden.md`).
 
 ## Modules
 

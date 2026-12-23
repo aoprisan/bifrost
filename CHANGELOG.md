@@ -3,6 +3,13 @@
 Why things are as they are: [docs/DECISIONS.md](docs/DECISIONS.md). What stays the same between
 versions: [docs/compatibility.md](docs/compatibility.md).
 
+## Unreleased
+
+- `ServeOptions.site` can be served at the root: `.prefix = "/"`. Ops and the server's own
+  paths come first.
+- `examples/garden` is no longer a port of a game's server but an app of its own, with a web
+  page: a shared garden ([docs/garden.md](docs/garden.md)). The port is in v0.10.0.
+
 ## 0.10.0 (2026-12-22)
 
 **Look at these before upgrading**

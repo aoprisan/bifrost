@@ -27,7 +27,7 @@ src/host/sim.zig    host.Sim: simulated std.Io (no files/network, seeded entropy
 src/testing.zig     bf.testing.Harness: call/commit/replay ops and traces on host.Sim
 src/cli/            the `bifrost` CLI: check, test, new op, contract diff (std only)
 examples/invoicing  reference app from agent-contract/reference-app/invoicing.md
-examples/garden     the Garden game's Rust server, ported (docs/garden-port.md)
+examples/garden     a shared garden: a whole app with its web page (docs/garden.md)
 examples/quotes     a septar-shaped quote relay: app tasks, memory records, live topics
 src/host/feed.zig   app tasks (supervised, restarted, stopped on shutdown) and feed writes
 sim/norn            separate package: a bifrost server and clients in a norn world
@@ -261,6 +261,11 @@ Design and the spike that motivated it: `docs/feeds.md`.
       `just doctor`, `docs/compatibility.md`, and a database of this version for
       `just upgrade`. Reads beside other calls, records in doubt after a crash, Windows.
       Version 0.10.0 (checked 2026-12-22).
+
+- [x] **A shared garden.** `examples/garden` is an app of its own with a web page
+      (`docs/garden.md`); the port of the Garden game's server ended with v0.10.0. Sites can
+      be served at `/`. Checked 2026-12-23 by its tests, `just garden` on both transports, and
+      two people in a browser, one with a lost answer.
 
 ## Definition of done
 

@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Shared garden</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<p id="status" role="status" aria-live="polite" hidden></p>
+
+<main id="join" hidden>
+  <h1>Shared garden</h1>
+  <p>Ask an organiser for an invitation, then join here.</p>
+  <form id="join-form">
+    <label>Invitation code <input name="code" required autocomplete="off" autocapitalize="characters" maxlength="20"></label>
+    <label>Your name <input name="name" autocomplete="name" maxlength="40"></label>
+    <p class="hint">Signing in again with a new code? Leave your name empty.</p>
+    <button class="main">Join</button>
+  </form>
+</main>
+
+<div id="garden" hidden>
+  <header>
+    <h1 id="garden-name"></h1>
+    <p><span id="who"></span> · <span id="online"></span></p>
+  </header>
+  <main>
+    <section aria-labelledby="beds-h">
+      <h2 id="beds-h">Beds <span id="dry-count"></span></h2>
+      <ul id="beds"></ul>
+      <form id="bed-form" class="row organiser">
+        <label>Label <input name="label" required maxlength="6" size="6"></label>
+        <label>Days between waterings <input name="days" type="number" min="1" max="60" value="2" required></label>
+        <button>Add bed</button>
+      </form>
+    </section>
+    <section aria-labelledby="notices-h">
+      <h2 id="notices-h">Noticeboard</h2>
+      <form id="notice-form" class="row">
+        <label class="wide">New note <textarea name="text" required maxlength="500" rows="2"></textarea></label>
+        <button>Pin it</button>
+      </form>
+      <ul id="notices"></ul>
+    </section>
+    <section aria-labelledby="seeds-h">
+      <h2 id="seeds-h">Seed shelf</h2>
+      <ul id="seeds"></ul>
+      <form id="seed-form" class="row">
+        <label>Seed <input name="name" required maxlength="60"></label>
+        <label>Packets <input name="packets" type="number" min="1" max="100" value="1" required></label>
+        <label>Sow <input name="sow" maxlength="40" placeholder="March to May"></label>
+        <button>Put on shelf</button>
+      </form>
+      <form id="import-form" class="row organiser">
+        <label>Spreadsheet (name,packets,sow) <input name="file" type="file" accept=".csv,text/csv" required></label>
+        <button>Add all</button>
+      </form>
+    </section>
+    <section aria-labelledby="members-h">
+      <h2 id="members-h">Members</h2>
+      <ul id="members"></ul>
+      <form id="me-form" class="row">
+        <label>Your name <input name="name" required maxlength="40"></label>
+        <label>How to reach you <input name="contact" maxlength="80" placeholder="seen by every member"></label>
+        <button>Save</button>
+      </form>
+      <div class="row organiser">
+        <button id="invite">Invite a member</button>
+        <button id="invite-organiser">Invite an organiser</button>
+      </div>
+      <p id="invitation" hidden></p>
+      <button id="leave" class="quiet">Leave the garden</button>
+    </section>
+  </main>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>
