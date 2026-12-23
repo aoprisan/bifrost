@@ -11,6 +11,7 @@ const root = @import("root.zig");
 const queries = @import("query.zig");
 const claims_mod = @import("claims.zig");
 const live_mod = @import("live.zig");
+const flush = @import("flush.zig");
 
 pub const Error = error{ StoreFailed, OutOfMemory };
 
@@ -138,6 +139,8 @@ pub const Store = struct {
     durable: bool = true,
     /// What `sync` last asked of SQLite.
     syncing: bool = false,
+    /// Shares disk syncs between calls (`openFlusher`).
+    flusher: flush.Flusher = .{},
     /// Tables kept in memory (`markMemory`): in the attached in-memory database `mem`,
     /// never written to disk, empty after a restart.
     memory: [max_memory_tables][]const u8 = undefined,
@@ -292,17 +295,14 @@ pub const Store = struct {
         for (queries.parts(sel, cursor)) |part| {
             if (out.items.len >= sel.limit) break;
             const from = if (s.isMemory(table)) "mem.records" else "records";
-            var q = try queries.statement(arena, from, table, index, sel, part, cursor);
-            var st = s.db.prepare(q.sql) catch blk: {
-                if (index == null) return error.StoreFailed;
+            const left = sel.limit - out.items.len;
+            const st, var row = first(s.db, try queries.statement(arena, from, table, index, sel, part, cursor), left) catch |err| blk: {
+                if (index == null) return err;
                 // Another process on this database may have dropped the index.
-                q = try queries.statement(arena, from, table, null, sel, part, cursor);
-                break :blk s.db.prepare(q.sql) catch return error.StoreFailed;
+                break :blk try first(s.db, try queries.statement(arena, from, table, null, sel, part, cursor), left);
             };
             defer st.deinit();
-            for (q.args, 1..) |a, i| st.bind(i, a) catch return error.StoreFailed;
-            st.bind(q.args.len + 1, sel.limit - out.items.len) catch return error.StoreFailed;
-            while (st.step() catch return error.StoreFailed) try out.append(arena, .{
+            while (row) : (row = st.step() catch return error.StoreFailed) try out.append(arena, .{
                 .id = (try st.text(arena, 0)) orelse "",
                 .version = st.int(1),
                 .record = (try st.text(arena, 2)) orelse "",
@@ -311,12 +311,23 @@ pub const Store = struct {
         return out.items;
     }
 
+    /// `q` at its first row, or past its end (false). An index that is gone shows when a
+    /// kept statement is first stepped, and not when it is prepared.
+    fn first(db: sqlite.Db, q: queries.Statement, limit: usize) Error!struct { sqlite.Stmt, bool } {
+        const st = db.prepare(q.sql) catch return error.StoreFailed;
+        errdefer st.deinit();
+        for (q.args, 1..) |a, i| st.bind(i, a) catch return error.StoreFailed;
+        st.bind(q.args.len + 1, limit) catch return error.StoreFailed;
+        return .{ st, st.step() catch return error.StoreFailed };
+    }
+
     /// Whether `table` is kept in memory (`markMemory`).
     pub fn isMemory(s: *const Store, table: []const u8) bool {
         for (s.memory[0..s.memory_len]) |t| if (std.mem.eql(u8, t, table)) return true;
         return false;
     }
 
+    /// `closeFlusher` first, when it was opened.
     pub fn close(s: *Store) void {
         s.closeReaders();
         s.db.close();
@@ -382,6 +393,17 @@ pub const Store = struct {
         return r;
     }
 
+    /// `acquireReader`, or null at once while all are in use.
+    pub fn tryReader(s: *Store, io: std.Io) ?*Store {
+        const p = &s.readers;
+        if (p.all.len == 0) return null;
+        p.mutex.lockUncancelable(io);
+        defer p.mutex.unlock(io);
+        if (p.free_len == 0) return null;
+        p.free_len -= 1;
+        return p.free[p.free_len];
+    }
+
     pub fn releaseReader(s: *Store, io: std.Io, r: *Store) void {
         const p = &s.readers;
         p.mutex.lockUncancelable(io);
@@ -437,7 +459,7 @@ pub const Store = struct {
     }
 
     pub fn begin(s: *Store) Error!void {
-        s.db.exec(if (s.main == null) "BEGIN IMMEDIATE" else "BEGIN") catch return error.StoreFailed;
+        s.db.run(if (s.main == null) "BEGIN IMMEDIATE" else "BEGIN", .{}) catch return error.StoreFailed;
         errdefer s.rollback();
         if (try s.migrationCount() != s.migrations) {
             std.log.scoped(.bifrost).warn("the database was migrated by a newer version of the app: stop this one", .{});
@@ -446,11 +468,43 @@ pub const Store = struct {
     }
 
     pub fn commit(s: *Store) Error!void {
-        s.db.exec("COMMIT") catch return error.StoreFailed;
+        s.db.run("COMMIT", .{}) catch return error.StoreFailed;
+    }
+
+    /// Let calls share disk syncs from now on (flush.zig). Does nothing for a database in
+    /// memory, without `durable`, or when its log cannot be opened: then each call syncs.
+    pub fn openFlusher(s: *Store, io: std.Io, gpa: std.mem.Allocator) Error!void {
+        if (!s.durable or s.flusher.log != null) return;
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const path = try s.filePath(arena_state.allocator());
+        if (path.len == 0) return;
+        // A read makes sure that SQLite has opened the log, and so that there is one.
+        _ = try s.migrationCount();
+        s.flusher.open(io, arena_state.allocator(), path) catch |err|
+            std.log.scoped(.bifrost).warn("each write syncs the disk by itself: cannot open the log of {s}: {s}", .{ path, @errorName(err) });
+    }
+
+    pub fn closeFlusher(s: *Store, io: std.Io) void {
+        s.flusher.close(io);
+    }
+
+    /// Whether the next transaction may end with `commitUnsynced`: call it before `begin`,
+    /// and `sync(true)` after its end.
+    pub fn deferSync(s: *Store) bool {
+        if (s.flusher.log == null or !s.durable) return false;
+        s.sync(false);
+        return !s.syncing;
+    }
+
+    /// `commit`, leaving the sync to `Flusher.wait` with the commit's number.
+    pub fn commitUnsynced(s: *Store) Error!void {
+        try s.commit();
+        _ = s.flusher.committed.fetchAdd(1, .release);
     }
 
     pub fn rollback(s: *Store) void {
-        s.db.exec("ROLLBACK") catch {};
+        s.db.run("ROLLBACK", .{}) catch {};
     }
 
     /// Number of stored records, across all tables.
@@ -552,7 +606,7 @@ pub const Store = struct {
     pub fn saveTrace(s: *Store, id: []const u8, owner: []const u8, body: []const u8, replay: []const u8) Error!void {
         s.sync(false);
         defer s.sync(true);
-        s.db.exec("BEGIN IMMEDIATE") catch return error.StoreFailed;
+        s.db.run("BEGIN IMMEDIATE", .{}) catch return error.StoreFailed;
         errdefer s.rollback();
         s.db.run("INSERT OR REPLACE INTO traces (id, owner, body, replay) VALUES (?, ?, ?, ?)", .{ id, owner, body, replay }) catch return error.StoreFailed;
         s.db.run("DELETE FROM traces WHERE seq <= (SELECT max(seq) FROM traces) - ?", .{@as(i64, trace_retention)}) catch return error.StoreFailed;
@@ -574,13 +628,18 @@ pub const Store = struct {
         return .{ .body = (try st.text(arena, 0)) orelse "", .owner = (try st.text(arena, 1)) orelse "" };
     }
 
-    /// A fresh record version. Call it in a transaction.
+    /// A fresh record version. Call it in a transaction, which keeps other processes from
+    /// taking the same one. Two statements and no `RETURNING`: SQLite collects returned rows
+    /// in a temporary table, and making one for every record written cost more than the write.
     pub fn nextVersion(s: *Store) Error!i64 {
-        s.db.run("UPDATE meta SET v = v + 1 WHERE k = 'version'", .{}) catch return error.StoreFailed;
-        var st = s.db.prepare("SELECT v FROM meta WHERE k = 'version'") catch return error.StoreFailed;
-        defer st.deinit();
-        _ = st.step() catch return error.StoreFailed;
-        return st.int(0);
+        const v = blk: {
+            var st = s.db.prepare("SELECT v FROM meta WHERE k = 'version'") catch return error.StoreFailed;
+            defer st.deinit();
+            if (!(st.step() catch return error.StoreFailed)) return error.StoreFailed;
+            break :blk st.int(0) + 1;
+        };
+        s.db.run("UPDATE meta SET v = ? WHERE k = 'version'", .{v}) catch return error.StoreFailed;
+        return v;
     }
 
     /// Apply one write. Inserting an existing id or changing a missing one is
@@ -735,21 +794,40 @@ pub const Store = struct {
 
     // ---- credentials (bearer tokens; only their SHA-256 is kept) ----
 
-    /// The subject a bearer token was issued to, or null when it is unknown or revoked.
-    /// Marks the credential seen at `now_ns`.
-    pub fn authenticate(s: *Store, arena: std.mem.Allocator, token: []const u8, now_ns: i64) Error!?[]const u8 {
-        // The read is over before the write begins. With one still open SQLite does not wait
-        // for the write lock (`busy_timeout`) but fails at once, and a reader connection holds
-        // that lock for a moment when it catches a commit half way.
-        const subject = (try s.subjectOf(arena, token)) orelse return null;
+    pub const Credential = struct { hash: []const u8, subject: []const u8, seen_ns: i64 };
+
+    /// Whose bearer token this is, or null when it is unknown or revoked. Works on a
+    /// reader too.
+    pub fn credential(s: *Store, arena: std.mem.Allocator, token: []const u8) Error!?Credential {
+        const hash = try hashHex(arena, token);
+        var st = s.db.prepare("SELECT subject, seen_ns FROM credentials WHERE hash = ?") catch return error.StoreFailed;
+        defer st.deinit();
+        st.bindAll(.{hash}) catch return error.StoreFailed;
+        if (!(st.step() catch return error.StoreFailed)) return null;
+        return .{ .hash = hash, .subject = (try st.text(arena, 0)) orelse return null, .seen_ns = st.int(1) };
+    }
+
+    /// How exactly the time a credential was last used is kept. Writing it down for every
+    /// request would make every read of a signed-in caller a write.
+    pub const seen_every_ns = std.time.ns_per_s;
+
+    /// Whether `c`'s use at `now_ns` is worth `sawCredential`.
+    pub fn seenIsOld(c: Credential, now_ns: i64) bool {
+        return now_ns - c.seen_ns >= seen_every_ns or now_ns < c.seen_ns;
+    }
+
+    /// Note that `c` was used at `now_ns`. Not in a transaction, and not with a read open:
+    /// SQLite would then not wait for the write lock (`busy_timeout`) but fail at once, and a
+    /// reader connection holds that lock for a moment when it catches a commit half way.
+    pub fn sawCredential(s: *Store, c: Credential, now_ns: i64) Error!void {
         s.sync(false);
         defer s.sync(true);
-        try s.begin();
+        s.db.run("BEGIN IMMEDIATE", .{}) catch return error.StoreFailed;
         errdefer s.rollback();
-        s.db.run("UPDATE credentials SET seen_ns = ? WHERE hash = ?", .{ now_ns, try hashHex(arena, token) }) catch return error.StoreFailed;
-        try s.markSeen(subject, now_ns);
+        s.db.run("UPDATE credentials SET seen_ns = ? WHERE hash = ?", .{ now_ns, c.hash }) catch return error.StoreFailed;
+        // Nothing to note when it was revoked since it was looked up.
+        if (s.db.changes() == 1) try s.markSeen(c.subject, now_ns);
         try s.commit();
-        return subject;
     }
 
     /// The record table where the host keeps when each subject was last seen (a
@@ -2041,7 +2119,31 @@ test "declared indexes are used, kept in the database, and dropped when no longe
     try testing.expectError(error.StoreFailed, store.select(arena, "t' OR 1 --", .{ .limit = 1 }));
 }
 
-test "authenticate waits for another connection's short write lock" {
+test "credentials: a use is noted at most once a second, and not after a revocation" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    var s = try Store.open(":memory:");
+    defer s.close();
+    const second = std.time.ns_per_s;
+    try s.saveCredential(a, "t0", "ana", 10 * second);
+    const c = (try s.credential(a, "t0")).?;
+    try std.testing.expectEqualStrings("ana", c.subject);
+    try std.testing.expect(!Store.seenIsOld(c, 11 * second - 1));
+    try std.testing.expect(Store.seenIsOld(c, 11 * second));
+    try std.testing.expect(Store.seenIsOld(c, 9 * second)); // the clock was set back
+    try s.sawCredential(c, 11 * second);
+    try std.testing.expectEqual(@as(i64, 11 * second), (try s.credential(a, "t0")).?.seen_ns);
+    try std.testing.expectEqual(@as(usize, 1), try s.activeSince(11 * second));
+
+    try s.revokeCredentials("ana");
+    try std.testing.expect(try s.credential(a, "t0") == null);
+    const v = try s.version(Store.seen_table, "ana");
+    try s.sawCredential(c, 20 * second);
+    try std.testing.expectEqual(v, try s.version(Store.seen_table, "ana"));
+}
+
+test "noting a credential waits for another connection's short write lock" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -2062,9 +2164,11 @@ test "authenticate waits for another connection's short write lock" {
         }
     };
     var held = try testing.io.concurrent(H.letGo, .{&beside});
-    const who = s.authenticate(arena, "tok", 2);
+    const c = (try s.credential(arena, "tok")).?;
+    const noted = s.sawCredential(c, 2);
     held.await(testing.io);
-    try testing.expectEqualStrings("ana", (try who).?);
+    try noted;
+    try testing.expectEqualStrings("ana", c.subject);
     try testing.expectEqual(@as(usize, 1), try s.activeSince(2));
-    try testing.expectEqual(@as(?[]const u8, null), try s.authenticate(arena, "other", 3));
+    try testing.expectEqual(@as(?[]const u8, null), if (try s.credential(arena, "other")) |x| x.subject else null);
 }

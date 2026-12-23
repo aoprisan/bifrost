@@ -248,11 +248,11 @@ pub fn llmsLine(comptime O: type) []const u8 {
 
 fn joined(comptime ops: anytype, comptime f: fn (type) []const u8, comptime sep: []const u8) []const u8 {
     comptime {
-        // Live-channel ops (`.live = true`) are not called over HTTP or MCP: no documents.
+        // Live-channel and scheduled ops are not called over HTTP or MCP: no documents.
         var out: []const u8 = "";
         var n: usize = 0;
         for (ops) |entry| {
-            if (opOf(entry).live) continue;
+            if (opOf(entry).internal) continue;
             out = out ++ (if (n > 0) sep else "") ++ f(opOf(entry));
             n += 1;
         }
@@ -377,7 +377,7 @@ pub fn descriptors(comptime ops: anytype) []const host.Descriptor {
     comptime {
         var out: []const host.Descriptor = &.{};
         for (ops) |entry| {
-            if (opOf(entry).live) continue;
+            if (opOf(entry).internal) continue;
             out = out ++ &[_]host.Descriptor{.{ .name = opOf(entry).name, .json = descriptor(opOf(entry)) }};
         }
         const final = out;

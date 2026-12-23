@@ -3,6 +3,22 @@
 Why things are as they are: [docs/DECISIONS.md](docs/DECISIONS.md). What stays the same between
 versions: [docs/compatibility.md](docs/compatibility.md).
 
+## Unreleased
+
+- `/mcp` also speaks MCP 2026-07-28, which has no handshake: `server/discover`, a version in every
+  request, checked `Mcp-Method` and `Mcp-Name` headers. Older clients work as before.
+- `examples/economy`: a game's economy with the API of fehu-economy, and `just economy`, which
+  checks that both give the same answers ([docs/economy.md](docs/economy.md)).
+- Scheduled ops: with `.every_ms = 1000` the server calls an op itself once in each interval, for
+  work that is due at a time (`host.Route.every_ns` for galdr, `Harness.runSchedules` in tests).
+- Writes at the same time share one wait for the disk (`ServeOptions.group_commit`, on): about twice
+  as many writes per second as 0.11.0 with 32 connections, 9 times on a disk that takes 2 ms
+  ([docs/bench.md](docs/bench.md)). A call is still answered only when its writes are on the disk,
+  but others can see them up to one flush earlier.
+- Requests with a credential no longer write at each call; `ctx.lastSeen` is exact to the second.
+- `just power-loss` cuts the power of a server under writes and looks for every answered one;
+  `just bench-compare` measures two builds by turns.
+
 ## 0.11.1 (2026-12-23)
 
 Upgrade from 0.10.0 or 0.11.0 if callers sign in with tokens. No API or database change.

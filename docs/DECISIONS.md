@@ -3,6 +3,55 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-23: `/mcp` serves MCP 2026-07-28 beside the versions with a handshake. That revision
+  removed `initialize`, sessions and `ping`, so a client that speaks nothing older could not use a
+  bifrost app at all.
+  - One endpoint, as the specification allows: a request that names its version in `params._meta`
+    is of the new era, everything else of the old. The contract's section 2.3 (2025-11-25, an
+    `Mcp-Session-Id` from `initialize`) holds as before.
+  - Headers are compared with the body, and a request where they differ is refused (`-32020`): a
+    gateway may have allowed the call by its header. An unknown version, also one named in the
+    header alone, gets `-32022` with the list of versions; such a header used to be ignored.
+  - `tools/list` may be kept for 5 minutes by anybody (`cacheScope` `public`). It is the same for
+    every caller and changes only when another build starts.
+  - Not offered: the tasks extension (jobs have their own documents, contract 2.1),
+    `subscriptions/listen` (tools do not change while a server runs) and `x-mcp-header`.
+- 2026-12-23: Scheduled ops: `.every_ms` (`host.Route.every_ns`), called by the server itself.
+  - Work that is due at a time had no good place. A task's `Feed` writes are no call: not flushed to
+    disk, not repeatable by key, not replayable, and what they read may have changed when they
+    write. A client polling an op depends on that client.
+  - A tick is an ordinary live call, in the store lock, with the key
+    `schedule:{op}:{start of the interval in ms}`. So ids and outside keys are stable, an
+    interval's changes are made once, and a trace of it replays.
+  - A tick that changed nothing stores nothing, not even its key: calling it again is harmless, and
+    a second-by-second look for work would otherwise leave 86,400 rows a day.
+  - Missed intervals are skipped, not made up for. An op finds what is due by time, so one call
+    does it, and a server that was down for a day does not start with a day of calls.
+  - Closed to clients, because `{}` from anybody would be a way to run it early, and because there
+    is no caller to authenticate. `money` and `irreversible` are refused: nobody is there to approve.
+  - One after another, in declaration order. An op that waits long for an outside service delays
+    the others; put that work in a job.
+- 2026-12-23: Calls at the same time share one wait for the disk (`ServeOptions.group_commit`).
+  - A call used to hold the store lock while its commit was flushed, so writes per second were at
+    most one per flush. Now it commits without a flush (`synchronous = NORMAL`, which leaves the
+    commit in the write-ahead log), lets go of the lock, and waits until one `fsync` of the log
+    has covered its commit. Whoever comes first makes that `fsync` for everyone committed so far
+    (`flush.zig`).
+  - The promise is the same: no call is answered before its writes are on the disk, and neither
+    is a retry that repeats an answer. New is what others see: a read or a live notice may show
+    a write up to one flush before it is on the disk. After a power loss that write may be gone,
+    and its caller never had an answer.
+  - Commits that nobody waits for with the lock free still flush by themselves: calls that went
+    outside, plans' commits, jobs, approvals.
+  - A flush that fails cannot be tried again: the kernel may have dropped the pages and report
+    success the next time. From then on writes answer 500 and `/_agent/health` 503 until the
+    server is started again and SQLite has read the log.
+  - `just power-loss` checks it: a library under the server keeps a copy of what was flushed,
+    the server is killed under writes, and every answered write must be in the copy.
+- 2026-12-23: An index that another process dropped shows at a kept statement's first step instead
+  of when it is prepared; `Store.select` handles both.
+- 2026-12-23: A credential is looked up on a reader, and `last seen` is written at most once a
+  second per subject. It was a write under the lock for every request with a token, reads too.
 - 2026-12-23: A token that could not be checked answers 500 `internal`, `retryable` true. It answered
   401 as if none had been sent, and a client that believes a 401 throws a good token away.
   - The check failed now and then since 0.10.0: it wrote (when the caller was last seen) with its

@@ -60,6 +60,8 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const App, options: Serve
     try migrateStore(gpa, a.store, options.migrations, a.nowNs());
     try a.store.openReaders(gpa, options.readers);
     defer a.store.closeReaders();
+    if (options.group_commit) try a.store.openFlusher(io, gpa);
+    defer a.store.closeFlusher(io);
     if (options.in_doubt_ns != default_in_doubt_ns) a.in_doubt_ns = options.in_doubt_ns;
     var orphans: std.heap.ArenaAllocator = .init(gpa);
     defer orphans.deinit();
@@ -101,6 +103,14 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const App, options: Serve
 
     var approver = try io.concurrent(runApprovals, .{ io, gpa, &a });
     defer approver.cancel(io) catch {};
+
+    // Scheduled ops, on both transports.
+    const schedule = try gpa.alloc(Scheduled, a.routes.len);
+    defer gpa.free(schedule);
+    @memset(schedule, .{});
+    var clockwork: ?std.Io.Future(std.Io.Cancelable!void) = null;
+    if (a.hasSchedules()) clockwork = try io.concurrent(runSchedule, .{ io, gpa, &a, schedule });
+    defer if (clockwork) |*c| c.cancel(io) catch {};
 
     switch (options.transport) {
         .httpz => return Transport.serve(io, gpa, &a, o),
@@ -153,6 +163,15 @@ fn runApprovals(io: std.Io, gpa: std.mem.Allocator, app: *const App) std.Io.Canc
     while (true) {
         _ = app.runApproved(gpa) catch |err| log.err("running an approved call failed: {s}", .{@errorName(err)});
         if (app.store.stopping.load(.acquire)) return error.Canceled;
+        try io.sleep(.fromNanoseconds(job_poll_ns), .awake);
+    }
+}
+
+/// Runs the scheduled ops (`Route.every_ns`) as they come due, until canceled.
+fn runSchedule(io: std.Io, gpa: std.mem.Allocator, app: *const App, state: []Scheduled) std.Io.Cancelable!void {
+    while (true) {
+        if (app.store.stopping.load(.acquire)) return error.Canceled;
+        _ = app.runSchedules(gpa, state) catch |err| log.err("running scheduled ops failed: {s}", .{@errorName(err)});
         try io.sleep(.fromNanoseconds(job_poll_ns), .awake);
     }
 }
@@ -329,6 +348,12 @@ pub const ServeOptions = struct {
     /// but a power loss or a crash of the system can then undo the last calls after they
     /// were answered; a crash of the server alone never does.
     durable_writes: bool = true,
+    /// With `durable_writes`: calls that write at the same time share one disk sync, which
+    /// happens after they let go of the store lock. A call is still answered only once its
+    /// writes are on the disk, but another that reads (or a live notice) can show them a
+    /// moment earlier, and a power loss in that moment undoes them. False: one sync per
+    /// write, one after another, and nobody sees a write before it is safe.
+    group_commit: bool = true,
     /// Database connections for ops that only read, so they run beside other calls and
     /// each other instead of taking turns; as many as run at once. 0: they take turns.
     readers: u8 = 4,
@@ -688,6 +713,29 @@ pub const Route = struct {
     /// for a client frame with the connection at hand (`Tx.subscribe`, `Tx.reply`).
     /// Not served at `/op`, over MCP or REST.
     live: bool = false,
+    /// The server itself calls the op with input `{}` once in each interval of this many
+    /// nanoseconds, counted from 1970 (`App.runSchedules`); null for never. No client can
+    /// call such an op. `call` must accept `{}`.
+    every_ns: ?i64 = null,
+
+    /// No client can call it at `/op`, over MCP or REST.
+    pub fn internal(r: Route) bool {
+        return r.live or r.every_ns != null;
+    }
+};
+
+/// How far a scheduled op got (`App.runSchedules`). Kept in memory: after a restart the
+/// interval under way is tried again, and its key finds what the last server did.
+pub const Scheduled = struct {
+    /// The start of the last interval whose call ended, in nanoseconds since 1970.
+    done: i64 = std.math.minInt(i64),
+    /// The interval whose call failed and is to be tried again, not before `retry_at`.
+    failing: i64 = std.math.minInt(i64),
+    retry_at: i64 = 0,
+    wait_ns: i64 = 0,
+
+    pub const first_retry_ns: i64 = std.time.ns_per_s;
+    pub const last_retry_ns: i64 = std.time.ns_per_min;
 };
 
 /// A cost budget (contract sections 3 and 4): each caller (`Request.caller`) may spend
@@ -850,6 +898,7 @@ pub const App = struct {
         defer app.store.mutex.unlock(app.io);
         app.store.begin() catch return .{ .status = 503, .body = "{\"status\":\"unavailable\"}" };
         app.store.rollback();
+        if (app.store.flusher.failed.load(.acquire)) return .{ .status = 503, .body = "{\"status\":\"unavailable\"}" };
         return .{ .status = 200, .body = "{\"status\":\"ok\"}" };
     }
 
@@ -939,10 +988,23 @@ pub const App = struct {
         };
         const t = token orelse return;
         if (t.len == 0) return;
+        const now = app.nowNs();
+        // Without the store lock when a reader is free.
+        const found = if (app.store.tryReader(app.io)) |r| found: {
+            defer app.store.releaseReader(app.io, r);
+            break :found try r.credential(arena, t);
+        } else found: {
+            app.store.mutex.lockUncancelable(app.io);
+            defer app.store.mutex.unlock(app.io);
+            break :found try app.store.credential(arena, t);
+        };
+        req.credential_refused = found == null;
+        const c = found orelse return;
+        req.subject = c.subject;
+        if (!Store.seenIsOld(c, now)) return;
         app.store.mutex.lockUncancelable(app.io);
         defer app.store.mutex.unlock(app.io);
-        req.subject = try app.store.authenticate(arena, t, app.nowNs());
-        req.credential_refused = req.subject == null;
+        try app.store.sawCredential(c, now);
     }
 
     /// The live channel's handshake: 401 without a valid credential (when it needs
@@ -1322,7 +1384,9 @@ pub const App = struct {
     /// `runAs`, tracing the REST method and path the call came in on (`http`).
     fn runTraced(app: *const App, arena: std.mem.Allocator, r: Route, mode: Mode, body: []const u8, key: ?[]const u8, trace: []const u8, caller: ?[]const u8, http: ?HttpCall) !Response {
         const started = std.Io.Clock.real.now(app.io).nanoseconds;
-        var rec: Recording = .{};
+        var rec: Recording = .{ .may_defer = true };
+        // The last commit this answer may tell of: its own, or the one a replay repeats.
+        var ticket: u64 = 0;
         const res = res: {
             if (mode == .live and !r.idempotency_key_required and !r.job and r.gated_effects.len == 0 and (r.cost == 0 or app.cost_budget == null)) {
                 // Nothing to look up or store: it never needs the lock.
@@ -1330,6 +1394,7 @@ pub const App = struct {
             }
             app.lockForCall();
             defer app.unlockAfterCall();
+            defer ticket = app.store.flusher.committed.load(.monotonic);
             rec.budget = app.awaitBudget(r, caller);
             break :res if (try app.overBudget(arena, r, caller, trace)) |refused|
                 refused
@@ -1337,6 +1402,8 @@ pub const App = struct {
                 try app.charge(arena, r, caller, try app.dispatch(arena, r, mode, body, key, trace, &rec));
         };
         app.record(arena, trace, r.name, @tagName(mode), body, key, started, res, rec, http);
+        // An error here answers 500 `internal`, retryable: the same key learns the outcome.
+        try app.store.flusher.wait(app.io, ticket);
         return res;
     }
 
@@ -1752,6 +1819,78 @@ pub const App = struct {
         return true;
     }
 
+    fn hasSchedules(app: *const App) bool {
+        for (app.routes) |r| if (r.every_ns != null) return true;
+        return false;
+    }
+
+    /// Call every scheduled op (`Route.every_ns`) whose current interval has not had its
+    /// call yet, one after another, and return how many calls changed something. `serve`
+    /// does this every `job_poll_ns`; `state` has one entry per route and is the caller's
+    /// to keep between calls. `gpa` backs one arena per call.
+    ///
+    /// - The Idempotency-Key is `schedule:{op}:{start of the interval in ms}`, so an
+    ///   interval's changes are made once, also when the server dies in between.
+    /// - Intervals that passed while the server was down or busy are skipped: the op gets
+    ///   one call and does what is due by `Call.now_ns`.
+    /// - A call that changes nothing leaves nothing: no key, no trace, no wait for the
+    ///   disk. An op that looks for work every second costs one read when there is none.
+    /// - One that fails with a retryable problem is called again for the same interval,
+    ///   after 1 s and up to 60 s, until the next begins. Any other problem ends it.
+    pub fn runSchedules(app: *const App, gpa: std.mem.Allocator, state: []Scheduled) !usize {
+        std.debug.assert(state.len == app.routes.len);
+        var n: usize = 0;
+        for (app.routes, state) |r, *s| {
+            const every = r.every_ns orelse continue;
+            if (app.store.stopping.load(.acquire)) return n;
+            const now = app.nowNs();
+            const start = @divFloor(now, every) * every;
+            // Equal, or the clock was set back: wait until it is past what was done.
+            if (start <= s.done) continue;
+            if (s.failing == start and now < s.retry_at) continue;
+            var arena_state: std.heap.ArenaAllocator = .init(gpa);
+            defer arena_state.deinit();
+            switch (try app.runScheduled(arena_state.allocator(), r, start)) {
+                .idle => s.done = start,
+                .changed => {
+                    s.done = start;
+                    n += 1;
+                },
+                .again => {
+                    s.wait_ns = if (s.failing == start) @min(s.wait_ns * 2, Scheduled.last_retry_ns) else Scheduled.first_retry_ns;
+                    s.failing = start;
+                    s.retry_at = app.nowNs() +| s.wait_ns;
+                },
+            }
+        }
+        return n;
+    }
+
+    fn runScheduled(app: *const App, arena: std.mem.Allocator, r: Route, start: i64) !enum { idle, changed, again } {
+        var trace_buf: [trace_len]u8 = undefined;
+        const trace = app.newTraceId(&trace_buf);
+        const key = try std.fmt.allocPrint(arena, "schedule:{s}:{d}", .{ r.name, @divFloor(start, std.time.ns_per_ms) });
+        const started = std.Io.Clock.real.now(app.io).nanoseconds;
+        var rec: Recording = .{ .quiet = true };
+        const res = res: {
+            app.lockForCall();
+            defer app.unlockAfterCall();
+            break :res app.execute(arena, r, .live, "{}", key, trace, null, null, null, &rec) catch |err| {
+                var p = Problem.framework(500, "internal", "Internal error");
+                p.detail = @errorName(err);
+                p.retryable = true;
+                break :res try problemResponse(arena, trace, p);
+            };
+        };
+        if (rec.interrupted) return .again; // the next server goes on with it
+        if (res.status == 200 and (rec.idle or res.replayed)) return .idle;
+        app.record(arena, trace, r.name, "live", "{}", key, started, res, rec, null);
+        if (res.status == 200) return .changed;
+        const again = res.status >= 500 or try isRetryable(arena, res.body);
+        log.warn("scheduled {s} failed{s}: {s}", .{ r.name, if (again) ", to be tried again" else "", res.body });
+        return if (again) .again else .idle;
+    }
+
     /// How often a job is started when the process dies during each run. Then it fails with
     /// `job_abandoned`, or a job that kills the server would do so forever, and keep the
     /// jobs behind it from running. Below systemd's default of five starts.
@@ -1949,6 +2088,13 @@ pub const App = struct {
         /// The server stopped during an outside call; nothing was applied.
         interrupted: bool = false,
         job_id: ?[]const u8 = null,
+        /// Set by the caller: it waits for the disk itself, after it let go of the store
+        /// lock, so the call's commit need not (flush.zig).
+        may_defer: bool = false,
+        /// Set by the caller: a call that changes nothing leaves nothing (`runSchedules`),
+        /// and is then `idle`.
+        quiet: bool = false,
+        idle: bool = false,
         /// Set by the caller: whose budget the call spends (`awaitBudget`).
         budget: ?[]const u8 = null,
         /// The subject of a call refused before its body said who made it (`ownerOf`).
@@ -1999,7 +2145,10 @@ pub const App = struct {
 
         const seed = id_seed orelse key orelse try app.randomHex(arena, 16);
         const now: i64 = now_ns orelse @intCast(std.Io.Clock.real.now(app.io).nanoseconds);
-        const inputs = .{ .job_id = rec.job_id, .budget = rec.budget };
+        const inputs = .{ .job_id = rec.job_id, .budget = rec.budget, .quiet = rec.quiet };
+        const may_defer = for_real and rec.may_defer and !app.hold_lock;
+        var deferred = false;
+        defer if (deferred) app.store.sync(true);
         var known: []const store_mod.Attempt = &.{};
         var rounds: usize = 0;
         var done = false;
@@ -2019,9 +2168,11 @@ pub const App = struct {
         }
         const outcome = if (read) |a| outcome: {
             tx = a.tx;
+            deferred = may_defer and app.store.deferSync();
             try app.store.begin();
             break :outcome a.outcome;
         } else while (true) : (rounds += 1) {
+            deferred = may_defer and app.store.deferSync();
             try app.store.begin();
             if (for_real and app.hold_lock) {
                 app.store.dropOrphans(app.io);
@@ -2047,6 +2198,10 @@ pub const App = struct {
             const outcome = r.call(&call);
             const halt = tx.halted orelse break outcome;
             app.store.rollback();
+            // What it stores before it goes outside must be on the disk by then, and
+            // others get the lock meanwhile.
+            if (deferred) app.store.sync(true);
+            deferred = false;
             switch (halt) {
                 .main => unreachable, // it has the store
                 .blocked => |item| app.waitForClaim(&holder, item) catch |err| return app.refusedClaim(arena, trace, err, &holder, item),
@@ -2087,13 +2242,17 @@ pub const App = struct {
         };
         defer if (!done) app.store.rollback();
         if (tx.interrupted) return interrupted(arena, trace, rec);
-        rec.* = .{ .id_seed = tx.id_seed, .now_ns = now, .reads = tx.observed.items, .executed = true, .externals = tx.calls.items, .job_id = inputs.job_id, .budget = inputs.budget, .issued = tx.issued.items };
+        rec.* = .{ .id_seed = tx.id_seed, .now_ns = now, .reads = tx.observed.items, .executed = true, .externals = tx.calls.items, .job_id = inputs.job_id, .budget = inputs.budget, .issued = tx.issued.items, .quiet = inputs.quiet };
         const data, const next_cursor = switch (outcome) {
             .err => |p| return problemResponse(arena, trace, p),
             .ok => |ok| .{ ok.data, ok.next_cursor },
         };
         // A trace lists applied effects only; a plan applies none (contract section 9).
         if (mode == .live) rec.effects = try tx.effects();
+        if (rec.quiet and tx.writes.items.len == 0 and tx.attempts.items.len == 0 and tx.calls.items.len == 0 and tx.issued.items.len == 0 and tx.notices.items.len == 0) {
+            rec.idle = true;
+            return .{ .status = 200, .body = "" };
+        }
 
         switch (mode) {
             .live => {
@@ -2101,7 +2260,7 @@ pub const App = struct {
                 if (r.idempotency_key_required)
                     try app.store.remember(r.name, key.?, now, .{ .input_hash = input_hash, .status = 200, .response = envelope });
                 if (holder.stored) try app.store.dropHeld(r.name, key.?);
-                try app.store.commit();
+                if (deferred) try app.store.commitUnsynced() else try app.store.commit();
                 holder.stored = false;
                 done = true;
                 app.deliver(tx.notices.items);
@@ -2564,9 +2723,9 @@ pub const App = struct {
     }
 
     /// The route named `name`, if served.
-    /// Live-channel ops (`Route.live`) are not found: they are not called this way.
+    /// Live-channel and scheduled ops are not found: they are not called this way.
     pub fn find(app: *const App, name: []const u8) ?Route {
-        for (app.routes) |r| if (!r.live and std.mem.eql(u8, r.name, name)) return r;
+        for (app.routes) |r| if (!r.internal() and std.mem.eql(u8, r.name, name)) return r;
         return null;
     }
 
@@ -2633,8 +2792,8 @@ pub const App = struct {
         const resource = name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
         for (app.routes) |r| {
             if (out.items.len == 3) break;
-            // Live-channel commands cannot be called as operations: never suggest one.
-            if (r.live) continue;
+            // Live-channel commands and scheduled ops cannot be called: never suggest one.
+            if (r.internal()) continue;
             const same_resource = resource.len > 0 and std.mem.startsWith(u8, r.name, resource) and
                 r.name.len > resource.len and r.name[resource.len] == '.';
             if (same_resource or editDistanceAtMost(name, r.name, 3)) {
@@ -2675,7 +2834,7 @@ pub fn replay(io: std.Io, routes: []const Route, arena: std.mem.Allocator, trace
     const t = (std.json.parseFromSliceLeaky(std.json.Value, arena, trace_json, .{}) catch return error.BadTrace).object;
     if (!(t.get("replayable") orelse return error.BadTrace).bool) return error.NotReplayable;
     const probe: App = .{ .io = io, .routes = routes, .store = undefined };
-    const r = probe.find(t.get("op").?.string) orelse return error.UnknownOp;
+    const r = probe.findAny(t.get("op").?.string) orelse return error.UnknownOp;
     const mode = std.meta.stringToEnum(Mode, t.get("mode").?.string) orelse return error.NotReplayable;
 
     var store = try Store.open(":memory:");
@@ -3579,11 +3738,65 @@ test {
     _ = IoTransport;
     _ = sqlite;
     _ = store_mod;
+    _ = @import("flush.zig");
     _ = mcp;
     _ = @import("sim.zig");
     _ = claims_mod;
     _ = migrate;
     _ = metrics;
+}
+
+test "group commit: calls at the same time share syncs, and no answer comes before its own" {
+    const Ctx = struct {
+        app: *const App,
+        early: std.atomic.Value(u32) = .init(0),
+        failed: std.atomic.Value(u32) = .init(0),
+        fn work(c: *@This(), n: usize) void {
+            for (0..20) |i| {
+                var state: std.heap.ArenaAllocator = .init(testing.allocator);
+                defer state.deinit();
+                const a = state.allocator();
+                const key = std.fmt.allocPrint(a, "k{d}-{d}", .{ n, i }) catch unreachable;
+                const res = c.app.handle(a, .{ .method = .POST, .path = "/op/job.work", .body = "{}", .idempotency_key = key });
+                if (res.status != 200) _ = c.failed.fetchAdd(1, .monotonic);
+                // Its commit was one of those counted before the sync that let it go.
+                const f = &c.app.store.flusher;
+                f.mutex.lockUncancelable(c.app.io);
+                defer f.mutex.unlock(c.app.io);
+                if (f.synced < i + 1) _ = c.early.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, ".zig-cache/tmp/{s}/t.sqlite", .{tmp.sub_path}, 0);
+    var store = try Store.open(path);
+    defer store.close();
+    try store.openFlusher(testing.io, testing.allocator);
+    defer store.closeFlusher(testing.io);
+    try testing.expect(store.flusher.log != null);
+    const routes = [_]Route{.{ .name = "job.work", .idempotency_key_required = true, .call = job_routes.work }};
+    const app: App = .{ .io = testing.io, .routes = &routes, .store = &store };
+    var c: Ctx = .{ .app = &app };
+    var threads: [8]std.Thread = undefined;
+    for (&threads, 0..) |*t, n| t.* = try std.Thread.spawn(.{}, Ctx.work, .{ &c, n });
+    for (threads) |t| t.join();
+    try testing.expectEqual(@as(u32, 0), c.failed.load(.monotonic));
+    try testing.expectEqual(@as(u32, 0), c.early.load(.monotonic));
+    try testing.expectEqual(@as(usize, 160), try store.recordCount());
+    try testing.expectEqual(@as(u64, 160), store.flusher.synced);
+    try testing.expect(store.flusher.syncs.load(.monotonic) <= 160);
+    try testing.expect(store.syncing); // the state others rely on
+
+    // A sync that failed: writes answer 500 from then on, and the server is not healthy.
+    testing.log_level = .err;
+    store.flusher.failed.store(true, .release);
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    try testing.expectEqual(@as(u16, 500), app.handle(a, .{ .method = .POST, .path = "/op/job.work", .body = "{}", .idempotency_key = "after" }).status);
+    try testing.expectEqual(@as(u16, 503), app.handle(a, .{ .method = .GET, .path = App.health_path }).status);
 }
 
 test "rfc3339" {
@@ -4117,6 +4330,85 @@ test "budgets: App.caller_of decides whose budget a call spends, for /op and /mc
     try testing.expect(std.mem.indexOf(u8, called.body, "\"isError\":false") != null);
     const b_after, _ = try budgetCall(&app, arena, req_b);
     try testing.expectEqual(@as(u16, 429), b_after.status);
+}
+
+test "MCP 2026-07-28: no handshake, checked headers, and the old era beside it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try Store.open(":memory:");
+    defer store.close();
+    var sim: Sim = .init(1);
+    const app: App = .{ .io = sim.io(), .routes = &budget_routes, .store = &store };
+    const T = struct {
+        fn send(a: *const App, ar: std.mem.Allocator, hs: []const [2][]const u8, method: []const u8, params: []const u8) !struct { Response, std.json.Value } {
+            const with: TestHeaders = .{ .pairs = hs };
+            const body = try std.fmt.allocPrint(ar, "{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"{s}\",\"params\":{s}}}", .{ method, params });
+            const res = a.handle(ar, .{ .method = .POST, .path = "/mcp", .headers = with.headers(), .body = body });
+            return .{ res, try std.json.parseFromSliceLeaky(std.json.Value, ar, res.body, .{}) };
+        }
+        fn code(v: std.json.Value) i64 {
+            return v.object.get("error").?.object.get("code").?.integer;
+        }
+    };
+    const meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}";
+    const v: [2][]const u8 = .{ "mcp-protocol-version", "2026-07-28" };
+
+    const found, const f = try T.send(&app, arena, &.{ v, .{ "mcp-method", "server/discover" } }, "server/discover", "{" ++ meta ++ "}");
+    try testing.expectEqual(@as(u16, 200), found.status);
+    const result = f.object.get("result").?.object;
+    try testing.expectEqualStrings("2026-07-28", result.get("supportedVersions").?.array.items[0].string);
+    try testing.expectEqualStrings("complete", result.get("resultType").?.string);
+    try testing.expectEqualStrings("public", result.get("cacheScope").?.string);
+    try testing.expect(result.get("_meta").?.object.get("io.modelcontextprotocol/serverInfo") != null);
+    try testing.expect(found.mcp_session == null);
+
+    const call = "{\"name\":\"test_priced\",\"arguments\":{}," ++ meta ++ "}";
+    const called, const c = try T.send(&app, arena, &.{ v, .{ "mcp-method", "tools/call" }, .{ "mcp-name", "test_priced" } }, "tools/call", call);
+    try testing.expectEqual(@as(u16, 200), called.status);
+    try testing.expect(!c.object.get("result").?.object.get("isError").?.bool);
+    try testing.expectEqualStrings("complete", c.object.get("result").?.object.get("resultType").?.string);
+    // The trace stays beside the server's name.
+    try testing.expect(c.object.get("result").?.object.get("_meta").?.object.get("trace") != null);
+
+    // Headers that are missing or name something else than the body.
+    for ([_][]const [2][]const u8{
+        &.{ .{ "mcp-method", "tools/call" }, .{ "mcp-name", "test_priced" } },
+        &.{ .{ "mcp-protocol-version", "2025-11-25" }, .{ "mcp-method", "tools/call" }, .{ "mcp-name", "test_priced" } },
+        &.{ v, .{ "mcp-name", "test_priced" } },
+        &.{ v, .{ "mcp-method", "tools/list" }, .{ "mcp-name", "test_priced" } },
+        &.{ v, .{ "mcp-method", "tools/call" } },
+        &.{ v, .{ "mcp-method", "tools/call" }, .{ "mcp-name", "test_other" } },
+    }) |hs| {
+        const res, const e = try T.send(&app, arena, hs, "tools/call", call);
+        try testing.expectEqual(@as(u16, 400), res.status);
+        try testing.expectEqual(@as(i64, -32020), T.code(e));
+    }
+
+    // Another version, in the body or only in the header.
+    const future = "{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2099-01-01\",\"io.modelcontextprotocol/clientCapabilities\":{}}}";
+    for ([_][]const u8{ future, "{}" }) |params| {
+        const res, const e = try T.send(&app, arena, &.{ .{ "mcp-protocol-version", "2099-01-01" }, .{ "mcp-method", "tools/list" } }, "tools/list", params);
+        try testing.expectEqual(@as(u16, 400), res.status);
+        try testing.expectEqual(@as(i64, -32022), T.code(e));
+        try testing.expectEqualStrings("2099-01-01", e.object.get("error").?.object.get("data").?.object.get("requested").?.string);
+    }
+
+    // No capabilities, and methods that ended with the handshake.
+    const bare, const b = try T.send(&app, arena, &.{ v, .{ "mcp-method", "tools/list" } }, "tools/list", "{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}");
+    try testing.expectEqual(@as(u16, 400), bare.status);
+    try testing.expectEqual(@as(i64, -32602), T.code(b));
+    const ping, const p = try T.send(&app, arena, &.{ v, .{ "mcp-method", "ping" } }, "ping", "{" ++ meta ++ "}");
+    try testing.expectEqual(@as(u16, 404), ping.status);
+    try testing.expectEqual(@as(i64, -32601), T.code(p));
+
+    // The old era: a handshake, then requests that name the version in the header alone.
+    const opened, const o = try T.send(&app, arena, &.{}, "initialize", "{\"protocolVersion\":\"2025-11-25\"}");
+    try testing.expect(opened.mcp_session != null);
+    try testing.expectEqualStrings("2025-11-25", o.object.get("result").?.object.get("protocolVersion").?.string);
+    const listed, const l = try T.send(&app, arena, &.{.{ "mcp-protocol-version", "2025-11-25" }}, "tools/list", "{}");
+    try testing.expectEqual(@as(u16, 200), listed.status);
+    try testing.expect(l.object.get("result").?.object.get("resultType") == null);
 }
 
 test "budgets: cost in the envelope, 429 budget_exceeded, per caller, per window" {
@@ -5092,7 +5384,7 @@ test "outside calls: a token and random bytes are the same after the call, and t
     try testing.expectEqual(@as(usize, 1), w.svc.calls.load(.monotonic));
     const env = (try std.json.parseFromSliceLeaky(std.json.Value, arena, res.body, .{})).object;
     const token = env.get("data").?.array.items[0].string;
-    try testing.expectEqualStrings("ana", (try w.store.authenticate(arena, token, 0)).?);
+    try testing.expectEqualStrings("ana", (try w.store.credential(arena, token)).?.subject);
 
     const paid = app.handle(arena, .{ .method = .POST, .path = "/op/pay", .body = "{\"id\":\"a\"}", .idempotency_key = "p" });
     const trace = (try std.json.parseFromSliceLeaky(std.json.Value, arena, paid.body, .{})).object.get("trace").?.string;

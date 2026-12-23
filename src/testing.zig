@@ -142,6 +142,7 @@ pub fn Harness(comptime ops: anytype) type {
         not_found: host.NotFound = .agent,
         hub: ?*host.live.Hub = null,
         clients: std.ArrayList(*host.live.Outbox) = .empty,
+        schedule: [table.len]host.Scheduled = @splat(.{}),
 
         const Stub = struct { name: []const u8, call: *const fn (std.mem.Allocator, []const u8) anyerror![]const u8 };
         pub const ExternalCall = struct { service: []const u8, request: []const u8, key: []const u8 };
@@ -416,6 +417,14 @@ pub fn Harness(comptime ops: anytype) type {
         pub fn runJobs(h: *Self) !usize {
             const app = h.hostApp();
             return app.runJobs(h.arena_state.child_allocator);
+        }
+
+        /// Call every op with `.every_ms` whose interval has not had its call yet, as the
+        /// server does, and return how many changed something. They never run on their
+        /// own in a Harness: `advance` the clock to when something is due, then call this.
+        pub fn runSchedules(h: *Self) !usize {
+            const app = h.hostApp();
+            return app.runSchedules(h.arena_state.child_allocator, &h.schedule);
         }
 
         /// The job document a 202 `job_started` reply points to (`GET /_agent/jobs/{id}`):

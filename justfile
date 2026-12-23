@@ -79,6 +79,8 @@ conformance transport="httpz":
     just garden {{transport}}
     # The quotes example: app tasks, memory records, live topics, quiet reads, SIGTERM.
     just quotes {{transport}}
+    # The economy: rules, races, a random walk whose answers fehu's gave, kills.
+    just economy {{transport}}
 
 # The shared garden (examples/garden) end to end on a fresh server on :8787: its page,
 # invitations, races, the live WebSocket (`just garden std_io` on the std.Io transport)
@@ -93,6 +95,12 @@ garden transport="httpz":
     trap 'kill $pid 2>/dev/null; rm -rf "$dir"' EXIT
     for _ in $(seq 50); do curl -sf --noproxy '*' http://localhost:8787/api/health >/dev/null && break; sleep 0.1; done
     python3 tests/garden_live.py http://localhost:8787 "$code"
+
+# The economy example (examples/economy) end to end on fresh databases on :8788
+# (`just economy std_io` on the std.Io transport)
+economy transport="httpz":
+    zig build -Doptimize=ReleaseSafe
+    TRANSPORT={{transport}} python3 tests/economy.py bifrost=zig-out/bin/economy
 
 # The quotes example (examples/quotes) end to end: its fake source on :9100, the server
 # on :8090, tests/quotes.hurl and tests/quotes_live.py (`just quotes std_io`)
@@ -131,6 +139,12 @@ crash transport="httpz" port="8098":
     zig build crash --prefix zig-out/crash
     python3 tests/crash.py zig-out/crash/bin/crash {{transport}} {{port}}
 
+# Pull the plug on a server under writes and look for every answered one on the disk
+# (tests/power_loss.py). Linux, needs `cc`. Port 8099.
+power-loss rounds="6":
+    zig build bench -Doptimize=ReleaseSafe --prefix zig-out/bench
+    python3 tests/power_loss.py zig-out/bench/bin/bench {{rounds}}
+
 # Two users, an anonymous caller and an operator try what each may do (tests/access.py),
 # on both transports, one after the other. Port 8097.
 access:
@@ -154,6 +168,11 @@ bench transport="httpz" seconds="5":
 bench-matrix transport="httpz" runs="3" seconds="3":
     zig build bench -Doptimize=ReleaseSafe --prefix zig-out/bench
     python3 bench/matrix.py zig-out/bench/bin/bench {{transport}} {{runs}} {{seconds}}
+
+# Builds of the benchmark server against each other, by turns (bench/compare.py), e.g.
+# `just bench-compare old/bench zig-out/bench/bin/bench --sync-ms 2`
+bench-compare *args:
+    python3 bench/compare.py {{args}}
 
 # README.md's walkthrough in a fresh app, on bifrost as packaged from this checkout (port 8080)
 walkthrough:

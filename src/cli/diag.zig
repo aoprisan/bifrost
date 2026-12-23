@@ -35,6 +35,8 @@ pub fn fixFor(rule: []const u8) []const u8 {
         .{ "handler-io", "do I/O only through `ctx` (read, list, insert, update, delete); remove the import" },
         .{ "one-op-per-file", "move each extra op into its own file under ops/ (`bifrost new op <name>`)" },
         .{ "feed-in-ops", "read what a task wrote through `ctx` (records); keep task code in feeds/ and import it only from main.zig" },
+        .{ "schedule-input", "give every member of Input a default (the server sends {}), and `.every_ms` at least 100" },
+        .{ "schedule-internal", "drop the member: only the server calls an op with `.every_ms`. Give clients an op of their own" },
         .{ "live-op-read-only", "declare only `.effects = &.{.read}` on a live-channel command, and no `.http`; publish from a task or a write op" },
         .{ "untrusted-in-input", "take a plain value in Input and wrap it with `bf.untrusted(...)` where it is stored or returned" },
         .{ "http-path-syntax", "write the path as `/things/{field}`: starts with /, no empty segment, each `{param}` a whole segment used once" },
