@@ -278,3 +278,23 @@ twice, since a REST answer is taken out of the envelope (`rest.respond`).
 
 **Measure a release build.** The same server built without `-Doptimize=ReleaseSafe` is 3 to 12
 times slower.
+
+## 2026-12-23: writes share the wait for the disk
+
+`just bench-compare BASE NEW` runs two builds by turns on the same data, so a change of the
+machine's speed meets both. Here: v0.11.0 against this version, which shares flushes
+(`group_commit`); 32 connections at full rate, 100,000 records, httpz, median of three runs of
+2 s. Requests per second, and p99 in ms:
+
+| Traces | Requests | 0.11.0 | Shared |
+| --- | --- | --- | --- |
+| all | writes | 2,072 (46.5) | 3,819 (24.7) |
+| all | reads, 10% writes | 5,432 (21.7) | 6,147 (25.8) |
+| writes | writes | 1,638 (64.1) | 3,673 (25.4) |
+| writes | reads, 10% writes | 12,296 (34.9) | 16,744 (12.9) |
+| writes | writes, each flush 2 ms longer (`--sync-ms 2`) | 336 (289.7) | 2,914 (29.8) |
+| writes | writes, one connection | 1,149 (2.9) | 1,063 (3.7) |
+
+- A flush takes 0.1 ms on this virtual disk; 2 ms more is like a network disk.
+- One connection has nobody to share with and gains nothing.
+- A page cache of 16 MB instead of 2 made no difference that could be measured, and was left out.

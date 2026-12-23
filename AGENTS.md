@@ -16,6 +16,7 @@ src/host/rest.zig   REST bindings: rules, route matching, input assembly, REST r
 src/host/live.zig   the live channel: WebSocket hub, presence, notices after commit
 src/host/store.zig  SQLite records, Tx (reads, writes, derived ids), plans, idempotency rows
 src/host/query.zig  filters, order, cursors and indexes behind Tx.select and Ctx.query
+src/host/flush.zig  group commit: one fsync of the log for every call that waits
 src/host/lock.zig   which process serves a database: a lock file beside it
 src/host/metrics.zig Prometheus metrics (`ServeOptions.metrics`)
 src/host/migrate.zig migrations: changing stored records once, before the server starts
@@ -28,6 +29,7 @@ src/testing.zig     bf.testing.Harness: call/commit/replay ops and traces on hos
 src/cli/            the `bifrost` CLI: check, test, new op, contract diff (std only)
 examples/invoicing  reference app from agent-contract/reference-app/invoicing.md
 examples/garden     a shared garden: a whole app with its web page (docs/garden.md)
+examples/economy    a game's economy with fehu-economy's API (docs/economy.md)
 examples/quotes     a septar-shaped quote relay: app tasks, memory records, live topics
 src/host/feed.zig   app tasks (supervised, restarted, stopped on shutdown) and feed writes
 sim/norn            separate package: a bifrost server and clients in a norn world
@@ -67,6 +69,7 @@ sim/norn            separate package: a bifrost server and clients in a norn wor
 | `just example` | Runs the invoicing reference app on :8080. |
 | `just conformance` | Runs the agent-contract Hurl suite against the example (`just conformance std_io` on the std.Io transport), then `tests/rest.hurl`. |
 | `just garden` | `examples/garden` on :8787 and `tests/garden_live.py` (`just garden std_io`). |
+| `just economy` | `examples/economy` on :8788 and `tests/economy.py`: rules, races, answers equal to fehu's, kills (`just economy std_io`). |
 | `just quotes` | `examples/quotes` with its fake source: `tests/quotes.hurl`, `tests/quotes_live.py`, SIGTERM (`just quotes std_io`). |
 | `just rest` | `tests/rest.hurl` (the example's REST routes) on a fresh server (`just rest std_io`). |
 | `just test-norn` | `sim/norn`: a bifrost server and its clients under norn, through partitions and swarm faults. |
@@ -77,6 +80,8 @@ sim/norn            separate package: a bifrost server and clients in a norn wor
 | `just walkthrough` | `tests/walkthrough.py`: the README's "Getting started" in a fresh app, its contract snapshot and its generated guide. |
 | `just doctor` | Installed tools against the versions CI uses. |
 | `just bench` | `bench/`: latency of reads and writes at a fixed rate, with and without slow outside calls (`docs/bench.md`). |
+| `just bench-compare BASE NEW` | Two builds of `bench/` by turns, also with slower flushes (`--sync-ms`). |
+| `just power-loss` | `tests/power_loss.py`: cuts the power of a server under writes and looks for every answered one. |
 | `just bench-matrix` | The target workload of `docs/bench.md` with 100,000 records, lock and CPU use, and the highest rates (about 8 minutes). |
 
 Run `just check && just test` after every change. Never declare a milestone done with
@@ -273,6 +278,15 @@ Design and the spike that motivated it: `docs/feeds.md`.
 
 - [x] **v0.11.1.** A token that could not be checked is a 500 to retry, not a 401, and the
       check waits for the write lock. Version 0.11.1 (checked 2026-12-23).
+
+- [x] **Writes together, and work at a time.** One flush of the log for
+      the calls that wait at the same moment (`src/host/flush.zig`), and scheduled
+      ops (`.every_ms`, `host.Route.every_ns`). Checked 2026-12-23 by `just bench-compare`,
+      `just power-loss` on both transports, and host and framework tests.
+
+- [x] **An economy.** `examples/economy` (`docs/economy.md`) serves fehu-economy's API. Checked
+      2026-12-23 by its tests and `just economy` on both transports, which gives the answers of
+      the Rust server.
 
 ## Definition of done
 

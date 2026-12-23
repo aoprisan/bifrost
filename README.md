@@ -44,6 +44,7 @@ pub fn handle(ctx: *bf.Ctx, in: Op.Input) Op.Result { ... }
 | Errors | Zig error sets become problem+json, with `.next` hints and `.paths` pointers. A bad input gives `invalid_input` with the pointer to the first bad member. |
 | Store | SQLite: versioned JSON records through `ctx.read / list / insert / update / delete`. |
 | Queries | `ctx.query(Order, .{ .where = .{ .customer = c, .total = .{ .gte = 100 } }, .order_by = .created_ns, .desc = true, .after = in.cursor, .limit = 20 })` returns one page and the cursor of the next. `pub const indexes = .{.{ .customer, .created_ns }};` on the record type keeps it fast as the table grows. |
+| Scheduled ops | Ops declared with `.every_ms = 1000` are called by the server itself, once in each interval even if it dies in between, for work that is due at a time. Clients cannot call them. |
 | Jobs | Ops declared with `.job = true` answer 202 `job_started`. Their status is at `/_agent/jobs/{id}`, as JSON or server-sent events. Handlers report progress with `ctx.progress`. |
 | Approvals | Ops with `money` or `irreversible` effects wait for a human: 202 `approval_required`, then `<app> approvals approve ID`. The running server makes the call. |
 | Cost budgets | An op declares `.cost = N`, and `ServeOptions.cost_budget` caps what each caller spends per window (429 `budget_exceeded`). `caller_of` decides who the caller is. |
@@ -54,7 +55,7 @@ pub fn handle(ctx: *bf.Ctx, in: Op.Input) Op.Result { ... }
 | Traces | Every call (HTTP and MCP) records a trace at `/_agent/trace/{id}`. `bf.testing.Harness.replayTrace` reruns it. The trace, job and approval of a call made with a credential are shown to the same caller only. |
 | Retention | A retry with the same key is answered from the stored call for 30 days (`ServeOptions.retry_window_ns`); then the call, its job and its approval are forgotten, and the key makes a new call. The newest 10,000 traces are kept. |
 | Untrusted text | `bf.Untrusted([]const u8)` serialises as `{"untrusted": …}`, with `x-untrusted` in the schema, so callers treat it as data. |
-| MCP | Streamable HTTP: `initialize`, `ping`, `tools/list`, `tools/call`. The Origin header is checked. |
+| MCP | Streamable HTTP: `tools/list` and `tools/call`, for clients that open with `initialize` (up to 2025-11-25) and for those that do not (2026-07-28). The Origin header is checked. |
 | REST routes | `.http = .{ .method = .GET, .path = "/invoices/{invoice_id}" }` also serves an op as a plain HTTP route for clients that are not agents: input from the path, query and body, the output itself as the answer (`201` + `Location`, `204`, `Link: rel="next"`), errors as `application/problem+json` with per-error statuses. Same idempotency, plans, approvals, jobs, budgets and traces. See `docs/rest-bindings.md`. |
 | App backends | Bearer accounts (`ctx.issueCredential`, `.auth`), the caller's address and headers (`.context`), CORS, a WebSocket push channel (`ServeOptions.live`, `ctx.notify`), free-form JSON (`bf.Json`, `bf.Maybe`), whole-value and raw bodies, per-route body limits, `ctx.fail` messages and operator-only admin ops. `examples/garden` ports a game's Rust server with them; see `docs/rest-bindings.md` section 9. |
 | Transports | http.zig by default. `ServeOptions.transport = .std_io` (or `<app> serve --transport std_io`) serves on `std.Io.net` and `std.http.Server` alone, so the server runs under a simulated `Io`. Both pass the conformance suite. |
@@ -236,7 +237,8 @@ routes with `h.request(.POST, "/todos", .{ .body = ..., .key = ... })`, and
 `examples/invoicing` is the full reference app. It shows reads with paging, `.next`
 hints, approvals, jobs with progress, costs and an outside service. `examples/garden`
 is a whole app with its web page: a shared garden's members, beds, seeds and noticeboard
-(`docs/garden.md`).
+(`docs/garden.md`), and `examples/economy` a game's backend with conserved money, goods, jobs
+that finish later and rewards (`docs/economy.md`).
 
 ## Modules
 

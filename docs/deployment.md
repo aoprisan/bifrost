@@ -30,6 +30,7 @@ The app decides its options in `main`. The ones a deployment sets:
 | `metrics` | `.{ .token = ... }`, see below. |
 | `auto_approve` | Never in production. |
 | `durable_writes` | Leave it on unless losing the last calls in a power loss is acceptable (see Durability). |
+| `group_commit` | Leave it on. Off, every write waits for the disk alone, and nobody sees a write before it is on the disk. |
 
 ## Run
 
@@ -187,7 +188,10 @@ are as they were at the backup. Two consequences:
 **Durability.** An answered call is on the disk: neither a killed process nor a power loss
 undoes it, as long as the disk keeps what it said it wrote. `durable_writes = false` saves the
 wait on a slow disk, and then a power loss can undo the last calls after they were answered
-([SQLite's documentation](https://www.sqlite.org/pragma.html#pragma_synchronous)). Traces, cost
+([SQLite's documentation](https://www.sqlite.org/pragma.html#pragma_synchronous)). Calls at the
+same time share that wait (`group_commit`), and a read may show a write up to one wait before it is
+on the disk. If the disk refuses a flush, writes answer 500 and `/_agent/health` 503 until a restart:
+find out what is wrong with the disk first. Traces, cost
 budgets, "last seen" times and what tasks write through `Feed` never wait, so a power loss can
 undo the last of them.
 
@@ -239,8 +243,10 @@ and record: `python3 tests/upgrade.py record OLD/zig-out/bin/invoicing v0.12.0`.
 
 - Calls take turns at the store, writes and reads alike. On 4 slow virtual processors, with
   100,000 records, that allowed about 3,500 requests per second with 10% writes, or 9,000 with
-  `.trace = .writes`, and 2,000 writes ([bench.md](bench.md)). Yours depend on your ops and disk:
+  `.trace = .writes`, and 2,300 writes ([bench.md](bench.md)). Yours depend on your ops and disk:
   watch the rate of `bifrost_store_hold_seconds_sum`.
+- Ops with `.every_ms` run one after another, each as a call of its own. Those that find nothing to
+  do cost a read. A failure is in the log and in `bifrost_calls_total`, and keeps its trace.
 - Ops that only read run beside the others, at most `readers` (4) at once. One that also writes
   holds up the rest while it reads: about 0.1 s per 100,000 records, also as a job. Read by an
   index or a page at a time.

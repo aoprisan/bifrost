@@ -84,6 +84,13 @@ pub const FrameworkError = error{ OutOfMemory, StoreFailed, ExternalFailed, Effe
 ///   (`live.Options.on_connect`), never at `/op`, over MCP or REST, and in no discovery
 ///   document. Read-only (rule live-op-read-only); it sees the connection:
 ///   `ctx.subscribe`, `ctx.unsubscribe`, `ctx.topics`, `ctx.reply`.
+/// - `every_ms` (optional): the server calls the op itself, with input `{}`, once in each
+///   interval of this many milliseconds (at least 100), for work that is due at a time:
+///   ending auctions, sending reminders. Find what is due with an indexed `ctx.query` and
+///   `ctx.now()`; a limit per call keeps others from waiting. An interval's changes are
+///   made once even when the server dies, a call that changes nothing leaves no trace,
+///   and intervals missed while the server was down are not made up for. Clients cannot
+///   call the op and no document lists it (rules schedule-input, schedule-internal).
 /// - `trace` (optional): which of its calls keep a trace (`host.TraceMode`), instead of
 ///   `ServeOptions.trace`.
 pub fn op(comptime spec: anytype) type {
@@ -116,6 +123,19 @@ pub fn op(comptime spec: anytype) type {
                     @tagName(e) ++ "; commands only read (rule live-op-read-only)");
             if (@hasField(S, "http"))
                 @compileError("bifrost: op \"" ++ spec.name ++ "\" is a live-channel command (.live = true) and also binds a REST route; a command is reached only on the live channel (rule live-op-read-only)");
+        }
+        if (@hasField(S, "every_ms")) {
+            const where = "bifrost: op \"" ++ spec.name ++ "\" is called by the server (.every_ms)";
+            if (spec.every_ms < 100)
+                @compileError(where ++ " more often than every 100 ms (rule schedule-input)");
+            if (@typeInfo(spec.Input) != .@"struct") @compileError(where ++ " with input {}, so Input must be a struct (rule schedule-input)");
+            const in = @typeInfo(spec.Input).@"struct";
+            for (in.field_names, in.field_types, in.field_attrs) |n, t, at| if (at.default_value_ptr == null and @typeInfo(t) != .optional)
+                @compileError(where ++ " with input {}, but Input." ++ n ++ " has no default (rule schedule-input)");
+            for (.{ "http", "live", "job", "auth" }) |f| if (@hasField(S, f))
+                @compileError(where ++ " and no client can call it, but it sets ." ++ f ++ " (rule schedule-internal)");
+            for (effects) |e| if (e == .money or e == .irreversible)
+                @compileError(where ++ " but declares effect ." ++ @tagName(e) ++ ", which a human approves first; queue the work and let someone call an op for it (rule schedule-internal)");
         }
         if (@hasField(S, "next")) checkPerError(spec.name, spec.Errors, @TypeOf(spec.next), "next", "next-unknown-error");
         if (@hasField(S, "paths")) {
@@ -153,6 +173,10 @@ pub fn op(comptime spec: anytype) type {
         pub const auth: host.Auth = if (@hasField(S, "auth")) spec.auth else .none;
         /// A live-channel command (`spec.live`).
         pub const live: bool = if (@hasField(S, "live")) spec.live else false;
+        /// How often the server calls it (`spec.every_ms`), or null.
+        pub const every_ms: ?u32 = if (@hasField(S, "every_ms")) spec.every_ms else null;
+        /// No client can call it: a live-channel command or a scheduled op.
+        pub const internal: bool = live or every_ms != null;
         /// Which calls keep a trace (`spec.trace`); null: the server's setting.
         pub const trace: ?host.TraceMode = if (@hasField(S, "trace")) spec.trace else null;
         /// What the op learns about the request (`spec.context`).
@@ -505,7 +529,7 @@ pub const Ctx = struct {
         ctx.tx.reply(try std.json.Stringify.valueAlloc(ctx.arena, message, .{}));
     }
 
-    /// When `subject` was last seen, Unix nanoseconds: its last request with a
+    /// When `subject` was last seen, Unix nanoseconds, to the second: its last request with a
     /// credential, or the credential's issue; null when never. Read like a record
     /// (host table `_seen`), so it replays.
     pub fn lastSeen(ctx: *Ctx, subject: []const u8) FrameworkError!?i64 {
@@ -1476,6 +1500,7 @@ pub fn routes(comptime ops: anytype) [ops.len]host.Route {
                 .context = O.context,
                 .trace = O.trace,
                 .live = O.live,
+                .every_ns = if (O.every_ms) |ms| @as(i64, ms) * std.time.ns_per_ms else null,
             };
         }
         if (host.rest.duplicate(&table)) |pair|
@@ -2348,6 +2373,112 @@ test "traces replay to the same decision; a changed handler diverges" {
     // Commits are recorded but not replayable.
     const cm = try h.commit("counter.create", planned, "k2");
     try std.testing.expectError(error.NotReplayable, h.replayTrace((try h.replayRecord(cm)).?.body));
+}
+
+const reminder_app = struct {
+    const Reminder = struct {
+        pub const table = "reminders";
+        pub const id_prefix = "rem";
+        pub const indexes = .{.{ .sent, .due_ns }};
+        id: []const u8 = "",
+        due_ns: i64,
+        sent: bool = false,
+    };
+    const Create = op(.{
+        .name = "reminder.create",
+        .doc = "Remind at a time.",
+        .effects = &.{.write},
+        .idempotency = .key_required,
+        .Input = struct { due_ns: i64 },
+        .Output = struct { id: []const u8 },
+        .Errors = error{},
+    });
+    const Send = op(.{
+        .name = "reminder.send",
+        .doc = "Send the reminders that are due.",
+        .effects = &.{ .read, .write, .external },
+        .idempotency = .key_required,
+        .every_ms = 1000,
+        .Input = struct { limit: u32 = 2 },
+        .Output = struct { sent: usize },
+        .Errors = error{},
+    });
+    const Mail = external(.{
+        .name = "mail.send",
+        .doc = "Send a mail.",
+        .Request = MailRequest,
+        .Response = MailResponse,
+        .planned = plannedMail,
+    });
+    const MailRequest = struct { id: []const u8 };
+    const MailResponse = struct { ok: bool };
+    fn plannedMail(_: MailRequest) MailResponse {
+        return .{ .ok = true };
+    }
+    fn create(ctx: *Ctx, in: Create.Input) Create.Result {
+        return .{ .id = try ctx.insert(Reminder, .{ .due_ns = in.due_ns }) };
+    }
+    fn send(ctx: *Ctx, in: Send.Input) Send.Result {
+        const due = try ctx.query(Reminder, .{ .where = .{ .sent = false, .due_ns = .{ .lte = ctx.now() } }, .order_by = .due_ns, .limit = in.limit });
+        for (due.items) |d| {
+            _ = try ctx.external(Mail, .{ .id = d.id });
+            ctx.update(Reminder, d.id, .{ .due_ns = d.due_ns, .sent = true }) catch return error.StoreFailed;
+        }
+        return .{ .sent = due.items.len };
+    }
+    const ops = .{ .{ Create, create }, .{ Send, send } };
+
+    var down = false;
+    fn mail(_: Mail.Request) anyerror!Mail.Response {
+        if (down) return error.ConnectionRefused;
+        return .{ .ok = true };
+    }
+};
+
+test "scheduled ops: called by the server once per interval, and by nobody else" {
+    var h = try testing.Harness(reminder_app.ops).init(std.testing.allocator);
+    defer h.deinit();
+    reminder_app.down = false;
+    try h.stub(reminder_app.Mail, reminder_app.mail);
+
+    // No client can call it, and no document speaks of it.
+    try expectEqualStrings("unknown_op", (try h.call("reminder.send", .{}, .{ .key = "k" })).errorCode().?);
+    try std.testing.expect(std.mem.indexOf(u8, comptime contract.contractDoc(reminder_app.ops), "reminder.send") == null);
+
+    // Nothing due: nothing is left behind.
+    const before = try h.store.recordCount();
+    try std.testing.expectEqual(@as(usize, 0), try h.runSchedules());
+    try std.testing.expectEqual(before, try h.store.recordCount());
+    try std.testing.expect(try h.store.recall(h.arena(), "reminder.send", "schedule:reminder.send:0") == null);
+
+    const now: i64 = @intCast(std.Io.Clock.real.now(h.io()).nanoseconds);
+    for ([_][]const u8{ "a", "b", "c" }) |k| _ = try h.call("reminder.create", .{ .due_ns = now + 500 * std.time.ns_per_ms }, .{ .key = k });
+    // The interval has had its call.
+    try std.testing.expectEqual(@as(usize, 0), try h.runSchedules());
+    h.advance(std.time.ns_per_s);
+    try std.testing.expectEqual(@as(usize, 1), try h.runSchedules());
+    try std.testing.expectEqual(@as(usize, 2), h.external_calls.items.len);
+    // Not twice in one interval, and not after a restart either: the key remembers.
+    try std.testing.expectEqual(@as(usize, 0), try h.runSchedules());
+    h.schedule = @splat(.{});
+    try std.testing.expectEqual(@as(usize, 0), try h.runSchedules());
+    try std.testing.expectEqual(@as(usize, 2), h.external_calls.items.len);
+
+    // The service is down: again after 1 s, then 2 s, but the next interval comes first.
+    reminder_app.down = true;
+    defer reminder_app.down = false;
+    h.advance(std.time.ns_per_s);
+    try std.testing.expectEqual(@as(usize, 0), try h.runSchedules());
+    const tried = h.external_calls.items.len;
+    try std.testing.expectEqual(@as(usize, 3), tried);
+    try std.testing.expectEqual(@as(usize, 0), try h.runSchedules()); // not at once
+    try std.testing.expectEqual(tried, h.external_calls.items.len);
+    reminder_app.down = false;
+    // Intervals in between are skipped: one call does what is due.
+    h.advance(10 * std.time.ns_per_s);
+    try std.testing.expectEqual(@as(usize, 1), try h.runSchedules());
+    try std.testing.expectEqual(@as(usize, 4), h.external_calls.items.len);
+    try std.testing.expectEqual(@as(usize, 0), try h.runSchedules());
 }
 
 const job_app = struct {
