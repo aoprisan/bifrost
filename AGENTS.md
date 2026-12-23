@@ -288,6 +288,9 @@ Design and the spike that motivated it: `docs/feeds.md`.
       2026-12-23 by its tests and `just economy` on both transports, which gives the answers of
       the Rust server.
 
+- [x] **v0.12.0.** Writes that share a flush, scheduled ops, MCP 2026-07-28, the economy; a
+      database of this version for `just upgrade`. Version 0.12.0 (checked 2026-12-23).
+
 ## Definition of done
 
 `just check`, `just test` and `just conformance` pass; before a release, record its database for

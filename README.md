@@ -74,7 +74,7 @@ zig init --minimal
 ```
 
 ```bash
-zig fetch --save=bifrost https://github.com/aoprisan/bifrost/archive/refs/tags/v0.11.1.tar.gz
+zig fetch --save=bifrost https://github.com/aoprisan/bifrost/archive/refs/tags/v0.12.0.tar.gz
 ```
 
 Replace `build.zig` with the following. It builds the app, installs the `bifrost` CLI
@@ -270,7 +270,8 @@ the rules and the milestones.
 
 ## Status
 
-0.11.1 fixes good tokens being refused now and then. 0.11.0 does less work per call, so writes
+0.12.0 lets writes at the same time share one wait for the disk, calls ops on a schedule, and speaks
+MCP 2026-07-28. 0.11.1 fixes good tokens being refused now and then. 0.11.0 does less work per call, so writes
 at full load are 16 to 24% faster, and serves an embedded site at `/` as well as below a prefix. 0.10.0 was about running a server for real:
 recovery after crashes, private traces, queries with indexes, migrations, metrics, and other
 requests going on while an outside service answers. Read
@@ -280,7 +281,7 @@ requests going on while an outside service answers. Read
 [norn](https://github.com/aoprisan/norn) world, through partitions and swarm faults
 (`just test-norn`), and kills the server mid-call. SQLite does its own I/O, which norn
 cannot see, so the database is in memory: `Store.afterCrash` leaves it as a killed
-process would, but a power loss or a disk fault is not simulated.
+process would. `just power-loss` cuts the power of a real server; a disk fault is not simulated.
 
 ## Embed a browser app
 
