@@ -3,6 +3,12 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-23: Each connection keeps the SQL statements it has compiled, up to 128; the one unused
+  longest goes first. Compiling them for every call was over half the work of a small one.
+  - `Stmt.deinit` resets the statement and clears its values instead of finalizing it, so it holds
+    no read lock and no copy of a record. SQLite compiles it again by itself when the schema changed.
+  - Whether a body names a reserved member (`_caller`, `_request`) is found by looking for its
+    characters; only a body that may is parsed for it. The op's decoding refuses what is not JSON.
 - 2026-12-23: `examples/garden` is an app of its own instead of a port of the Garden game's server.
   - The port proved that bifrost could take over an existing API. It had done that, and an example
     that copies another product's routes, words and rules teaches little about designing one.

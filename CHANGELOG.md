@@ -10,6 +10,10 @@ versions: [docs/compatibility.md](docs/compatibility.md).
 - `examples/garden` is no longer a port of a game's server but an app of its own, with a web
   page: a shared garden ([docs/garden.md](docs/garden.md)). The port is in v0.10.0.
 
+- Less work per call: compiled SQL statements are kept per connection, a body with a caller or
+  request context is no longer parsed an extra time, and an uploaded file is written into the
+  input once. Writes at full load gain 16 to 24% ([docs/bench.md](docs/bench.md)).
+
 ## 0.10.0 (2026-12-22)
 
 **Look at these before upgrading**
