@@ -60,6 +60,8 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const App, options: Serve
     try migrateStore(gpa, a.store, options.migrations, a.nowNs());
     try a.store.openReaders(gpa, options.readers);
     defer a.store.closeReaders();
+    if (options.group_commit) try a.store.openFlusher(io, gpa);
+    defer a.store.closeFlusher(io);
     if (options.in_doubt_ns != default_in_doubt_ns) a.in_doubt_ns = options.in_doubt_ns;
     var orphans: std.heap.ArenaAllocator = .init(gpa);
     defer orphans.deinit();
@@ -329,6 +331,12 @@ pub const ServeOptions = struct {
     /// but a power loss or a crash of the system can then undo the last calls after they
     /// were answered; a crash of the server alone never does.
     durable_writes: bool = true,
+    /// With `durable_writes`: calls that write at the same time share one disk sync, which
+    /// happens after they let go of the store lock. A call is still answered only once its
+    /// writes are on the disk, but another that reads (or a live notice) can show them a
+    /// moment earlier, and a power loss in that moment undoes them. False: one sync per
+    /// write, one after another, and nobody sees a write before it is safe.
+    group_commit: bool = true,
     /// Database connections for ops that only read, so they run beside other calls and
     /// each other instead of taking turns; as many as run at once. 0: they take turns.
     readers: u8 = 4,
@@ -843,6 +851,7 @@ pub const App = struct {
         defer app.store.mutex.unlock(app.io);
         app.store.begin() catch return .{ .status = 503, .body = "{\"status\":\"unavailable\"}" };
         app.store.rollback();
+        if (app.store.flusher.failed.load(.acquire)) return .{ .status = 503, .body = "{\"status\":\"unavailable\"}" };
         return .{ .status = 200, .body = "{\"status\":\"ok\"}" };
     }
 
@@ -932,10 +941,23 @@ pub const App = struct {
         };
         const t = token orelse return;
         if (t.len == 0) return;
+        const now = app.nowNs();
+        // Without the store lock when a reader is free.
+        const found = if (app.store.tryReader(app.io)) |r| found: {
+            defer app.store.releaseReader(app.io, r);
+            break :found try r.credential(arena, t);
+        } else found: {
+            app.store.mutex.lockUncancelable(app.io);
+            defer app.store.mutex.unlock(app.io);
+            break :found try app.store.credential(arena, t);
+        };
+        req.credential_refused = found == null;
+        const c = found orelse return;
+        req.subject = c.subject;
+        if (!Store.seenIsOld(c, now)) return;
         app.store.mutex.lockUncancelable(app.io);
         defer app.store.mutex.unlock(app.io);
-        req.subject = try app.store.authenticate(arena, t, app.nowNs());
-        req.credential_refused = req.subject == null;
+        try app.store.sawCredential(c, now);
     }
 
     /// The live channel's handshake: 401 without a valid credential (when it needs
@@ -1296,7 +1318,9 @@ pub const App = struct {
     /// `runAs`, tracing the REST method and path the call came in on (`http`).
     fn runTraced(app: *const App, arena: std.mem.Allocator, r: Route, mode: Mode, body: []const u8, key: ?[]const u8, trace: []const u8, caller: ?[]const u8, http: ?HttpCall) !Response {
         const started = std.Io.Clock.real.now(app.io).nanoseconds;
-        var rec: Recording = .{};
+        var rec: Recording = .{ .may_defer = true };
+        // The last commit this answer may tell of: its own, or the one a replay repeats.
+        var ticket: u64 = 0;
         const res = res: {
             if (mode == .live and !r.idempotency_key_required and !r.job and r.gated_effects.len == 0 and (r.cost == 0 or app.cost_budget == null)) {
                 // Nothing to look up or store: it never needs the lock.
@@ -1304,6 +1328,7 @@ pub const App = struct {
             }
             app.lockForCall();
             defer app.unlockAfterCall();
+            defer ticket = app.store.flusher.committed.load(.monotonic);
             rec.budget = app.awaitBudget(r, caller);
             break :res if (try app.overBudget(arena, r, caller, trace)) |refused|
                 refused
@@ -1311,6 +1336,8 @@ pub const App = struct {
                 try app.charge(arena, r, caller, try app.dispatch(arena, r, mode, body, key, trace, &rec));
         };
         app.record(arena, trace, r.name, @tagName(mode), body, key, started, res, rec, http);
+        // An error here answers 500 `internal`, retryable: the same key learns the outcome.
+        try app.store.flusher.wait(app.io, ticket);
         return res;
     }
 
@@ -1923,6 +1950,9 @@ pub const App = struct {
         /// The server stopped during an outside call; nothing was applied.
         interrupted: bool = false,
         job_id: ?[]const u8 = null,
+        /// Set by the caller: it waits for the disk itself, after it let go of the store
+        /// lock, so the call's commit need not (flush.zig).
+        may_defer: bool = false,
         /// Set by the caller: whose budget the call spends (`awaitBudget`).
         budget: ?[]const u8 = null,
         /// The subject of a call refused before its body said who made it (`ownerOf`).
@@ -1974,6 +2004,9 @@ pub const App = struct {
         const seed = id_seed orelse key orelse try app.randomHex(arena, 16);
         const now: i64 = now_ns orelse @intCast(std.Io.Clock.real.now(app.io).nanoseconds);
         const inputs = .{ .job_id = rec.job_id, .budget = rec.budget };
+        const may_defer = for_real and rec.may_defer and !app.hold_lock;
+        var deferred = false;
+        defer if (deferred) app.store.sync(true);
         var known: []const store_mod.Attempt = &.{};
         var rounds: usize = 0;
         var done = false;
@@ -1993,9 +2026,11 @@ pub const App = struct {
         }
         const outcome = if (read) |a| outcome: {
             tx = a.tx;
+            deferred = may_defer and app.store.deferSync();
             try app.store.begin();
             break :outcome a.outcome;
         } else while (true) : (rounds += 1) {
+            deferred = may_defer and app.store.deferSync();
             try app.store.begin();
             if (for_real and app.hold_lock) {
                 app.store.dropOrphans(app.io);
@@ -2021,6 +2056,10 @@ pub const App = struct {
             const outcome = r.call(&call);
             const halt = tx.halted orelse break outcome;
             app.store.rollback();
+            // What it stores before it goes outside must be on the disk by then, and
+            // others get the lock meanwhile.
+            if (deferred) app.store.sync(true);
+            deferred = false;
             switch (halt) {
                 .main => unreachable, // it has the store
                 .blocked => |item| app.waitForClaim(&holder, item) catch |err| return app.refusedClaim(arena, trace, err, &holder, item),
@@ -2075,7 +2114,7 @@ pub const App = struct {
                 if (r.idempotency_key_required)
                     try app.store.remember(r.name, key.?, now, .{ .input_hash = input_hash, .status = 200, .response = envelope });
                 if (holder.stored) try app.store.dropHeld(r.name, key.?);
-                try app.store.commit();
+                if (deferred) try app.store.commitUnsynced() else try app.store.commit();
                 holder.stored = false;
                 done = true;
                 app.deliver(tx.notices.items);
@@ -3553,11 +3592,65 @@ test {
     _ = IoTransport;
     _ = sqlite;
     _ = store_mod;
+    _ = @import("flush.zig");
     _ = mcp;
     _ = @import("sim.zig");
     _ = claims_mod;
     _ = migrate;
     _ = metrics;
+}
+
+test "group commit: calls at the same time share syncs, and no answer comes before its own" {
+    const Ctx = struct {
+        app: *const App,
+        early: std.atomic.Value(u32) = .init(0),
+        failed: std.atomic.Value(u32) = .init(0),
+        fn work(c: *@This(), n: usize) void {
+            for (0..20) |i| {
+                var state: std.heap.ArenaAllocator = .init(testing.allocator);
+                defer state.deinit();
+                const a = state.allocator();
+                const key = std.fmt.allocPrint(a, "k{d}-{d}", .{ n, i }) catch unreachable;
+                const res = c.app.handle(a, .{ .method = .POST, .path = "/op/job.work", .body = "{}", .idempotency_key = key });
+                if (res.status != 200) _ = c.failed.fetchAdd(1, .monotonic);
+                // Its commit was one of those counted before the sync that let it go.
+                const f = &c.app.store.flusher;
+                f.mutex.lockUncancelable(c.app.io);
+                defer f.mutex.unlock(c.app.io);
+                if (f.synced < i + 1) _ = c.early.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, ".zig-cache/tmp/{s}/t.sqlite", .{tmp.sub_path}, 0);
+    var store = try Store.open(path);
+    defer store.close();
+    try store.openFlusher(testing.io, testing.allocator);
+    defer store.closeFlusher(testing.io);
+    try testing.expect(store.flusher.log != null);
+    const routes = [_]Route{.{ .name = "job.work", .idempotency_key_required = true, .call = job_routes.work }};
+    const app: App = .{ .io = testing.io, .routes = &routes, .store = &store };
+    var c: Ctx = .{ .app = &app };
+    var threads: [8]std.Thread = undefined;
+    for (&threads, 0..) |*t, n| t.* = try std.Thread.spawn(.{}, Ctx.work, .{ &c, n });
+    for (threads) |t| t.join();
+    try testing.expectEqual(@as(u32, 0), c.failed.load(.monotonic));
+    try testing.expectEqual(@as(u32, 0), c.early.load(.monotonic));
+    try testing.expectEqual(@as(usize, 160), try store.recordCount());
+    try testing.expectEqual(@as(u64, 160), store.flusher.synced);
+    try testing.expect(store.flusher.syncs.load(.monotonic) <= 160);
+    try testing.expect(store.syncing); // the state others rely on
+
+    // A sync that failed: writes answer 500 from then on, and the server is not healthy.
+    testing.log_level = .err;
+    store.flusher.failed.store(true, .release);
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    try testing.expectEqual(@as(u16, 500), app.handle(a, .{ .method = .POST, .path = "/op/job.work", .body = "{}", .idempotency_key = "after" }).status);
+    try testing.expectEqual(@as(u16, 503), app.handle(a, .{ .method = .GET, .path = App.health_path }).status);
 }
 
 test "rfc3339" {
@@ -5011,7 +5104,7 @@ test "outside calls: a token and random bytes are the same after the call, and t
     try testing.expectEqual(@as(usize, 1), w.svc.calls.load(.monotonic));
     const env = (try std.json.parseFromSliceLeaky(std.json.Value, arena, res.body, .{})).object;
     const token = env.get("data").?.array.items[0].string;
-    try testing.expectEqualStrings("ana", (try w.store.authenticate(arena, token, 0)).?);
+    try testing.expectEqualStrings("ana", (try w.store.credential(arena, token)).?.subject);
 
     const paid = app.handle(arena, .{ .method = .POST, .path = "/op/pay", .body = "{\"id\":\"a\"}", .idempotency_key = "p" });
     const trace = (try std.json.parseFromSliceLeaky(std.json.Value, arena, paid.body, .{})).object.get("trace").?.string;

@@ -505,7 +505,7 @@ pub const Ctx = struct {
         ctx.tx.reply(try std.json.Stringify.valueAlloc(ctx.arena, message, .{}));
     }
 
-    /// When `subject` was last seen, Unix nanoseconds: its last request with a
+    /// When `subject` was last seen, Unix nanoseconds, to the second: its last request with a
     /// credential, or the credential's issue; null when never. Read like a record
     /// (host table `_seen`), so it replays.
     pub fn lastSeen(ctx: *Ctx, subject: []const u8) FrameworkError!?i64 {
