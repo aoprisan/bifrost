@@ -1102,15 +1102,19 @@ pub const App = struct {
         const wants_request = r.context.request or r.context.presence;
         if (r.auth == .none and !wants_request) return .{ .body = body };
         const trimmed = std.mem.trim(u8, body, " \t\r\n");
-        if (trimmed.len < 2 or trimmed[0] != '{') return .{ .body = body };
-        const v = std.json.parseFromSliceLeaky(std.json.Value, arena, trimmed, .{}) catch return .{ .body = body };
-        if (v != .object) return .{ .body = body };
-        for ([_][]const u8{ caller_member, request_member }) |m| if (v.object.get(m) != null) {
-            var p = Problem.framework(400, "invalid_input", "Reserved input member");
-            p.path = try std.fmt.allocPrint(arena, "/{s}", .{m});
-            p.detail = try std.fmt.allocPrint(arena, "{s} is set by the server", .{m});
-            return .{ .refused = p };
-        };
+        if (trimmed.len < 2 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') return .{ .body = body };
+        // Only a body that may name a reserved member is parsed here. Any other is an object
+        // with the members below exactly when it is one without them, so the op's own decoding
+        // finds what is wrong with it.
+        if (mayReserve(trimmed)) {
+            const v = std.json.parseFromSliceLeaky(std.json.Value, arena, trimmed, .{}) catch return .{ .body = body };
+            for ([_][]const u8{ caller_member, request_member }) |m| if (v.object.get(m) != null) {
+                var p = Problem.framework(400, "invalid_input", "Reserved input member");
+                p.path = try std.fmt.allocPrint(arena, "/{s}", .{m});
+                p.detail = try std.fmt.allocPrint(arena, "{s} is set by the server", .{m});
+                return .{ .refused = p };
+            };
+        }
         var parts: std.ArrayList([]const u8) = .empty;
         if (r.auth != .none) try parts.append(arena, try std.fmt.allocPrint(arena, "\"{s}\":{s}", .{ caller_member, try std.json.Stringify.valueAlloc(arena, req.subject, .{}) }));
         const inner = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n");
@@ -1129,6 +1133,21 @@ pub const App = struct {
             try parts.append(arena, try std.fmt.allocPrint(arena, "\"{s}\":{s}", .{ request_member, ctx_json }));
         }
         return .{ .body = try std.fmt.allocPrint(arena, "{{{s}}}", .{try std.mem.join(arena, ",", parts.items)}) };
+    }
+
+    /// Whether `body` can hold a reserved member's name, written out or with escapes. One
+    /// character is looked for at a time, which is many times faster than a word.
+    fn mayReserve(body: []const u8) bool {
+        var at: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, body, at, '_')) |i| : (at = i + 1) {
+            const rest_of = body[i..];
+            if (std.mem.startsWith(u8, rest_of, caller_member) or std.mem.startsWith(u8, rest_of, request_member)) return true;
+        }
+        at = 0;
+        while (std.mem.indexOfScalarPos(u8, body, at, '\\')) |i| : (at = i + 1) {
+            if (i + 1 < body.len and body[i + 1] == 'u') return true;
+        }
+        return false;
     }
 
     fn activeDay(app: *const App) !usize {
@@ -4196,6 +4215,41 @@ const ext_test = struct {
         }
     };
 };
+
+test "a body names a reserved member however it is written, and only a whole one gets the host's" {
+    try testing.expect(App.mayReserve("{\"_caller\":1}"));
+    try testing.expect(App.mayReserve("{\"a\":{},\"_request\":1}"));
+    try testing.expect(App.mayReserve("{\"\\u005fcaller\":1}"));
+    try testing.expect(App.mayReserve("{\"_c\\u0061ller\":1}"));
+    try testing.expect(!App.mayReserve("{\"a_b\":\"_c\\\\\"}"));
+
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var store = try Store.open(":memory:");
+    defer store.close();
+    const routes = [_]Route{};
+    const app: App = .{ .io = testing.io, .routes = &routes, .store = &store };
+    var r = ext_test.routes[0];
+    r.auth = .required;
+    r.context = .{ .request = true };
+    const req: Request = .{ .method = .POST, .path = "/", .subject = "ana" };
+    for ([_][]const u8{ "{}", " {\"a\": 1 } ", "{\"a\":\"b\\\\\"}" }) |body| {
+        const got = (try app.prepare(arena, r, req, body)).body;
+        const v = (try std.json.parseFromSliceLeaky(std.json.Value, arena, got, .{})).object;
+        try testing.expectEqualStrings("ana", v.get("_caller").?.string);
+        try testing.expect(v.get("_request").? == .object);
+    }
+    // What is not one JSON object does not become one by the members put round it.
+    for ([_][]const u8{ "", "[]", "{", "{\"a\":1]", "{\"a\":1}}", "{\"a\":1},{\"b\":1}", "{,}", "{\"a\":1,}", "{\"a\":\"}", "{\"a\":\"\\}", "{\"a\":{\"b\":1}", "{\"a\":[1}", "{\"a\"}", "{\"a\":}", "{\"a\":\"}\"}\"}" }) |body| {
+        const got = (try app.prepare(arena, r, req, body)).body;
+        if (std.json.parseFromSliceLeaky(std.json.Value, arena, got, .{})) |v|
+            try testing.expect(v != .object)
+        else |_| {}
+    }
+    for ([_][]const u8{ "{\"_caller\":\"bo\"}", "{\"\\u005fcaller\":\"bo\"}", "{\"a\":1,\"_request\":{}}" }) |body|
+        try testing.expectEqualStrings("Reserved input member", (try app.prepare(arena, r, req, body)).refused.title);
+}
 
 test "externals: live calls go out with a stable key and are traced; replay reuses them" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
