@@ -16,6 +16,9 @@ versions: [docs/compatibility.md](docs/compatibility.md).
   ([docs/bench.md](docs/bench.md)). A call is still answered only when its writes are on the disk,
   but others can see them up to one flush earlier.
 - Prepared statements are kept: a fifth more calls per second when each is a write or leaves a trace.
+- A record's version is counted without `RETURNING`, for which SQLite made a temporary table per
+  record written: 7 to 20% more writes in `examples/economy`, and more than half as many again in
+  galdr's, whose C library mapped new memory for each.
 - Requests with a credential no longer write at each call; `ctx.lastSeen` is exact to the second.
 - `just power-loss` cuts the power of a server under writes and looks for every answered one;
   `just bench-compare` measures two builds by turns.

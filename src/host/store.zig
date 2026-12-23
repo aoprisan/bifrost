@@ -628,13 +628,17 @@ pub const Store = struct {
         return .{ .body = (try st.text(arena, 0)) orelse "", .owner = (try st.text(arena, 1)) orelse "" };
     }
 
-    /// A fresh record version. Call it in a transaction.
+    /// A fresh record version. Call it in a transaction, which keeps other processes from
+    /// taking the same one. Two statements and no `RETURNING`: SQLite collects returned rows
+    /// in a temporary table, and making one for every record written cost more than the write.
     pub fn nextVersion(s: *Store) Error!i64 {
-        var st = s.db.prepare("UPDATE meta SET v = v + 1 WHERE k = 'version' RETURNING v") catch return error.StoreFailed;
-        defer st.deinit();
-        if (!(st.step() catch return error.StoreFailed)) return error.StoreFailed;
-        const v = st.int(0);
-        _ = st.step() catch return error.StoreFailed;
+        const v = blk: {
+            var st = s.db.prepare("SELECT v FROM meta WHERE k = 'version'") catch return error.StoreFailed;
+            defer st.deinit();
+            if (!(st.step() catch return error.StoreFailed)) return error.StoreFailed;
+            break :blk st.int(0) + 1;
+        };
+        s.db.run("UPDATE meta SET v = ? WHERE k = 'version'", .{v}) catch return error.StoreFailed;
         return v;
     }
 
