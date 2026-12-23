@@ -249,3 +249,32 @@ At 500 requests per second, 10% writes, over 32 connections, Roc ops answer with
 p99 7.4 ms (Zig: 1.3 and 6.4).
 
 Many outside calls at once: see `docs/DECISIONS.md`, 2026-12-22, operating a server.
+
+## 2026-12-23: where a call's time goes
+
+Profiles (callgrind, ReleaseSafe) of a server with small records, 1.2 MB JSON documents and 6 MB
+uploads. Over half the work of a small call was compiling the same SQL again, so each connection
+now keeps its statements (`src/host/sqlite.zig`). Highest rates with 32 connections, httpz,
+20,000 records, two runs of 1.5 s each, by turns, on the machine above:
+
+| Traces | Requests | before | after | |
+| --- | --- | --- | --- | --- |
+| all | one record | 11,614 | 12,972 | +12% |
+| all | reads | 8,777 | 9,341 | +6% |
+| all | reads, 10% writes | 6,903 | 7,961 | +15% |
+| all | writes | 2,751 | 3,418 | +24% |
+| writes | reads, 10% writes | 18,095 | 19,432 | +7% |
+| writes | writes | 3,008 | 3,477 | +16% |
+
+Reads that keep no trace did not get faster (about 28,000 a second before and after, four runs
+each): the server's own work fell from 25 to 19 µs per request, but the kernel's, for the sockets,
+is about 80.
+
+A big body costs one pass over it for each time it is parsed or written, 5 to 10 ms per MB. Two
+passes are gone: a PUT of 1.2 MB took 84 ms and takes 69, an upload of 6 MB 113 and 95. What is
+left for a document sent as a route's whole body: parsed twice (`rest.assemble`, the op's input),
+written twice (the input, the record) and hashed once; one that is read is parsed and written
+twice, since a REST answer is taken out of the envelope (`rest.respond`).
+
+**Measure a release build.** The same server built without `-Doptimize=ReleaseSafe` is 3 to 12
+times slower.

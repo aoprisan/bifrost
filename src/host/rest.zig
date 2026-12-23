@@ -352,6 +352,16 @@ pub fn assemble(arena: std.mem.Allocator, b: Binding, args: []const Arg, query: 
         .members => {},
         .raw => |m| {
             const enc = std.base64.standard.Encoder;
+            if (obj.count() == 0) {
+                // An upload is big, and base64 has nothing to escape: write it once.
+                const head = try std.fmt.allocPrint(arena, "{{{f}:\"", .{std.json.fmt(m, .{})});
+                const len = head.len + enc.calcSize(body.len);
+                const text = try arena.alloc(u8, len + 2);
+                @memcpy(text[0..head.len], head);
+                _ = enc.encode(text[head.len..len], body);
+                @memcpy(text[len..], "\"}");
+                return .{ .ok = text };
+            }
             const out = try arena.alloc(u8, enc.calcSize(body.len));
             if (try conflicts(arena, &obj, m, .{ .string = enc.encode(out, body) })) |p| return .{ .err = p };
             return .{ .ok = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = obj }, .{}) };
