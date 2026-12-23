@@ -1,7 +1,7 @@
 //! Operator ops: run by `garden call NAME ...` on the server's database, never served.
 
 pub const all = .{
-    @import("admin/demo_load.zig"),
+    @import("admin/garden_open.zig"),
 };
 
 test {

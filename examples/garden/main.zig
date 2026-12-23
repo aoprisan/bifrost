@@ -1,41 +1,51 @@
-//! The Garden game's multiplayer server on bifrost: the routes of aoprisan/garden's
-//! Rust server (`server/src/api.rs`) for gardeners, the market, the inbox, gardens on
-//! show and plant identification, with the same paths, bodies and `{"error": ...}`
-//! answers, a WebSocket at `/v1/live` and CORS for the game's WebView
-//! (docs/garden-port.md). `garden call demo.load @FILE` stands in for its `demos FILE`.
+//! A shared garden on bifrost: a community garden's members, beds, watering, seed shelf
+//! and noticeboard, with its web page, in one program and one database file
+//! (docs/garden.md). Members join with an invitation; the first one comes from
+//! `garden call garden.open '{"name":"Elm Street"}'`.
 //!
-//! Environment, as the Rust server reads it: `GARDEN_DB` (default `garden.db`),
-//! `GARDEN_PORT` (8787), `GARDEN_ORIGINS` (comma-separated, default `*`).
+//! Environment: `GARDEN_DB` (default `garden.db`), `GARDEN_ADDRESS` (127.0.0.1),
+//! `GARDEN_PORT` (8787), `GARDEN_URL` (the address people use), `GARDEN_METRICS_TOKEN`
+//! (serves metrics when set).
 
 const std = @import("std");
 const bf = @import("bifrost");
 const ops = @import("ops.zig");
 const admin = @import("admin.zig");
-const services = @import("services.zig");
 
-pub const info: bf.host.Info = .{
-    .name = "garden",
-    .description = "The Garden game's multiplayer server: gardeners, seed offers between them, an inbox of what happened, gardens to look at and plant identification.",
-    .version = "0.1.0",
+pub const live: bf.host.live.Options = .{ .path = "/api/live", .max_connections = 2000, .max_message = 1024 };
+
+pub const site: bf.host.Site = .{
+    .prefix = "/",
+    .files = &.{
+        .{ .path = "index.html", .body = @embedFile("web/index.html") },
+        .{ .path = "app.js", .body = @embedFile("web/app.js") },
+        .{ .path = "style.css", .body = @embedFile("web/style.css") },
+    },
 };
 
 pub fn main(init: std.process.Init) !void {
     const env = init.environ_map;
-    const arena = init.arena.allocator();
-    var origins: std.ArrayList([]const u8) = .empty;
-    var it = std.mem.tokenizeScalar(u8, env.get("GARDEN_ORIGINS") orelse "*", ',');
-    while (it.next()) |o| try origins.append(arena, std.mem.trim(u8, o, " "));
-    const port = std.fmt.parseInt(u16, env.get("GARDEN_PORT") orelse "8787", 10) catch 8787;
+    const port = std.fmt.parseInt(u16, env.get("GARDEN_PORT") orelse "8787", 10) catch {
+        std.log.err("GARDEN_PORT is not a port number", .{});
+        std.process.exit(2);
+    };
     return bf.runWith(init, ops.all, admin.all, .{
+        .address = env.get("GARDEN_ADDRESS") orelse "127.0.0.1",
         .port = port,
         .db_path = env.get("GARDEN_DB") orelse "garden.db",
-        .info = info,
-        .cors = .{ .origins = origins.items, .methods = "GET, POST, PUT, PATCH, DELETE, OPTIONS", .headers = "Authorization, Content-Type" },
-        .live = .{ .path = "/v1/live", .presence = true, .auth = true },
-        // The game's bodies are small; PUT /v1/garden and POST /v1/identify raise it.
+        .info = .{
+            .name = "garden",
+            .description = "A shared garden: its members, beds and who watered them, seeds to share and a noticeboard.",
+            .version = "0.1.0",
+            .public_url = env.get("GARDEN_URL"),
+        },
+        .site = site,
+        .live = live,
+        // seed.import raises it for itself.
         .max_body = 16 * 1024,
-        .context_headers = &.{"cf-ipcountry"},
-        .externals = bf.externals(.{ .{ services.GeoIp, services.geoFake }, .{ services.PlantNet, services.plantFake } }),
+        .metrics = if (env.get("GARDEN_METRICS_TOKEN")) |t| .{ .token = t } else null,
+        // The page reads after every change; only calls that changed something are kept.
+        .trace = .writes,
     });
 }
 

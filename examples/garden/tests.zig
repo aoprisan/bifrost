@@ -1,270 +1,202 @@
-//! The garden server's routes end to end on the Harness, as the game calls them:
-//! no Idempotency-Key, bearer tokens, `{"error": ...}` on failure.
+//! The shared garden over its HTTP routes, on the Harness.
 
 const std = @import("std");
 const bf = @import("bifrost");
 const ops = @import("ops.zig");
-const services = @import("services.zig");
+const admin = @import("admin.zig");
+const m = @import("model.zig");
 
-const H = bf.testing.Harness(ops.all);
+const H = bf.testing.Harness(ops.all ++ admin.all);
+const eq = std.testing.expectEqual;
+const eqs = std.testing.expectEqualStrings;
+const has = struct {
+    fn f(text: []const u8, part: []const u8) !void {
+        if (std.mem.indexOf(u8, text, part) == null) {
+            std.debug.print("no {s} in {s}\n", .{ part, text });
+            return error.TestExpectedText;
+        }
+    }
+}.f;
 
-fn harness() !H {
+const Someone = struct { token: []const u8, id: []const u8 };
+
+fn openCode(h: *H, key: []const u8) ![]const u8 {
+    const r = try h.call("garden.open", .{ .name = "Elm Street" }, .{ .key = key });
+    return r.data().?.object.get("organiser_code").?.string;
+}
+
+fn join(h: *H, code: []const u8, name: []const u8) !Someone {
+    const r = try h.request(.POST, "/api/join", .{ .body = try std.fmt.allocPrint(h.arena(), "{{\"code\":\"{s}\",\"name\":\"{s}\"}}", .{ code, name }) });
+    try eq(@as(u16, 200), r.status);
+    const o = (try r.json()).?.object;
+    return .{ .token = o.get("token").?.string, .id = o.get("member").?.object.get("id").?.string };
+}
+
+fn invited(h: *H, by: Someone, name: []const u8) !Someone {
+    const r = try h.request(.POST, "/api/invites", .{ .token = by.token, .body = "{}" });
+    try eq(@as(u16, 201), r.status);
+    return join(h, (try r.json()).?.object.get("code").?.string, name);
+}
+
+fn send(h: *H, who: Someone, method: bf.host.Request.Method, path: []const u8, body: []const u8, status: u16) ![]const u8 {
+    const r = try h.request(method, path, .{ .token = who.token, .body = body });
+    if (r.status != status) std.debug.print("{s} {s}: {d} {s}\n", .{ @tagName(method), path, r.status, r.body });
+    try eq(status, r.status);
+    return r.body;
+}
+
+fn at(h: *H, comptime path: []const u8, args: anytype) ![]const u8 {
+    return std.fmt.allocPrint(h.arena(), path, args);
+}
+
+test "invitations: used once, run out, and the garden is closed to everyone else" {
     var h = try H.init(std.testing.allocator);
-    try h.stub(services.GeoIp, services.geoStub);
-    try h.stub(services.PlantNet, services.plantStub);
-    return h;
-}
-
-fn tokenOf(r: bf.testing.RestReply) ![]const u8 {
-    return (try r.json()).?.object.get("token").?.string;
-}
-
-test "gardeners: register, me, update; the country from the address, set once" {
-    var h = try harness();
     defer h.deinit();
-    h.caller = "203.0.113.7";
-    const reg = try h.request(.POST, "/v1/gardeners", .{ .body = "{\"id\":\"gd-a\",\"name\":\"  Ana \",\"home\":\"london\",\"country\":\"GB\"}" });
-    try std.testing.expectEqual(@as(u16, 200), reg.status);
-    const t = try tokenOf(reg);
-    try std.testing.expect(std.mem.indexOf(u8, reg.body, "\"name\":\"Ana\",\"home\":\"london\",\"country\":\"RO\"") != null);
+    const code = try openCode(&h, "o1");
+    const ana = try join(&h, code, "Ana");
+    try eq(@as(u16, 404), (try h.request(.POST, "/api/join", .{ .body = try at(&h, "{{\"code\":\"{s}\",\"name\":\"Eve\"}}", .{code}) })).status);
+    for ([_][]const u8{ "/api/me", "/api/members", "/api/beds", "/api/seeds", "/api/notices" }) |path|
+        try eq(@as(u16, 401), (try h.request(.GET, path, .{})).status);
+    try eq(@as(u16, 200), (try h.request(.GET, "/api/health", .{})).status);
+    try has(try send(&h, ana, .GET, "/api/me", "", 200), "\"garden\":\"Elm Street\"");
 
-    const dup = try h.request(.POST, "/v1/gardeners", .{ .body = "{\"id\":\"gd-a\",\"name\":\"Bo\"}" });
-    try std.testing.expectEqual(@as(u16, 409), dup.status);
-    try std.testing.expectEqualStrings("that gardener is already on the server", (try dup.json()).?.object.get("error").?.string);
-    try std.testing.expectEqual(@as(u16, 400), (try h.request(.POST, "/v1/gardeners", .{ .body = "{\"id\":\"demo-x\",\"name\":\"Bo\"}" })).status);
-
-    const no = try h.request(.GET, "/v1/me", .{});
-    try std.testing.expectEqual(@as(u16, 401), no.status);
-    try std.testing.expect((try no.json()).?.object.get("error") != null);
-    try std.testing.expectEqual(@as(u16, 401), (try h.request(.GET, "/v1/me", .{ .token = "nope" })).status);
-
-    const me = try h.request(.GET, "/v1/me", .{ .token = t });
-    try std.testing.expectEqualStrings("{\"id\":\"gd-a\",\"name\":\"Ana\",\"home\":\"london\",\"country\":\"RO\",\"charm\":0}", me.body);
-    const up = try h.request(.PATCH, "/v1/me", .{ .token = t, .body = "{\"name\":\"Ana B\",\"charm\":42}" });
-    try std.testing.expectEqualStrings("{\"id\":\"gd-a\",\"name\":\"Ana B\",\"home\":\"london\",\"country\":\"RO\",\"charm\":42}", up.body);
-    const cleared = try h.request(.PATCH, "/v1/me", .{ .token = t, .body = "{\"home\":null}" });
-    try std.testing.expect(std.mem.indexOf(u8, cleared.body, "\"home\":null") != null);
-}
-
-test "market: post, list, buy once, withdraw; the inbox until acknowledged" {
-    var h = try harness();
-    defer h.deinit();
-    const a = try tokenOf(try h.request(.POST, "/v1/gardeners", .{ .body = "{\"id\":\"gd-a\",\"name\":\"Ana\"}" }));
-    const b = try tokenOf(try h.request(.POST, "/v1/gardeners", .{ .body = "{\"id\":\"gd-b\",\"name\":\"Bo\"}" }));
-    const c = try tokenOf(try h.request(.POST, "/v1/gardeners", .{ .body = "{\"id\":\"gd-c\",\"name\":\"Cy\"}" }));
-
-    try std.testing.expectEqual(@as(u16, 400), (try h.request(.POST, "/v1/offers", .{ .token = a, .body = "{\"seed\":\"Basil\",\"count\":1,\"price\":1}" })).status);
-    try std.testing.expectEqual(@as(u16, 400), (try h.request(.POST, "/v1/offers", .{ .token = a, .body = "{\"seed\":\"basil\",\"count\":99,\"price\":1}" })).status);
-    const post = try h.request(.POST, "/v1/offers", .{ .token = a, .body = "{\"seed\":\"basil~3\",\"count\":5,\"price\":40}" });
-    try std.testing.expectEqual(@as(u16, 200), post.status);
-    const offer = (try post.json()).?.object;
-    const id = offer.get("id").?.string;
-    try std.testing.expectEqualStrings("Ana", offer.get("sellerName").?.string);
-    try std.testing.expectEqualStrings("open", offer.get("state").?.string);
-    _ = try h.request(.POST, "/v1/offers", .{ .token = a, .body = "{\"seed\":\"mint\",\"count\":1,\"price\":0}" });
-
-    const market = try h.request(.GET, "/v1/market?seed=basil~3", .{});
-    try std.testing.expectEqual(@as(usize, 1), (try market.json()).?.object.get("offers").?.array.items.len);
-    try std.testing.expectEqual(@as(usize, 2), (try (try h.request(.GET, "/v1/market", .{})).json()).?.object.get("offers").?.array.items.len);
-
-    const path = try std.fmt.allocPrint(h.arena(), "/v1/offers/{s}/buy", .{id});
-    try std.testing.expectEqual(@as(u16, 409), (try h.request(.POST, path, .{ .token = a })).status);
-    const bought = try h.request(.POST, path, .{ .token = b });
-    try std.testing.expectEqual(@as(u16, 200), bought.status);
-    try std.testing.expectEqualStrings("Bo", (try bought.json()).?.object.get("buyerName").?.string);
-    const late = try h.request(.POST, path, .{ .token = c });
-    try std.testing.expectEqual(@as(u16, 409), late.status);
-    try std.testing.expectEqualStrings("someone got there first", (try late.json()).?.object.get("error").?.string);
-    try std.testing.expectEqual(@as(u16, 404), (try h.request(.POST, "/v1/offers/off_nope/buy", .{ .token = c })).status);
-
-    const sold_inbox = (try (try h.request(.GET, "/v1/inbox", .{ .token = a })).json()).?.object;
-    try std.testing.expectEqual(@as(usize, 1), sold_inbox.get("sales").?.array.items.len);
-    try std.testing.expectEqual(@as(usize, 1), (try (try h.request(.GET, "/v1/inbox", .{ .token = b })).json()).?.object.get("purchases").?.array.items.len);
-    const ack_body = try std.fmt.allocPrint(h.arena(), "{{\"ids\":[\"{s}\"]}}", .{id});
-    try std.testing.expectEqualStrings("{\"acked\":1}", (try h.request(.POST, "/v1/inbox/ack", .{ .token = a, .body = ack_body })).body);
-    try std.testing.expectEqualStrings("{\"acked\":0}", (try h.request(.POST, "/v1/inbox/ack", .{ .token = a, .body = ack_body })).body);
-    try std.testing.expectEqual(@as(usize, 0), (try (try h.request(.GET, "/v1/inbox", .{ .token = a })).json()).?.object.get("sales").?.array.items.len);
-
-    const del = try std.fmt.allocPrint(h.arena(), "/v1/offers/{s}", .{id});
-    try std.testing.expectEqualStrings("someone has already bought it", (try (try h.request(.DELETE, del, .{ .token = a })).json()).?.object.get("error").?.string);
-}
-
-test "offers expire after fourteen days and come back through the inbox" {
-    var h = try harness();
-    defer h.deinit();
-    const a = try tokenOf(try h.request(.POST, "/v1/gardeners", .{ .body = "{\"id\":\"gd-a\",\"name\":\"Ana\"}" }));
-    _ = try h.request(.POST, "/v1/offers", .{ .token = a, .body = "{\"seed\":\"basil\",\"count\":1,\"price\":1}" });
+    const bo = try invited(&h, ana, "Bo");
+    _ = try send(&h, bo, .POST, "/api/invites", "{}", 403);
+    const late = try h.request(.POST, "/api/invites", .{ .token = ana.token, .body = "{}" });
     h.advance(15 * std.time.ns_per_day);
-    try std.testing.expectEqual(@as(usize, 0), (try (try h.request(.GET, "/v1/market", .{})).json()).?.object.get("offers").?.array.items.len);
-    try std.testing.expectEqual(@as(usize, 1), (try (try h.request(.GET, "/v1/inbox", .{ .token = a })).json()).?.object.get("expired").?.array.items.len);
+    try eq(@as(u16, 404), (try h.request(.POST, "/api/join", .{ .body = try at(&h, "{{\"code\":\"{s}\",\"name\":\"Cy\"}}", .{(try late.json()).?.object.get("code").?.string}) })).status);
 }
 
-test "gardens on show: PUT the whole document, GET it back; identify a photograph" {
-    var h = try harness();
+test "a lost phone: the new code signs the same member in and the old token out" {
+    var h = try H.init(std.testing.allocator);
     defer h.deinit();
-    const a = try tokenOf(try h.request(.POST, "/v1/gardeners", .{ .body = "{\"id\":\"gd-a\",\"name\":\"Ana\"}" }));
-    try std.testing.expectEqual(@as(u16, 400), (try h.request(.PUT, "/v1/garden", .{ .token = a, .body = "[1]" })).status);
-    try std.testing.expectEqualStrings("{\"ok\":true}", (try h.request(.PUT, "/v1/garden", .{ .token = a, .body = "{\"beds\":[{\"x\":1}],\"theme\":\"spring\"}" })).body);
-    const visit = try h.request(.GET, "/v1/gardens/gd-a", .{});
-    try std.testing.expect(std.mem.indexOf(u8, visit.body, "\"garden\":{\"beds\":[{\"x\":1}],\"theme\":\"spring\"}") != null);
-    try std.testing.expectEqual(@as(u16, 404), (try h.request(.GET, "/v1/gardens/gd-z", .{})).status);
-
-    const id = try h.request(.POST, "/v1/identify", .{ .token = a, .body = "\x89PNG\r\n\x1a\n" });
-    try std.testing.expectEqual(@as(u16, 200), id.status);
-    try std.testing.expect(std.mem.indexOf(u8, id.body, "Ocimum basilicum") != null);
-    try std.testing.expectEqual(@as(u16, 401), (try h.request(.POST, "/v1/identify", .{ .body = "x" })).status);
+    const ana = try join(&h, try openCode(&h, "o1"), "Ana");
+    const bo = try invited(&h, ana, "Bo");
+    const r = try send(&h, ana, .POST, "/api/invites", try at(&h, "{{\"member_id\":\"{s}\"}}", .{bo.id}), 201);
+    _ = try send(&h, bo, .GET, "/api/me", "", 401);
+    const code = (try std.json.parseFromSliceLeaky(std.json.Value, h.arena(), r, .{})).object.get("code").?.string;
+    const back = try h.request(.POST, "/api/join", .{ .body = try at(&h, "{{\"code\":\"{s}\"}}", .{code}) });
+    try eqs(bo.id, (try back.json()).?.object.get("member").?.object.get("id").?.string);
+    try has(back.body, "\"name\":{\"untrusted\":\"Bo\"}");
 }
 
-fn field(r: bf.testing.RestReply, name: []const u8) !std.json.Value {
-    return (try r.json()).?.object.get(name).?;
-}
-
-fn register(h: anytype, ip: []const u8, id: []const u8, name: []const u8) ![]const u8 {
-    h.caller = ip;
-    const body = try std.fmt.allocPrint(h.arena(), "{{\"id\":\"{s}\",\"name\":\"{s}\"}}", .{ id, name });
-    return tokenOf(try h.request(.POST, "/v1/gardeners", .{ .body = body }));
-}
-
-test "swaps: put up, listed by country, taken once, reported both ways, acked; limits" {
-    var h = try harness();
+test "beds: one holder, three at most, and only its holder or an organiser plants" {
+    var h = try H.init(std.testing.allocator);
     defer h.deinit();
-    const a = try register(&h, "203.0.113.7", "gd-a", "Ana"); // RO
-    const b = try register(&h, "198.51.100.9", "gd-b", "Bo"); // GB
+    const ana = try join(&h, try openCode(&h, "o1"), "Ana");
+    const bo = try invited(&h, ana, "Bo");
+    const cy = try invited(&h, ana, "Cy");
+    _ = try send(&h, bo, .POST, "/api/beds", "{\"label\":\"A1\"}", 403);
+    for ([_][]const u8{ "a1", "A2", "A3", "A4" }) |l| _ = try send(&h, ana, .POST, "/api/beds", try at(&h, "{{\"label\":\"{s}\"}}", .{l}), 201);
+    _ = try send(&h, ana, .POST, "/api/beds", "{\"label\":\"A1\"}", 409);
+    _ = try send(&h, ana, .POST, "/api/beds", "{\"label\":\"A5\",\"water_every_days\":0}", 400);
 
-    const put = try h.request(.POST, "/v1/swaps", .{ .token = a, .body = "{\"seed\":\"basil~2\"}" });
-    try std.testing.expectEqual(@as(u16, 200), put.status);
-    const sid = (try field(put, "id")).string;
-    try std.testing.expectEqualStrings("RO", (try field(put, "country")).string);
-    const listed = try h.request(.GET, "/v1/swaps?country=ro", .{});
-    try std.testing.expectEqual(@as(usize, 1), (try field(listed, "swaps")).array.items.len);
-    try std.testing.expectEqual(@as(usize, 0), (try field(try h.request(.GET, "/v1/swaps?country=GB", .{}), "swaps")).array.items.len);
-    try std.testing.expectEqual(@as(usize, 1), (try field(try h.request(.GET, "/v1/swaps/mine", .{ .token = a }), "swaps")).array.items.len);
+    try has(try send(&h, bo, .POST, "/api/beds/A1/claim", "", 200), "\"untrusted\":\"Bo\"");
+    _ = try send(&h, cy, .POST, "/api/beds/A1/claim", "", 409);
+    _ = try send(&h, bo, .POST, "/api/beds/A2/claim", "", 200);
+    _ = try send(&h, bo, .POST, "/api/beds/A3/claim", "", 200);
+    try has(try send(&h, bo, .POST, "/api/beds/A4/claim", "", 409), "3 beds is the most");
+    _ = try send(&h, bo, .POST, "/api/beds/Z9/claim", "", 404);
 
-    const take_path = try std.fmt.allocPrint(h.arena(), "/v1/swaps/{s}/take", .{sid});
-    try std.testing.expectEqual(@as(u16, 409), (try h.request(.POST, take_path, .{ .token = a, .body = "{\"seed\":\"rose\"}" })).status);
-    try std.testing.expectEqual(@as(u16, 400), (try h.request(.POST, take_path, .{ .token = b, .body = "{\"seed\":\"\"}" })).status);
-    const took = try h.request(.POST, take_path, .{ .token = b, .body = "{\"seed\":\"rose\"}" });
-    try std.testing.expectEqual(@as(u16, 200), took.status);
-    try std.testing.expectEqualStrings("done", (try field(took, "state")).string);
-    const again = try h.request(.POST, take_path, .{ .token = b, .body = "{\"seed\":\"rose\"}" });
-    try std.testing.expectEqual(@as(u16, 409), again.status);
-    try std.testing.expectEqualStrings("someone got there first", (try field(again, "error")).string);
-
-    const inbox_a = try h.request(.GET, "/v1/inbox", .{ .token = a });
-    try std.testing.expectEqual(@as(usize, 1), (try field(inbox_a, "swaps")).array.items.len);
-    const inbox_b = try h.request(.GET, "/v1/inbox", .{ .token = b });
-    try std.testing.expectEqual(@as(usize, 1), (try field(inbox_b, "taken")).array.items.len);
-    const ack = try std.fmt.allocPrint(h.arena(), "{{\"ids\":[\"{s}\"]}}", .{sid});
-    try std.testing.expectEqual(@as(u16, 200), (try h.request(.POST, "/v1/inbox/ack", .{ .token = a, .body = ack })).status);
-    try std.testing.expectEqual(@as(usize, 0), (try field(try h.request(.GET, "/v1/inbox", .{ .token = a }), "swaps")).array.items.len);
-    try std.testing.expectEqual(@as(usize, 1), (try field(try h.request(.GET, "/v1/inbox", .{ .token = b }), "taken")).array.items.len);
-
-    // Three open at most; a cancelled one frees its place.
-    var last: []const u8 = "";
-    for (0..3) |_| last = (try field(try h.request(.POST, "/v1/swaps", .{ .token = a, .body = "{\"seed\":\"mint\"}" }), "id")).string;
-    try std.testing.expectEqual(@as(u16, 409), (try h.request(.POST, "/v1/swaps", .{ .token = a, .body = "{\"seed\":\"mint\"}" })).status);
-    const del = try std.fmt.allocPrint(h.arena(), "/v1/swaps/{s}", .{last});
-    try std.testing.expectEqual(@as(u16, 404), (try h.request(.DELETE, del, .{ .token = b })).status);
-    try std.testing.expectEqual(@as(u16, 200), (try h.request(.DELETE, del, .{ .token = a })).status);
-    try std.testing.expectEqual(@as(u16, 200), (try h.request(.POST, "/v1/swaps", .{ .token = a, .body = "{\"seed\":\"mint\"}" })).status);
-
-    // Wanting a country: a seed from elsewhere is refused.
-    const picky = (try field(try h.request(.POST, "/v1/swaps", .{ .token = b, .body = "{\"seed\":\"rose\",\"want\":\"fr\"}" }), "id")).string;
-    const picky_take = try std.fmt.allocPrint(h.arena(), "/v1/swaps/{s}/take", .{picky});
-    try std.testing.expectEqual(@as(u16, 409), (try h.request(.POST, picky_take, .{ .token = a, .body = "{\"seed\":\"basil\"}" })).status);
-    try std.testing.expectEqual(@as(u16, 200), (try h.request(.POST, picky_take, .{ .token = a, .body = "{\"seed\":\"basil\",\"seedCountry\":\"FR\"}" })).status);
-
-    const countries = try field(try h.request(.GET, "/v1/countries", .{}), "countries");
-    try std.testing.expectEqual(@as(usize, 2), countries.array.items.len);
-    try std.testing.expectEqualStrings("GB", countries.array.items[0].object.get("country").?.string);
-    try std.testing.expectEqual(@as(i64, 1), countries.array.items[0].object.get("active").?.integer);
-    try std.testing.expectEqual(@as(i64, 3), countries.array.items[1].object.get("swaps").?.integer);
+    const rows = "{\"rows\":[[\"tomato\",\"\"],[\"basil\",\"\"]]}";
+    try has(try send(&h, bo, .PUT, "/api/beds/A1/planting", rows, 200), rows);
+    _ = try send(&h, cy, .PUT, "/api/beds/A1/planting", rows, 403);
+    _ = try send(&h, ana, .PUT, "/api/beds/A1/planting", rows, 200);
+    _ = try send(&h, bo, .PUT, "/api/beds/A1/planting", "{\"rows\":\"no\"}", 400);
+    _ = try send(&h, cy, .POST, "/api/beds/A1/release", "", 403);
+    _ = try send(&h, bo, .POST, "/api/beds/A1/release", "", 200);
+    try has(try send(&h, cy, .POST, "/api/beds/A1/claim", "", 200), "tomato");
 }
 
-test "friends: a code each, accepted both ways, five at most; check-in gifts and bought presents reach the inbox" {
-    var h = try harness();
+test "watering: dry after its days, watered once, and a retry is the same watering" {
+    var h = try H.init(std.testing.allocator);
     defer h.deinit();
-    const a = try register(&h, "203.0.113.7", "gd-a", "Ana");
-    const b = try register(&h, "198.51.100.9", "gd-b", "Bo");
-    const mine = try h.request(.GET, "/v1/friends", .{ .token = a });
-    const code = (try field(mine, "code")).string;
-    try std.testing.expectEqual(@as(usize, 8), code.len);
-    try std.testing.expectEqualStrings(code, (try field(try h.request(.GET, "/v1/friends", .{ .token = a }), "code")).string);
+    const ana = try join(&h, try openCode(&h, "o1"), "Ana");
+    const bo = try invited(&h, ana, "Bo");
+    _ = try send(&h, ana, .POST, "/api/beds", "{\"label\":\"A1\",\"water_every_days\":2}", 201);
+    h.advance(3 * std.time.ns_per_day);
+    // Nobody waters a bed that nobody holds.
+    try eqs("{\"beds\":[]}", try send(&h, ana, .GET, "/api/beds?dry=true", "", 200));
+    try has(try send(&h, ana, .POST, "/api/beds/A1/claim", "", 200), "\"dry\":false");
+    h.advance(2 * std.time.ns_per_day);
+    try has(try send(&h, ana, .GET, "/api/beds?dry=true", "", 200), "\"dry\":true");
 
-    const accept = try std.fmt.allocPrint(h.arena(), "{{\"code\":\"{s}\"}}", .{code});
-    try std.testing.expectEqual(@as(u16, 409), (try h.request(.POST, "/v1/friends/accept", .{ .token = a, .body = accept })).status);
-    try std.testing.expectEqual(@as(u16, 400), (try h.request(.POST, "/v1/friends/accept", .{ .token = b, .body = "{\"code\":\"NOPE2345\"}" })).status);
-    const made = try h.request(.POST, "/v1/friends/accept", .{ .token = b, .body = accept });
-    try std.testing.expectEqual(@as(u16, 200), made.status);
-    try std.testing.expectEqualStrings("gd-a", (try field(made, "id")).string);
-    try std.testing.expectEqual(@as(u16, 409), (try h.request(.POST, "/v1/friends/accept", .{ .token = b, .body = accept })).status);
-    try std.testing.expectEqualStrings("gd-b", (try field(try h.request(.GET, "/v1/friends", .{ .token = a }), "friends")).array.items[0].object.get("id").?.string);
-
-    // The first visit of a day leaves a gift at every friend's tree; a second, none.
-    const first = try h.request(.POST, "/v1/checkin", .{ .token = a, .body = "{\"day\":\"2026-01-01\"}" });
-    try std.testing.expectEqual(@as(i64, 1), (try field(first, "gifts")).integer);
-    try std.testing.expectEqual(@as(i64, 0), (try field(try h.request(.POST, "/v1/checkin", .{ .token = a, .body = "{\"day\":\"2026-01-01\"}" }), "gifts")).integer);
-    try std.testing.expectEqual(@as(i64, 0), (try field(try h.request(.POST, "/v1/checkin", .{ .token = a, .body = "{\"day\":\"2025-06-01\"}" }), "gifts")).integer);
-    try std.testing.expectEqual(@as(u16, 400), (try h.request(.POST, "/v1/checkin", .{ .token = a, .body = "{\"day\":\"soon\"}" })).status);
-
-    // A present bought for every friend.
-    const basket = "{\"purchase\":\"p-1\",\"basket\":{\"id\":\"small\",\"name\":\"A little something\",\"petals\":50,\"boosts\":[{\"id\":\"sun\",\"count\":1}]}}";
-    const sent = try h.request(.POST, "/v1/gifts", .{ .token = a, .body = basket });
-    try std.testing.expectEqual(@as(u16, 200), sent.status);
-    try std.testing.expectEqual(@as(i64, 1), (try field(sent, "sent")).integer);
-    try std.testing.expectEqual(@as(u16, 400), (try h.request(.POST, "/v1/gifts", .{ .token = a, .body = "{\"purchase\":\"p-2\",\"basket\":{\"id\":\"x\",\"name\":\"x\"}}" })).status);
-
-    const inbox = try h.request(.GET, "/v1/inbox", .{ .token = b });
-    const gifts = (try field(inbox, "gifts")).array.items;
-    const presents = (try field(inbox, "presents")).array.items;
-    try std.testing.expectEqual(@as(usize, 1), gifts.len);
-    try std.testing.expectEqualStrings("Ana", gifts[0].object.get("fromName").?.string);
-    try std.testing.expectEqual(@as(usize, 1), presents.len);
-    try std.testing.expectEqual(@as(i64, 50), presents[0].object.get("basket").?.object.get("petals").?.integer);
-    const ack = try std.fmt.allocPrint(h.arena(), "{{\"ids\":[\"{s}\",\"{s}\"]}}", .{ gifts[0].object.get("id").?.string, presents[0].object.get("id").?.string });
-    // Only the recipient can ack.
-    _ = try h.request(.POST, "/v1/inbox/ack", .{ .token = a, .body = ack });
-    try std.testing.expectEqual(@as(usize, 1), (try field(try h.request(.GET, "/v1/inbox", .{ .token = b }), "gifts")).array.items.len);
-    _ = try h.request(.POST, "/v1/inbox/ack", .{ .token = b, .body = ack });
-    const after = try h.request(.GET, "/v1/inbox", .{ .token = b });
-    try std.testing.expectEqual(@as(usize, 0), (try field(after, "gifts")).array.items.len);
-    try std.testing.expectEqual(@as(usize, 0), (try field(after, "presents")).array.items.len);
-
-    try std.testing.expectEqual(@as(u16, 200), (try h.request(.DELETE, "/v1/friends/gd-a", .{ .token = b })).status);
-    try std.testing.expectEqual(@as(usize, 0), (try field(try h.request(.GET, "/v1/friends", .{ .token = a }), "friends")).array.items.len);
-    // The same purchase again answers what it did; a new one finds no friend.
-    try std.testing.expectEqual(@as(i64, 1), (try field(try h.request(.POST, "/v1/gifts", .{ .token = a, .body = basket }), "sent")).integer);
-    const other = try std.mem.replaceOwned(u8, h.arena(), basket, "p-1", "p-9");
-    try std.testing.expectEqual(@as(u16, 409), (try h.request(.POST, "/v1/gifts", .{ .token = a, .body = other })).status);
-
-    // Five friends at most.
-    var tokens: [5][]const u8 = undefined;
-    for (&tokens, 0..) |*t, i| t.* = try register(&h, "203.0.113.8", try std.fmt.allocPrint(h.arena(), "gd-f{d}", .{i}), "F");
-    for (tokens) |t| try std.testing.expectEqual(@as(u16, 200), (try h.request(.POST, "/v1/friends/accept", .{ .token = t, .body = accept })).status);
-    const full = try h.request(.POST, "/v1/friends/accept", .{ .token = b, .body = accept });
-    try std.testing.expectEqual(@as(u16, 409), full.status);
+    const first = try h.request(.POST, "/api/beds/A1/water", .{ .token = bo.token, .key = "w1" });
+    try has(first.body, "\"dry\":false");
+    const again = try h.request(.POST, "/api/beds/A1/water", .{ .token = bo.token, .key = "w1" });
+    try std.testing.expect(again.replayed);
+    try eqs(first.body, again.body);
+    h.advance(2 * std.time.ns_per_hour);
+    try has(try send(&h, ana, .POST, "/api/beds/A1/water", "", 409), "Bo watered it 2 hours ago");
+    h.advance(11 * std.time.ns_per_hour);
+    _ = try send(&h, ana, .POST, "/api/beds/A1/water", "", 200);
 }
 
-test "demo gardens: loaded by an admin op, best in their country, visited, made again, taken away" {
-    const admin = @import("admin.zig");
-    var h = try bf.testing.Harness(ops.all ++ admin.all).init(std.testing.allocator);
+test "seeds: no more than there are, and a spreadsheet goes in whole or not at all" {
+    var h = try H.init(std.testing.allocator);
     defer h.deinit();
-    try h.stub(services.GeoIp, services.geoStub);
-    const a = try register(&h, "203.0.113.7", "gd-a", "Ana");
-    _ = try h.request(.PUT, "/v1/garden", .{ .token = a, .body = "{\"beds\":[]}" });
+    const ana = try join(&h, try openCode(&h, "o1"), "Ana");
+    const bo = try invited(&h, ana, "Bo");
+    const given = try send(&h, bo, .POST, "/api/seeds", "{\"name\":\"Broad bean\",\"packets\":2,\"sow\":\"October\"}", 201);
+    const id = (try std.json.parseFromSliceLeaky(std.json.Value, h.arena(), given, .{})).object.get("id").?.string;
+    const take = try at(&h, "/api/seeds/{s}/take", .{id});
+    try has(try send(&h, ana, .POST, take, "{\"packets\":3}", 409), "only 2 left");
+    try eqs("{\"taken\":1,\"left\":1}", try send(&h, ana, .POST, take, "{}", 200));
+    try eqs("{\"taken\":1,\"left\":0}", try send(&h, ana, .POST, take, "{}", 200));
+    _ = try send(&h, ana, .POST, take, "{}", 404);
 
-    const load = "{\"gardens\":[{\"id\":\"demo-kew\",\"name\":\"Kew\",\"country\":\"ro\",\"charm\":5000,\"picture\":{\"beds\":[1]}},{\"id\":\"demo-old\",\"name\":\"Old\",\"country\":\"RO\",\"charm\":1,\"picture\":{}}]}";
-    const r1 = try h.callRaw("demo.load", load, .{ .key = "k1" });
-    try std.testing.expectEqual(@as(i64, 0), r1.data().?.object.get("removed").?.integer);
-    const best = (try field(try h.request(.GET, "/v1/best?country=RO", .{}), "gardens")).array.items;
-    try std.testing.expectEqual(@as(usize, 3), best.len);
-    try std.testing.expectEqualStrings("demo-kew", best[0].object.get("id").?.string);
-    try std.testing.expect(std.mem.indexOf(u8, (try h.request(.GET, "/v1/gardens/demo-kew", .{})).body, "\"beds\":[1]") != null);
+    try has(try send(&h, ana, .POST, "/api/seeds/import", "name,packets,sow\nBasil,3,April\nMint,none\n", 400), "line 3");
+    try eqs("{\"seeds\":[]}", try send(&h, ana, .GET, "/api/seeds", "", 200));
+    try eqs("{\"added\":2}", try send(&h, ana, .POST, "/api/seeds/import", "name,packets,sow\r\nBasil,3,April\r\nMint,1\r\n", 200));
+    _ = try send(&h, bo, .POST, "/api/seeds/import", "Basil,3\n", 403);
+}
 
-    const r2 = try h.callRaw("demo.load", "{\"gardens\":[{\"id\":\"demo-kew\",\"name\":\"Kew Gardens\",\"country\":\"RO\",\"charm\":6000,\"picture\":{}}]}", .{ .key = "k2" });
-    try std.testing.expectEqual(@as(i64, 1), r2.data().?.object.get("removed").?.integer);
-    try std.testing.expectEqual(@as(u16, 404), (try h.request(.GET, "/v1/gardens/demo-old", .{})).status);
-    try std.testing.expectEqual(@as(usize, 2), (try field(try h.request(.GET, "/v1/best?country=RO", .{}), "gardens")).array.items.len);
-    const bad = try h.callRaw("demo.load", "{\"gardens\":[{\"id\":\"kew\",\"name\":\"K\",\"country\":\"RO\",\"charm\":1,\"picture\":{}}]}", .{ .key = "k3" });
-    try std.testing.expectEqual(@as(u16, 422), bad.status);
+test "notices: words are marked as someone's, and their writer or an organiser takes them down" {
+    var h = try H.init(std.testing.allocator);
+    defer h.deinit();
+    const ana = try join(&h, try openCode(&h, "o1"), "Ana");
+    const bo = try invited(&h, ana, "Bo");
+    const cy = try invited(&h, ana, "Cy");
+    for (0..m.max_notices_each) |i| _ = try send(&h, bo, .POST, "/api/notices", try at(&h, "{{\"text\":\"note {d}\"}}", .{i}), 201);
+    _ = try send(&h, bo, .POST, "/api/notices", "{\"text\":\"one more\"}", 409);
+    const board = try send(&h, cy, .GET, "/api/notices", "", 200);
+    try has(board, "\"text\":{\"untrusted\":\"note 9\"}");
+    const id = (try std.json.parseFromSliceLeaky(std.json.Value, h.arena(), board, .{})).object.get("notices").?.array.items[0].object.get("id").?.string;
+    const path = try at(&h, "/api/notices/{s}", .{id});
+    _ = try send(&h, cy, .DELETE, path, "", 403);
+    _ = try send(&h, ana, .DELETE, path, "", 200);
+    _ = try send(&h, bo, .DELETE, path, "", 404);
+}
+
+test "members: change what others see; leaving frees beds, and the last organiser stays" {
+    var h = try H.init(std.testing.allocator);
+    defer h.deinit();
+    const ana = try join(&h, try openCode(&h, "o1"), "Ana");
+    const bo = try invited(&h, ana, "Bo");
+    const cy = try invited(&h, ana, "Cy");
+    try has(try send(&h, bo, .PATCH, "/api/me", "{\"contact\":\"bo@example.org\"}", 200), "bo@example.org");
+    try has(try send(&h, bo, .PATCH, "/api/me", "{\"name\":\"Bo B\"}", 200), "bo@example.org");
+    try has(try send(&h, bo, .PATCH, "/api/me", "{\"contact\":null}", 200), "\"contact\":null");
+    _ = try send(&h, ana, .POST, "/api/beds", "{\"label\":\"A1\"}", 201);
+    _ = try send(&h, bo, .POST, "/api/beds/A1/claim", "", 200);
+    _ = try send(&h, bo, .POST, "/api/beds/A1/water", "", 200);
+
+    const bo_path = try at(&h, "/api/members/{s}", .{bo.id});
+    _ = try send(&h, cy, .DELETE, bo_path, "", 403);
+    // A code for a lost phone goes with the member it was made for.
+    const again = try send(&h, ana, .POST, "/api/invites", try at(&h, "{{\"member_id\":\"{s}\"}}", .{bo.id}), 201);
+    try eqs("{\"beds_freed\":[\"A1\"]}", try send(&h, ana, .DELETE, bo_path, "", 200));
+    const code = (try std.json.parseFromSliceLeaky(std.json.Value, h.arena(), again, .{})).object.get("code").?.string;
+    try eq(@as(u16, 404), (try h.request(.POST, "/api/join", .{ .body = try at(&h, "{{\"code\":\"{s}\"}}", .{code}) })).status);
+    const beds = try send(&h, ana, .GET, "/api/beds", "", 200);
+    try has(beds, "\"holder\":null");
+    try has(beds, "\"name\":null");
+
+    const ana_path = try at(&h, "/api/members/{s}", .{ana.id});
+    _ = try send(&h, ana, .DELETE, ana_path, "", 409);
+    // Locked out: the operator opens the garden again and gets an organiser's code.
+    const dee = try join(&h, try openCode(&h, "o2"), "Dee");
+    _ = try send(&h, ana, .DELETE, ana_path, "", 200);
+    _ = try send(&h, ana, .GET, "/api/me", "", 401);
+    _ = try send(&h, dee, .GET, "/api/me", "", 200);
 }

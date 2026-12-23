@@ -60,7 +60,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(example);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = example.root_module })).step);
 
-    // The Garden game's multiplayer server ported from Rust (docs/garden-port.md).
+    // A shared garden: a whole app with its web page (docs/garden.md).
     const garden = b.addExecutable(.{
         .name = "garden",
         .root_module = b.createModule(.{

@@ -2,7 +2,8 @@
 const std = @import("std");
 const host = @import("root.zig");
 
-/// Mount trusted assets below a dedicated absolute prefix such as "/ui".
+/// Mount trusted assets below an absolute prefix such as "/ui", or "/" for the whole
+/// address: ops and the server's own paths always come first.
 /// Keep prefix, files and bytes alive for the server's lifetime.
 pub const Site = struct {
     prefix: []const u8,
@@ -19,10 +20,11 @@ pub const Site = struct {
 
     /// Resolve an unmatched GET. A miss retains the app's normal 404.
     pub fn lookup(site: Site, path: []const u8, accept: []const u8) ?host.Response {
-        const prefix = site.prefix;
-        if (prefix.len < 2 or prefix[0] != '/' or prefix[prefix.len - 1] == '/') return null;
+        const at_root = std.mem.eql(u8, site.prefix, "/");
+        const prefix = if (at_root) "" else site.prefix;
+        if (!at_root and (prefix.len < 2 or prefix[0] != '/' or prefix[prefix.len - 1] == '/')) return null;
         for ([_][]const u8{ "/op", "/_agent", "/mcp", "/.well-known", "/openapi.json", "/llms.txt" }) |reserved| {
-            if (under(prefix, reserved)) return null;
+            if (under(if (at_root) path else prefix, reserved)) return null;
         }
         if (!under(path, prefix)) return null;
         const tail = path[prefix.len..];
@@ -98,4 +100,16 @@ test "site isolates navigation fallback from API and file misses" {
     try std.testing.expect(exact.lookup("/ui/orders", "text/html") == null);
     exact.prefix = "/_agent";
     try std.testing.expect(exact.lookup("/_agent", "") == null);
+}
+
+test "a site at the root leaves the server's own paths alone" {
+    const site: Site = .{ .prefix = "/", .spa = true, .files = &.{
+        .{ .path = "index.html", .body = "home" },
+        .{ .path = "app.js", .body = "code" },
+    } };
+    for ([_][]const u8{ "/", "/orders/42" }) |path|
+        try std.testing.expectEqualStrings("home", site.lookup(path, "text/html").?.body);
+    try std.testing.expectEqualStrings("code", site.lookup("/app.js", "").?.body);
+    for ([_][]const u8{ "/op/foo", "/_agent/nope", "/.well-known/x", "/missing.js", "/../app.js" }) |path|
+        try std.testing.expect(site.lookup(path, "text/html") == null);
 }

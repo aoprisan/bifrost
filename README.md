@@ -235,8 +235,8 @@ routes with `h.request(.POST, "/todos", .{ .body = ..., .key = ... })`, and
 
 `examples/invoicing` is the full reference app. It shows reads with paging, `.next`
 hints, approvals, jobs with progress, costs and an outside service. `examples/garden`
-is a game's multiplayer server: accounts, CORS, WebSocket push and the rest of
-`docs/garden-port.md`.
+is a whole app with its web page: a shared garden's members, beds, seeds and noticeboard
+(`docs/garden.md`).
 
 ## Modules
 
@@ -301,8 +301,8 @@ To mount your own public frontend, pass this field to `bf.run` or `bf.serve`:
 },
 ```
 
-Use a dedicated prefix without a trailing slash and absolute asset URLs
-such as `/ui/app.js`. GET requests to the prefix (with or without a slash)
+Use `"/"` for a page at the root, or a prefix without a trailing slash, and absolute
+asset URLs such as `/ui/app.js`. GET requests to the prefix (with or without a slash)
 serve index.html. Other paths match relative file names literally. With
 `.spa = true`, extensionless paths with a bare `text/html` entry in Accept
 also serve index.html. API routes take precedence. Files are public and

@@ -3,6 +3,16 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-23: `examples/garden` is an app of its own instead of a port of the Garden game's server.
+  - The port proved that bifrost could take over an existing API. It had done that, and an example
+    that copies another product's routes, words and rules teaches little about designing one.
+  - The shared garden has other records, rules, routes and tests, and a page, which the port left to
+    the game. Entries below that name `docs/garden-port.md` or the port's ops mean v0.10.0.
+  - Not in it: outside services (`examples/invoicing` has one) and calls from other origins, which
+    host tests and `tests/access.py` cover; the page is served from the same address.
+- 2026-12-23: A site can be mounted at `/`. An app with one page wants it at its address, and
+  redirecting from `/` was not possible either. Paths under `/op`, `/_agent`, `/mcp` and the other
+  reserved ones never fall back to the page, so a mistyped one still answers 404 in JSON.
 - 2026-12-22: After a crash, the records of a call that was outside wait for its retry.
   - Before a call goes outside, its claims are written to the table `held`, on disk before the
     service is asked, and deleted in the transaction that ends the call. The next server gives

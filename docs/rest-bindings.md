@@ -183,8 +183,8 @@ descriptor shape and galdr's own discovery code. Re-evaluated against them:
 ## 9. Backends for apps (0.7.0)
 
 What an ordinary app backend needs besides routes, all declared on the op or in
-`ServeOptions`, all on both transports, and all proved by `examples/garden` (a port of a
-game's Rust/axum server, `docs/garden-port.md`).
+`ServeOptions`, all on both transports, and first proved by a port of a
+game's Rust/axum server (`examples/garden` up to v0.10.0).
 
 | Need | Declare | The handler sees |
 | --- | --- | --- |
