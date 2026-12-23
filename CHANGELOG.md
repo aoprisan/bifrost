@@ -19,6 +19,10 @@ versions: [docs/compatibility.md](docs/compatibility.md).
 - `just power-loss` cuts the power of a server under writes and looks for every answered one;
   `just bench-compare` measures two builds by turns.
 
+## 0.11.1 (2026-12-23)
+
+Upgrade from 0.10.0 or 0.11.0 if callers sign in with tokens. No API or database change.
+
 **Fixed**
 
 - Now and then a call with a good token was answered 401, on a database file with readers (since

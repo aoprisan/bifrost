@@ -35,7 +35,7 @@ call. Before 1.0 this is what the project aims for and tests, not a guarantee.
 ## Your data
 
 - A newer version opens a database of an older one. `just upgrade` tries it with v0.8.1, v0.9.0,
-  v0.10.0 and v0.11.0: records, retries, plans, approvals, jobs and traces ([deployment.md](deployment.md)).
+  v0.10.0, v0.11.0 and v0.11.1: records, retries, plans, approvals, jobs and traces ([deployment.md](deployment.md)).
 - Going back is not promised. Keep the backup from before the upgrade.
 - Changing a record type is yours to handle: [migrations.md](migrations.md) says which changes
   need a migration.

@@ -276,6 +276,9 @@ Design and the spike that motivated it: `docs/feeds.md`.
       (`docs/bench.md`), sites at `/`, the shared garden; a database of this version for
       `just upgrade`. Version 0.11.0 (checked 2026-12-23).
 
+- [x] **v0.11.1.** A token that could not be checked is a 500 to retry, not a 401, and the
+      check waits for the write lock. Version 0.11.1 (checked 2026-12-23).
+
 - [x] **Writes together, and work at a time.** One flush of the log for
       the calls that wait at the same moment (`src/host/flush.zig`), and scheduled
       ops (`.every_ms`, `host.Route.every_ns`). Checked 2026-12-23 by `just bench-compare`,
