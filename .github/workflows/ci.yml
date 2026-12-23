@@ -36,6 +36,21 @@ jobs:
       - name: cross-compile
         run: for t in aarch64-linux-musl aarch64-macos x86_64-macos; do zig build -Dtarget=$t; done
 
+  windows:
+    runs-on: windows-latest
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: zig build -Dtarget=x86_64-windows-gnu
+      - run: python tests/smoke.py zig-out/bin/invoicing.exe httpz
+      - run: python tests/smoke.py zig-out/bin/invoicing.exe std_io
+        if: always()
+      - run: zig build test -Dtarget=x86_64-windows-gnu
+        if: always()
+
   # A bifrost server on the std.Io transport, with clients, under norn (sim/norn).
   norn:
     needs: build

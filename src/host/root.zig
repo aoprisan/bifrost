@@ -58,6 +58,15 @@ pub fn serve(io: std.Io, gpa: std.mem.Allocator, app: *const App, options: Serve
     for (options.memory_tables) |t| a.store.markMemory(t);
     for (options.indexes) |t| a.store.declareIndexes(t.table, t.indexes);
     try migrateStore(gpa, a.store, options.migrations, a.nowNs());
+    try a.store.openReaders(gpa, options.readers);
+    defer a.store.closeReaders();
+    if (options.in_doubt_ns != default_in_doubt_ns) a.in_doubt_ns = options.in_doubt_ns;
+    var orphans: std.heap.ArenaAllocator = .init(gpa);
+    defer orphans.deinit();
+    const doubt = try a.store.loadHeld(orphans.allocator(), a.nowNs() +| a.in_doubt_ns);
+    defer a.store.dropOrphans(io);
+    if (doubt > 0) log.warn("{d} calls were waiting for an outside service when the server died; their records wait up to {d} s for them to be sent again", .{ doubt, @divFloor(a.in_doubt_ns, std.time.ns_per_s) });
+    if (options.max_replay != App.default_max_replay) a.max_replay = options.max_replay;
     const cut = try a.settleCutApprovals(gpa);
     if (cut > 0) log.warn("{d} approved calls were cut off when the server died; they wait for approval again", .{cut});
     if (options.max_body != (ServeOptions{}).max_body) a.max_body = options.max_body;
@@ -242,6 +251,8 @@ pub const Docs = struct {
     mcp_tools: []const u8 = "[]",
 };
 
+const default_in_doubt_ns = 10 * std.time.ns_per_min;
+
 pub const ServeOptions = struct {
     /// Optional public files on a dedicated URL prefix.
     site: ?Site = null,
@@ -318,6 +329,17 @@ pub const ServeOptions = struct {
     /// but a power loss or a crash of the system can then undo the last calls after they
     /// were answered; a crash of the server alone never does.
     durable_writes: bool = true,
+    /// Database connections for ops that only read, so they run beside other calls and
+    /// each other instead of taking turns; as many as run at once. 0: they take turns.
+    readers: u8 = 4,
+    /// When a server dies while a call waits for an outside service, how long after the next
+    /// start the records the call uses wait for it to be sent again. Until then other calls
+    /// that change them, or go outside on their account, get 503 `records_in_doubt`.
+    in_doubt_ns: i64 = default_in_doubt_ns,
+    /// The most bytes of records a call's replay record (`/_agent/trace/{id}/replay`) may
+    /// hold. A call that read more keeps its trace, without a replay record: saving one of
+    /// many megabytes holds up every other call.
+    max_replay: usize = App.default_max_replay,
 };
 
 /// The live channel (`ServeOptions.live`, `Tx.notify`).
@@ -641,6 +663,11 @@ pub const Route = struct {
     /// for a human (202 `approval_required`) unless `App.auto_approve` is set.
     /// Such ops must also set `idempotency_key_required`.
     gated_effects: []const EffectKind = &.{},
+    /// The op changes nothing and calls nothing outside. Its live calls may run beside
+    /// others, on a connection of their own (`ServeOptions.readers`), so `call` must be
+    /// safe to run on several threads at once. One that writes all the same is run again
+    /// with the store lock.
+    reads_only: bool = false,
     /// The op runs in the background (contract 2.1): a live call or a commit answers 202
     /// `job_started` with a `job` URL once its input is valid, and `App.runJobs` runs it.
     job: bool = false,
@@ -752,6 +779,12 @@ pub const App = struct {
     not_found: NotFound = .agent,
     /// See `ServeOptions.retry_window_ns`.
     retry_window_ns: i64 = default_retry_window_ns,
+    /// See `ServeOptions.in_doubt_ns`.
+    in_doubt_ns: i64 = default_in_doubt_ns,
+    /// See `ServeOptions.max_replay`.
+    max_replay: usize = default_max_replay,
+
+    pub const default_max_replay = 1 << 20;
 
     /// The most a transport reads of a body: `max_body`, or more when a REST binding
     /// takes more (`rest.Binding.max_body`); each route then checks its own limit.
@@ -859,11 +892,32 @@ pub const App = struct {
     }
 
     /// `Claims.wait`, which lets go of the store lock while it waits.
-    fn waitForClaim(app: *const App, holder: *claims_mod.Holder, item: claims_mod.Item) error{Deadlock}!void {
-        if (app.store.claims.conflict(holder, item) == null) return;
-        const measured = app.stopHold();
-        defer app.goOn(measured);
-        return app.store.claims.wait(app.io, &app.store.mutex, holder, item);
+    fn waitForClaim(app: *const App, holder: *claims_mod.Holder, item: claims_mod.Item) error{ Deadlock, InDoubt }!void {
+        while (app.store.claims.conflict(holder, item)) |other| {
+            if (other.until_ns) |until| {
+                if (app.nowNs() < until) return error.InDoubt;
+                // Its call was not sent again in time. `Store.prune` deletes the row.
+                app.store.claims.release(app.io, other);
+                continue;
+            }
+            const measured = app.stopHold();
+            defer app.goOn(measured);
+            app.store.claims.wait(app.io, &app.store.mutex, holder, item) catch |err| switch (err) {
+                error.InDoubt => continue,
+                error.Deadlock => return error.Deadlock,
+            };
+        }
+    }
+
+    /// The answer of a call that `waitForClaim` refused.
+    fn refusedClaim(app: *const App, arena: std.mem.Allocator, trace: []const u8, err: error{ Deadlock, InDoubt }, holder: *const claims_mod.Holder, item: claims_mod.Item) !Response {
+        if (err == error.Deadlock) return problemResponse(arena, trace, deadlocked());
+        var p = Problem.framework(503, "records_in_doubt", "An unfinished call holds these records");
+        p.detail = "another call that uses them is waiting for an outside service, or was when the server died, and the service may have acted; nothing was applied. A call cut off that way finishes when its caller sends it again with its Idempotency-Key; retry this one after retry_after seconds with yours";
+        p.retryable = true;
+        const until = if (app.store.claims.conflict(holder, item)) |h| h.until_ns orelse 0 else 0;
+        p.retry_after = @intCast(std.math.clamp(@divFloor(until - app.nowNs(), std.time.ns_per_s) + 1, 1, 30));
+        return problemResponse(arena, trace, p);
     }
 
     /// Resolve the credential a request carries (`Authorization: Bearer <token>`, or
@@ -1244,6 +1298,10 @@ pub const App = struct {
         const started = std.Io.Clock.real.now(app.io).nanoseconds;
         var rec: Recording = .{};
         const res = res: {
+            if (mode == .live and !r.idempotency_key_required and !r.job and r.gated_effects.len == 0 and (r.cost == 0 or app.cost_budget == null)) {
+                // Nothing to look up or store: it never needs the lock.
+                if (try app.readAside(arena, r, body, key, trace, &rec)) |res| break :res try app.charge(arena, r, caller, res);
+            }
             app.lockForCall();
             defer app.unlockAfterCall();
             rec.budget = app.awaitBudget(r, caller);
@@ -1645,6 +1703,14 @@ pub const App = struct {
                 break :blk try problemResponse(arena, trace, p);
             };
         } else try problemResponse(arena, trace, Problem.framework(500, "internal", "The job's operation is no longer served"));
+        if (std.mem.indexOf(u8, res.body, "\"code\":\"records_in_doubt\"") != null and res.status == 503) {
+            // Later: behind the jobs that wait, and not at once again.
+            j.status = "queued";
+            j.starts -= 1;
+            j.updated_ns = app.nowNs();
+            try store_mod.saveJob(app.store, j);
+            return false;
+        }
         if (rec.interrupted) {
             // Still `running`: the next server runs it again, with the same key outside.
             j.starts -= 1;
@@ -1887,10 +1953,16 @@ pub const App = struct {
         const input_hash = try inputHash(arena, body);
         var holder: claims_mod.Holder = .{};
         defer claims.release(app.io, &holder);
+        // In a shell beside the server: what calls on the server hold right now.
+        defer if (app.hold_lock) app.store.dropOrphans(app.io);
         const for_real = mode == .live and recorded_externals == null;
-        const key_item: ?claims_mod.Item = if (key) |k| .{ .table = "\x00key", .id = try std.fmt.allocPrint(arena, "{s}\x00{s}", .{ r.name, k }) } else null;
+        const key_item: ?claims_mod.Item = if (key) |k| try claims_mod.keyItem(arena, r.name, k) else null;
         // The same call, sent again while the first is outside, waits for its answer.
-        if (for_real) if (key_item) |item| app.waitForClaim(&holder, item) catch unreachable; // holds nothing yet
+        if (for_real) if (key_item) |item| {
+            try claims.adopt(app.io, arena, &holder, item);
+            app.waitForClaim(&holder, item) catch |err| return app.refusedClaim(arena, trace, err, &holder, item);
+        };
+        defer if (holder.stored and !rec.interrupted) app.store.dropHeld(r.name, key.?) catch |err| log.warn("a finished call still holds its records: {s}", .{@errorName(err)});
         if (r.idempotency_key_required and id_seed == null) {
             if (try app.store.recall(arena, r.name, key.?)) |m| {
                 if (!std.mem.eql(u8, m.input_hash, input_hash)) return problemResponse(arena, trace, keyReused(r.name));
@@ -1906,8 +1978,30 @@ pub const App = struct {
         var rounds: usize = 0;
         var done = false;
         var tx: Tx = undefined;
-        const outcome = while (true) : (rounds += 1) {
+        // A job that only reads, or a read with a cost, needs the lock before and after.
+        var read: ?Aside = null;
+        if (for_real and r.reads_only and app.store.readers.all.len > 0) aside: {
+            const budget: ?claims_mod.Item = if (inputs.budget) |who| budgetItem(who) else null;
+            if (budget) |b| if (claims.conflict(&holder, b) != null) break :aside;
+            if (budget) |b| try claims.add(arena, &holder, b);
+            if (key_item) |k| try claims.add(arena, &holder, k);
+            const measured = app.stopHold();
+            app.store.mutex.unlock(app.io);
+            read = app.aside(arena, r, body, key, seed, now, inputs.job_id);
+            app.store.mutex.lockUncancelable(app.io);
+            app.goOn(measured);
+        }
+        const outcome = if (read) |a| outcome: {
+            tx = a.tx;
             try app.store.begin();
+            break :outcome a.outcome;
+        } else while (true) : (rounds += 1) {
+            try app.store.begin();
+            if (for_real and app.hold_lock) {
+                app.store.dropOrphans(app.io);
+                _ = try app.store.loadHeld(arena, std.math.maxInt(i64));
+                if (key_item) |k| try claims.adopt(app.io, arena, &holder, k);
+            }
             tx = .{
                 .store = app.store,
                 .arena = arena,
@@ -1928,13 +2022,19 @@ pub const App = struct {
             const halt = tx.halted orelse break outcome;
             app.store.rollback();
             switch (halt) {
-                .blocked => |item| app.waitForClaim(&holder, item) catch return problemResponse(arena, trace, deadlocked()),
+                .main => unreachable, // it has the store
+                .blocked => |item| app.waitForClaim(&holder, item) catch |err| return app.refusedClaim(arena, trace, err, &holder, item),
                 .outside => |out| {
                     if (try app.claimAll(arena, &holder, &tx, key_item, inputs.budget)) |taken| {
-                        app.waitForClaim(&holder, taken) catch return problemResponse(arena, trace, deadlocked());
+                        app.waitForClaim(&holder, taken) catch |err| return app.refusedClaim(arena, trace, err, &holder, taken);
                         // What it read may have changed: decide again before going outside.
                         known = tx.attempts.items;
                         continue;
+                    }
+                    // Should the server die now, the next one knows.
+                    if (key) |k| {
+                        try app.store.saveHeld(arena, r.name, k, try toStore(arena, &holder), now);
+                        holder.stored = true;
                     }
                     const response: ?[]const u8 = blk: {
                         const measured = app.stopHold();
@@ -1974,7 +2074,9 @@ pub const App = struct {
                 const envelope = try okEnvelopeCursor(arena, trace, data, null, next_cursor);
                 if (r.idempotency_key_required)
                     try app.store.remember(r.name, key.?, now, .{ .input_hash = input_hash, .status = 200, .response = envelope });
+                if (holder.stored) try app.store.dropHeld(r.name, key.?);
                 try app.store.commit();
+                holder.stored = false;
                 done = true;
                 app.deliver(tx.notices.items);
                 return .{ .status = 200, .body = envelope };
@@ -2038,6 +2140,14 @@ pub const App = struct {
         var h: claims_mod.Holder = .{};
         app.waitForClaim(&h, budgetItem(who)) catch unreachable; // holds nothing
         return who;
+    }
+
+    /// What another server must know of `h`'s claims: the records. The key is stored beside
+    /// them, and a budget is not worth refusing calls for.
+    fn toStore(arena: std.mem.Allocator, h: *const claims_mod.Holder) ![]const claims_mod.Item {
+        var out: std.ArrayList(claims_mod.Item) = .empty;
+        for (h.items.items) |i| if (i.table.len > 0 and i.table[0] != 0) try out.append(arena, i);
+        return out.items;
     }
 
     /// Two calls outside each needed what the other holds; this one gives way.
@@ -2104,7 +2214,7 @@ pub const App = struct {
                 for (p.writes) |w| {
                     const item: claims_mod.Item = .{ .table = w.table, .id = w.id };
                     if (app.store.claims.conflict(null, item) == null) continue;
-                    app.waitForClaim(&none, item) catch unreachable; // holds nothing
+                    app.waitForClaim(&none, item) catch |err| return app.refusedClaim(arena, trace, err, &none, item);
                     free = false; // another may have been claimed meanwhile
                 }
             }
@@ -2268,7 +2378,14 @@ pub const App = struct {
             .rec = rec,
         };
         const doc = contractTraceJson(arena, t) catch |e| return log.warn("trace {s} not recorded: {s}", .{ trace, @errorName(e) });
-        const replay_doc = traceJson(arena, t) catch |e| return log.warn("trace {s} not recorded: {s}", .{ trace, @errorName(e) });
+        var read: usize = 0;
+        for (rec.reads) |o| {
+            if (o.record) |b| read += b.len;
+            if (o.records) |all| for (all) |l| {
+                read += l.record.len;
+            };
+        }
+        const replay_doc = if (read > app.max_replay) "" else traceJson(arena, t) catch |e| return log.warn("trace {s} not recorded: {s}", .{ trace, @errorName(e) });
         var owner = app.ownerOf(arena, op, rec_in.input orelse body_in, rec_in.subject) catch |e| return log.warn("trace {s} not stored: {s}", .{ trace, @errorName(e) });
         // An anonymous call that answered a credential (a registration): its input and key
         // are all a retry needs to get the credential again, so the trace is its subject's.
@@ -2385,7 +2502,7 @@ pub const App = struct {
                 return try problemResponse(arena, trace, p);
             }
             var p = Problem.framework(404, "trace_not_found", "No such trace");
-            p.detail = "traces are kept for operation calls (POST /op/..., MCP tools/call), the most recent 10000; /replay exists only for calls whose handler ran; a call made with a credential is shown only to the same caller";
+            p.detail = "traces are kept for operation calls (POST /op/..., MCP tools/call), the most recent 10000; /replay exists only for calls whose handler ran and read no more than ServeOptions.max_replay; a call made with a credential is shown only to the same caller";
             return try problemResponse(arena, trace, p);
         }
         const jobs_prefix = "/_agent/jobs/";
@@ -2431,6 +2548,39 @@ pub const App = struct {
     pub fn findAny(app: *const App, name: []const u8) ?Route {
         for (app.routes) |r| if (std.mem.eql(u8, r.name, name)) return r;
         return null;
+    }
+
+    const Aside = struct { tx: Tx, outcome: Outcome };
+
+    /// Run a handler that only reads on a connection of its own, without the store lock
+    /// (`Store.openReaders`). Null: it has to run with the lock, because there is no such
+    /// connection or because it needs what one cannot do.
+    fn aside(app: *const App, arena: std.mem.Allocator, r: Route, body: []const u8, key: ?[]const u8, seed: []const u8, now: i64, job_id: ?[]const u8) ?Aside {
+        const reader = app.store.acquireReader(app.io) orelse return null;
+        defer app.store.releaseReader(app.io, reader);
+        reader.begin() catch return null;
+        defer reader.rollback();
+        var tx: Tx = .{ .store = reader, .arena = arena, .mode = .live, .op = r.name, .id_seed = seed, .now_ns = now, .externals = app.externals, .io = app.io, .job_id = job_id };
+        const call: Call = .{ .arena = arena, .mode = .live, .body = body, .idempotency_key = key, .now_ns = now, .tx = &tx };
+        const outcome = r.call(&call);
+        if (tx.halted != null) return null;
+        tx.store = app.store;
+        return .{ .tx = tx, .outcome = outcome };
+    }
+
+    /// `execute` for a read with nothing to look up or store, without the store lock.
+    fn readAside(app: *const App, arena: std.mem.Allocator, r: Route, body: []const u8, key: ?[]const u8, trace: []const u8, rec: *Recording) !?Response {
+        if (!r.reads_only) return null;
+        const now = app.nowNs();
+        const a = app.aside(arena, r, body, key, key orelse try app.randomHex(arena, 16), now, null) orelse return null;
+        rec.* = .{ .id_seed = a.tx.id_seed, .now_ns = now, .reads = a.tx.observed.items, .executed = true, .externals = a.tx.calls.items };
+        switch (a.outcome) {
+            .err => |p| return try problemResponse(arena, trace, p),
+            .ok => |ok| {
+                app.deliver(a.tx.notices.items);
+                return .{ .status = 200, .body = try okEnvelopeCursor(arena, trace, ok.data, null, ok.next_cursor) };
+            },
+        }
     }
 
     /// Whether a call of `op` that answered `status` keeps its trace (`TraceMode`).
@@ -5180,4 +5330,147 @@ test "durable writes: on for calls, off for traces and feeds, and an app can tur
     store.durable = false;
     store.sync(true);
     try testing.expectEqual(@as(i64, 1), try level(&store));
+}
+
+const reader_test = struct {
+    fn look(c: *const Call) Outcome {
+        const body = c.tx.get("item", "1") catch return .{ .err = Problem.framework(500, "internal", "read") };
+        return .{ .ok = .{ .data = body orelse "null" } };
+    }
+    fn all(c: *const Call) Outcome {
+        const rows = c.tx.list("item", 100) catch return .{ .err = Problem.framework(500, "internal", "list") };
+        return .{ .ok = .{ .data = std.fmt.allocPrint(c.arena, "{d}", .{rows.len}) catch "0" } };
+    }
+    fn price(c: *const Call) Outcome {
+        c.tx.store.markMemory("price");
+        const body = c.tx.get("price", "1") catch return .{ .err = Problem.framework(500, "internal", "read") };
+        return .{ .ok = .{ .data = body orelse "null" } };
+    }
+    /// Says it only reads, and writes.
+    fn sly(c: *const Call) Outcome {
+        c.tx.insert("item", "2", "{\"n\":2}") catch return .{ .err = Problem.framework(500, "internal", "write") };
+        return .{ .ok = .{ .data = "true" } };
+    }
+    const routes = [_]Route{
+        .{ .name = "look", .call = look, .reads_only = true },
+        .{ .name = "all", .call = all, .reads_only = true, .job = true, .idempotency_key_required = true },
+        .{ .name = "priced", .call = look, .reads_only = true, .cost = 3 },
+        .{ .name = "price", .call = price, .reads_only = true },
+        .{ .name = "sly", .call = sly, .reads_only = true },
+    };
+
+    fn call(app: *const App, arena: std.mem.Allocator, op: []const u8, key: ?[]const u8) Response {
+        return app.handle(arena, .{ .method = .POST, .path = std.fmt.allocPrint(arena, "/op/{s}", .{op}) catch unreachable, .body = "{}", .idempotency_key = key });
+    }
+};
+
+test "readers: a read needs no lock, sees every write before it, and falls back to the store" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir: [std.fs.max_path_bytes]u8 = undefined;
+    const file = try std.fmt.allocPrintSentinel(arena, "{s}/a.sqlite", .{dir[0..try tmp.dir.realPath(testing.io, &dir)]}, 0);
+    var store = try Store.open(file);
+    defer store.close();
+    const H = reader_test;
+    var app: App = .{ .io = testing.io, .routes = &H.routes, .store = &store, .trace = .errors, .cost_budget = .{ .units = 5, .window_ns = std.time.ns_per_hour } };
+    try store.put("item", "1", "{\"n\":1}");
+    try store.openReaders(testing.allocator, 2);
+    // Learns the store's tables once.
+    try testing.expectEqual(@as(u16, 200), H.call(&app, arena, "look", null).status);
+
+    {
+        // Someone holds the store, with a write not committed yet.
+        store.mutex.lockUncancelable(testing.io);
+        defer store.mutex.unlock(testing.io);
+        try store.begin();
+        try store.put("item", "1", "{\"n\":7}");
+        const r = H.call(&app, arena, "look", null);
+        try testing.expect(std.mem.indexOf(u8, r.body, "{\"n\":1}") != null);
+        try store.commit();
+        try testing.expect(std.mem.indexOf(u8, H.call(&app, arena, "look", null).body, "{\"n\":7}") != null);
+    }
+
+    // What a reader cannot do runs on the store, once.
+    try testing.expectEqual(@as(u16, 200), H.call(&app, arena, "sly", null).status);
+    try testing.expect(try store.version("item", "2") > 0);
+    try testing.expect(std.mem.indexOf(u8, H.call(&app, arena, "price", null).body, "null") != null);
+    try store.put("price", "1", "{\"p\":4}");
+    try testing.expect(store.isMemory("price"));
+    for (0..3) |_| try testing.expect(std.mem.indexOf(u8, H.call(&app, arena, "price", null).body, "{\"p\":4}") != null);
+
+    // A budget is spent once per call; a job's answer is stored under its key.
+    try testing.expectEqual(@as(u16, 200), H.call(&app, arena, "priced", null).status);
+    try testing.expectEqual(@as(u16, 429), H.call(&app, arena, "priced", null).status);
+    try testing.expectEqual(@as(u16, 202), H.call(&app, arena, "all", "k").status);
+    _ = try app.runJobs(testing.allocator);
+    const done = H.call(&app, arena, "all", "k");
+    try testing.expectEqual(@as(u16, 200), done.status);
+    try testing.expect(std.mem.indexOf(u8, done.body, "\"data\":2") != null);
+    try testing.expectEqual(@as(?*claims_mod.Holder, null), store.claims.first);
+    try testing.expectEqual(@as(usize, 2), store.readers.free_len);
+
+    // A call that read more than `max_replay` keeps its trace, without a replay record.
+    app.trace = .all;
+    for ([_]usize{ 7, 6 }, [_]bool{ true, false }) |max, kept| {
+        app.max_replay = max;
+        const r = H.call(&app, arena, "look", null);
+        const id = (try std.json.parseFromSliceLeaky(std.json.Value, arena, r.body, .{})).object.get("trace").?.string;
+        try testing.expect(try app.traceDoc(arena, id, .contract) != null);
+        try testing.expectEqual(kept, try app.traceDoc(arena, id, .replay) != null);
+    }
+}
+
+test "outside calls: a server's death leaves the records to the call that used them, until it is sent again or time is up" {
+    var w = try outside_test.World.init();
+    defer w.deinit();
+    const arena = w.arena_state.allocator();
+    const app = w.app();
+    // Outside when the server dies: its claims are on disk.
+    var cut = try w.start("pay", "{\"id\":\"a\"}", "1");
+    try w.svc.entered.wait(testing.io);
+    const row = (try w.store.db.prepare("SELECT items FROM held"));
+    try testing.expect(try row.step());
+    const items = (try row.text(arena, 0)).?;
+    row.deinit();
+    try testing.expectEqualStrings("[{\"table\":\"invoice\",\"id\":\"a\"}]", items);
+    w.svc.answer.post(testing.io);
+    try testing.expectEqual(@as(u16, 200), cut.await(testing.io));
+    try testing.expectEqual(@as(usize, 0), try w.store.loadHeld(arena, 1)); // forgotten when it ended
+
+    // The next server, after a death during a payment of `b`.
+    try w.store.saveHeld(arena, "pay", "2", &.{.{ .table = "invoice", .id = "b" }}, app.nowNs());
+    try testing.expectEqual(@as(usize, 1), try w.store.loadHeld(arena, app.nowNs() + std.time.ns_per_hour));
+    const other = app.handle(arena, .{ .method = .POST, .path = "/op/pay", .body = "{\"id\":\"b\"}", .idempotency_key = "3" });
+    try testing.expectEqual(@as(u16, 503), other.status);
+    try testing.expect(std.mem.indexOf(u8, other.body, "records_in_doubt") != null);
+    try testing.expectEqual(@as(u16, 503), w.send("/op/touch", "{\"id\":\"b\"}", "4"));
+    try testing.expectEqual(@as(u16, 200), w.send("/op/read", "{\"id\":\"b\"}", "5"));
+    try testing.expectEqual(@as(u16, 200), w.send("/op/touch", "{\"id\":\"c\"}", "6"));
+    // A job that needs them waits its turn instead of failing.
+    try testing.expectEqual(@as(u16, 202), w.send("/op/pay_job", "{\"id\":\"b\"}", "7"));
+    _ = try app.runJobs(testing.allocator);
+    try testing.expectEqual(@as(u16, 202), w.send("/op/pay_job", "{\"id\":\"b\"}", "7"));
+    // Sent again, the call finishes; then the job learns that the invoice is paid.
+    w.svc.answer.post(testing.io);
+    try testing.expectEqual(@as(u16, 200), w.send("/op/pay", "{\"id\":\"b\"}", "2"));
+    try testing.expectEqual(@as(usize, 2), w.svc.calls.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), try w.store.loadHeld(arena, 1));
+    _ = try app.runJobs(testing.allocator);
+    try testing.expectEqual(@as(u16, 409), w.send("/op/pay_job", "{\"id\":\"b\"}", "7"));
+
+    // Nobody sent it again: its time is up.
+    try w.store.saveHeld(arena, "pay", "8", &.{.{ .table = "invoice", .id = "c" }}, app.nowNs());
+    _ = try w.store.loadHeld(arena, app.nowNs() - 1);
+    try testing.expectEqual(@as(u16, 200), w.send("/op/touch", "{\"id\":\"c\"}", "9"));
+
+    // A shell beside the server sees what the server's calls hold.
+    try testing.expectEqual(@as(?*claims_mod.Holder, null), w.store.claims.first);
+    var shell = app;
+    shell.hold_lock = true;
+    try testing.expectEqual(@as(u16, 503), shell.handle(arena, .{ .method = .POST, .path = "/op/pay", .body = "{\"id\":\"c\"}", .idempotency_key = "10" }).status);
+    try testing.expectEqual(@as(?*claims_mod.Holder, null), w.store.claims.first);
+    try testing.expectEqual(@as(usize, 2), w.svc.calls.load(.monotonic));
 }

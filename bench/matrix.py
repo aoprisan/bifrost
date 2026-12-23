@@ -15,6 +15,7 @@ server, transport = os.path.abspath(sys.argv[1]), sys.argv[2]
 RUNS = int(sys.argv[3]) if len(sys.argv) > 3 else 3
 SECONDS = float(sys.argv[4]) if len(sys.argv) > 4 else 3
 WARM_UP = 0.5
+TOKEN = os.environ.get("BENCH_METRICS_TOKEN")  # for galdr, whose /metrics wants one
 fork = multiprocessing.get_context("fork")
 
 
@@ -24,6 +25,8 @@ class Conn:
             self.r, self.w = await asyncio.open_connection("127.0.0.1", PORT)
         data = json.dumps(body).encode() if body is not None else b""
         extra = f"Idempotency-Key: {key}\r\n" if key else ""
+        if path == "/metrics" and TOKEN:
+            extra += f"Authorization: Bearer {TOKEN}\r\n"
         self.w.write(f"{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {len(data)}\r\n{extra}\r\n".encode() + data)
         head = (await self.r.readuntil(b"\r\n\r\n")).decode().lower()
         n = int(re.search(r"content-length: *(\d+)", head)[1])

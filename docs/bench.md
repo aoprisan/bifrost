@@ -178,4 +178,74 @@ httpz, after the change:
 | writes | reads, 10% writes | 32 | full | 9214 | 3.0 | 8.4 | 12.2 | 28.8 | 0 | 2.84 | 0.08 | 81% | 134% |  |
 | writes | writes | 32 | full | 2271 | 13.1 | 26.0 | 35.7 | 69.7 | 0 | 7.45 | 0.19 | 88% | 89% |  |
 
+## 2026-12-22: reads beside other calls
+
+The same workload after ops that only read got connections of their own (`readers`) and large
+calls lost their replay record (`max_replay`); httpz, 3 runs of 3 s. The target holds with
+room: while a job reads the whole table, p99 is 17 to 20 ms (it was 91 to 107), and about 2 ms
+when reads leave no trace. Reads at full rate go from 4,206 to 5,218 per second, and from 10,686
+to 13,350 without traces.
+
+Writes only did not change: old and new servers, run in turns 16 times each, both made about
+2,300 per second, and single runs from 1,660 to 2,700, as the disk allowed. At full rate
+without traces, reads now take the processors that writes waited for: of the mix, p50 is 0.4 ms
+and p99 44 ms (it was 12).
+
+| Traces | Workload | Connections | Due/s | Done/s | p50 ms | p95 | p99 | max | Errors | Lock wait ms | Lock hold ms | Lock busy | Server CPU | p99 during a job, its ms |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| all | reads | 1 | 100 | 100 | 1.9 | 3.0 | 4.6 | 27.9 | 0 | 0.00 | 0.12 | 1% | 5% |  |
+| all | reads, 10% writes | 1 | 100 | 100 | 1.9 | 3.1 | 3.8 | 5.2 | 0 | 0.00 | 0.18 | 2% | 5% |  |
+| all | the same, a job waits for a service | 1 | 100 | 100 | 1.9 | 3.0 | 3.3 | 4.4 | 0 | 0.00 | 0.14 | 2% | 6% |  |
+| all | the same, a job reads the table | 1 | 100 | 100 | 2.0 | 3.5 | 17.0 | 22.2 | 0 | 0.00 | 0.39 | 5% | 26% | 21.2, job 177 |
+| all | reads | 8 | 500 | 500 | 1.2 | 1.8 | 4.7 | 9.6 | 0 | 0.00 | 0.11 | 6% | 17% |  |
+| all | reads, 10% writes | 8 | 500 | 500 | 1.3 | 2.3 | 3.9 | 7.6 | 0 | 0.01 | 0.18 | 10% | 20% |  |
+| all | the same, a job waits for a service | 8 | 500 | 500 | 1.3 | 2.0 | 5.0 | 8.3 | 0 | 0.04 | 0.15 | 8% | 19% |  |
+| all | the same, a job reads the table | 8 | 500 | 500 | 1.3 | 4.0 | 20.1 | 31.9 | 0 | 0.51 | 0.20 | 11% | 41% | 24.7, job 178 |
+| all | reads | 32 | 500 | 500 | 1.3 | 2.1 | 6.7 | 11.5 | 0 | 0.00 | 0.15 | 8% | 19% |  |
+| all | reads, 10% writes | 32 | 500 | 500 | 1.3 | 2.1 | 6.4 | 18.4 | 0 | 0.08 | 0.15 | 8% | 19% |  |
+| all | the same, a job waits for a service | 32 | 500 | 500 | 1.4 | 2.4 | 7.0 | 20.5 | 0 | 0.05 | 0.16 | 9% | 22% |  |
+| all | the same, a job reads the table | 32 | 500 | 500 | 1.3 | 3.6 | 17.3 | 30.0 | 0 | 0.42 | 0.21 | 12% | 40% | 21.7, job 172 |
+| all | retries of writes | 32 | 500 | 500 | 1.2 | 1.9 | 6.4 | 10.5 | 0 | 0.06 | 0.11 | 11% | 15% |  |
+| all | polls of a finished job | 32 | 500 | 500 | 1.1 | 1.8 | 2.4 | 4.7 | 0 | 0.00 | 0.00 | 0% | 9% |  |
+| all | one record | 32 | full | 7087 | 3.4 | 13.2 | 17.3 | 35.2 | 0 | 0.00 | 0.12 | 82% | 148% |  |
+| all | reads | 32 | full | 5218 | 4.7 | 16.2 | 21.9 | 57.8 | 0 | 0.00 | 0.16 | 83% | 167% |  |
+| all | reads, 10% writes | 32 | full | 4526 | 5.9 | 16.8 | 23.7 | 63.1 | 0 | 5.72 | 0.17 | 84% | 146% |  |
+| all | writes | 32 | full | 1886 | 14.8 | 34.9 | 46.8 | 103.1 | 0 | 9.47 | 0.24 | 88% | 86% |  |
+| writes | reads | 1 | 100 | 100 | 1.9 | 2.8 | 3.1 | 41.1 | 0 | 0.00 | 0.00 | 0% | 4% |  |
+| writes | reads, 10% writes | 1 | 100 | 100 | 1.8 | 2.9 | 3.8 | 22.2 | 0 | 0.00 | 0.67 | 1% | 4% |  |
+| writes | the same, a job waits for a service | 1 | 100 | 100 | 1.7 | 2.7 | 3.1 | 4.2 | 0 | 0.00 | 0.17 | 1% | 4% |  |
+| writes | the same, a job reads the table | 1 | 100 | 100 | 1.8 | 2.8 | 3.1 | 4.8 | 0 | 0.00 | 0.17 | 1% | 20% | 3.0, job 140 |
+| writes | reads | 8 | 500 | 500 | 1.0 | 1.5 | 1.8 | 5.4 | 0 | 0.00 | 0.00 | 0% | 8% |  |
+| writes | reads, 10% writes | 8 | 500 | 500 | 1.0 | 1.6 | 2.2 | 9.7 | 0 | 0.00 | 0.29 | 3% | 10% |  |
+| writes | the same, a job waits for a service | 8 | 500 | 500 | 1.0 | 1.5 | 1.8 | 3.5 | 0 | 0.00 | 0.10 | 1% | 10% |  |
+| writes | the same, a job reads the table | 8 | 500 | 500 | 1.1 | 1.6 | 2.1 | 14.2 | 0 | 0.00 | 0.11 | 1% | 26% | 2.3, job 128 |
+| writes | reads | 32 | 500 | 500 | 1.0 | 1.5 | 1.8 | 3.8 | 0 | 0.00 | 0.00 | 0% | 8% |  |
+| writes | reads, 10% writes | 32 | 500 | 500 | 1.0 | 1.6 | 1.8 | 5.8 | 0 | 0.00 | 0.09 | 1% | 10% |  |
+| writes | the same, a job waits for a service | 32 | 500 | 500 | 1.0 | 1.6 | 1.8 | 3.7 | 0 | 0.00 | 0.11 | 1% | 10% |  |
+| writes | the same, a job reads the table | 32 | 500 | 500 | 1.1 | 1.6 | 2.2 | 6.9 | 0 | 0.00 | 0.12 | 1% | 27% | 1.8, job 144 |
+| writes | retries of writes | 32 | 500 | 500 | 1.2 | 1.9 | 3.3 | 9.1 | 0 | 0.03 | 0.09 | 9% | 15% |  |
+| writes | polls of a finished job | 32 | 500 | 500 | 1.0 | 1.5 | 1.9 | 5.1 | 0 | 0.00 | 0.00 | 0% | 7% |  |
+| writes | one record | 32 | full | 19551 | 1.5 | 3.6 | 5.1 | 12.4 | 0 | 0.00 | 0.00 | 0% | 272% |  |
+| writes | reads | 32 | full | 13350 | 2.1 | 5.5 | 8.0 | 18.8 | 0 | 0.00 | 0.00 | 0% | 277% |  |
+| writes | reads, 10% writes | 32 | full | 10683 | 0.4 | 23.0 | 44.3 | 157.0 | 0 | 14.11 | 0.42 | 89% | 208% |  |
+| writes | writes | 32 | full | 1572 | 17.7 | 42.8 | 58.3 | 100.7 | 0 | 11.62 | 0.28 | 89% | 86% |  |
+
+### The same as a galdr app
+
+`just bench` in galdr runs this workload on Roc ops. Its `Query.all` stops at 10,000 records, so
+the job reads that many and not 100,000.
+
+| Traces | Full rate, 32 connections | Zig ops, per second | Roc ops |
+| --- | --- | --- | --- |
+| all | one record | 7,087 | 5,984 |
+| all | reads | 5,218 | 4,921 |
+| all | reads, 10% writes | 4,526 | 3,997 |
+| all | writes | 1,886 | 1,449 |
+| writes | one record | 19,551 | 16,495 |
+| writes | reads | 13,350 | 11,818 |
+| writes | reads, 10% writes | 10,683 | 8,060 |
+
+At 500 requests per second, 10% writes, over 32 connections, Roc ops answer with p50 1.5 ms and
+p99 7.4 ms (Zig: 1.3 and 6.4).
+
 Many outside calls at once: see `docs/DECISIONS.md`, 2026-12-22, operating a server.

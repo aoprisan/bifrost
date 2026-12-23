@@ -47,6 +47,9 @@ const schema =
     \\CREATE INDEX IF NOT EXISTS jobs_by_token ON jobs (commit_token);
     \\CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs (status, created_ns);
     \\CREATE TABLE IF NOT EXISTS migrations (seq INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, applied_ns INTEGER NOT NULL);
+    \\CREATE TABLE IF NOT EXISTS held (
+    \\  op TEXT NOT NULL, idem_key TEXT NOT NULL, items TEXT NOT NULL, created_ns INTEGER NOT NULL,
+    \\  PRIMARY KEY (op, idem_key)) WITHOUT ROWID;
     \\CREATE TABLE IF NOT EXISTS budgets (
     \\  caller TEXT PRIMARY KEY, window_start_ns INTEGER NOT NULL, used INTEGER NOT NULL) WITHOUT ROWID;
     \\CREATE TABLE IF NOT EXISTS credentials (
@@ -108,8 +111,18 @@ test "hasColumn: added columns are present on a fresh database" {
     try std.testing.expect(!try hasColumn(s.db, "plans", "no_such_column"));
 }
 
+/// The connections of `Store.openReaders`. `free[0..free_len]` are not in use.
+const Readers = struct {
+    gpa: std.mem.Allocator = undefined,
+    all: []Store = &.{},
+    free: []*Store = &.{},
+    free_len: usize = 0,
+    mutex: std.Io.Mutex = .init,
+    freed: std.Io.Condition = .init,
+};
+
 /// The application's database. Calls are serialised by `mutex`: one request runs its
-/// handler inside one SQLite transaction at a time. A live call releases it while an
+/// handler inside one SQLite transaction at a time, except calls that only read (`openReaders`). A live call releases it while an
 /// outside service answers, and holds `claims` instead.
 pub const Store = struct {
     db: sqlite.Db,
@@ -132,6 +145,16 @@ pub const Store = struct {
     /// The version counter of memory records: they change often (a feed's ticks) and
     /// must not write the disk's counter. Starts far above the disk counter at open.
     mem_version: i64 = 0,
+    /// Connections for calls that only read (`openReaders`).
+    readers: Readers = .{},
+    /// For a reader: the store it reads the database of. It has no memory tables.
+    main: ?*Store = null,
+    /// For a reader: the running call named a record type this reader does not know yet
+    /// (its indexes, or that it lives in memory). It must run on `main`, which learns them.
+    unfamiliar: bool = false,
+    /// Changes whenever what readers copy of the store does (`Readers.acquire`).
+    layout: std.atomic.Value(u32) = .init(1),
+
     /// How many migrations the database had when this process opened or migrated it.
     migrations: i64 = 0,
 
@@ -181,6 +204,11 @@ pub const Store = struct {
     /// Call it before the table is first written; marking twice is harmless.
     pub fn markMemory(s: *Store, table: []const u8) void {
         if (s.isMemory(table)) return;
+        if (s.main != null) {
+            s.unfamiliar = true;
+            return;
+        }
+        defer _ = s.layout.fetchAdd(1, .release);
         if (s.memory_len == max_memory_tables) {
             std.log.scoped(.bifrost).err("more than {d} memory tables; \"{s}\" stays on disk", .{ max_memory_tables, table });
             return;
@@ -196,6 +224,11 @@ pub const Store = struct {
     pub fn declareIndexes(s: *Store, table: []const u8, indexes: []const queries.Index) void {
         for (s.indexed[0..s.indexed_len]) |t| if (std.mem.eql(u8, t.table, table)) return;
         if (s.indexed_len == max_indexed_tables) return;
+        if (s.main != null) {
+            s.unfamiliar = true;
+            return;
+        }
+        defer _ = s.layout.fetchAdd(1, .release);
         for (indexes) |ix| for (ix) |f| if (!queries.validName(f) or !queries.validName(table)) {
             std.log.scoped(.bifrost).err("table \"{s}\" cannot be indexed by \"{s}\": a name with quotes, backslashes or control characters", .{ table, f });
             return;
@@ -213,6 +246,7 @@ pub const Store = struct {
         for (s.indexed[0..s.indexed_len]) |*t| if (!t.built) {
             // Marked first: one that fails is not tried again, and its queries scan.
             t.built = true;
+            defer _ = s.layout.fetchAdd(1, .release);
             errdefer t.indexes = &.{};
             const schema_name: []const u8 = if (s.isMemory(t.table)) "mem" else "main";
             try s.begin();
@@ -284,7 +318,77 @@ pub const Store = struct {
     }
 
     pub fn close(s: *Store) void {
+        s.closeReaders();
         s.db.close();
+    }
+
+    /// Open `n` connections on which calls that only read run without the store lock,
+    /// beside the call that holds it and each other. Such a call sees the database as of
+    /// its first read: every call that was answered before it started, and nothing half
+    /// done. Does nothing for a database in memory, which no second connection can see.
+    /// The store must not move afterwards. `close` closes them.
+    pub fn openReaders(s: *Store, gpa: std.mem.Allocator, n: usize) Error!void {
+        if (n == 0 or s.readers.all.len > 0) return;
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const path = try s.filePath(arena_state.allocator());
+        if (path.len == 0) return;
+        const zpath = try arena_state.allocator().dupeSentinel(u8, path, 0);
+        const all = try gpa.alloc(Store, n);
+        errdefer gpa.free(all);
+        const free = try gpa.alloc(*Store, n);
+        errdefer gpa.free(free);
+        var opened: usize = 0;
+        errdefer for (all[0..opened]) |*r| r.db.close();
+        for (all, free) |*r, *f| {
+            const db = sqlite.Db.open(zpath) catch return error.StoreFailed;
+            r.* = .{ .db = db, .main = s, .layout = .init(0) };
+            opened += 1;
+            db.exec("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;") catch return error.StoreFailed;
+            f.* = r;
+        }
+        s.readers = .{ .gpa = gpa, .all = all, .free = free, .free_len = n };
+    }
+
+    pub fn closeReaders(s: *Store) void {
+        if (s.readers.all.len == 0) return;
+        for (s.readers.all) |*r| r.db.close();
+        s.readers.gpa.free(s.readers.free);
+        s.readers.gpa.free(s.readers.all);
+        s.readers = .{};
+    }
+
+    /// Borrow a reader, waiting while all are in use; null when there are none. Call it
+    /// without the store lock. Give it back with `releaseReader`.
+    pub fn acquireReader(s: *Store, io: std.Io) ?*Store {
+        const p = &s.readers;
+        if (p.all.len == 0) return null;
+        p.mutex.lockUncancelable(io);
+        while (p.free_len == 0) p.freed.waitUncancelable(io, &p.mutex);
+        p.free_len -= 1;
+        const r = p.free[p.free_len];
+        p.mutex.unlock(io);
+        r.unfamiliar = false;
+        if (r.layout.load(.monotonic) != s.layout.load(.acquire)) {
+            s.mutex.lockUncancelable(io);
+            defer s.mutex.unlock(io);
+            r.memory = s.memory;
+            r.memory_len = s.memory_len;
+            r.indexed = s.indexed;
+            r.indexed_len = s.indexed_len;
+            r.migrations = s.migrations;
+            r.layout.store(s.layout.load(.monotonic), .monotonic);
+        }
+        return r;
+    }
+
+    pub fn releaseReader(s: *Store, io: std.Io, r: *Store) void {
+        const p = &s.readers;
+        p.mutex.lockUncancelable(io);
+        defer p.mutex.unlock(io);
+        p.free[p.free_len] = r;
+        p.free_len += 1;
+        p.freed.signal(io);
     }
 
     /// Whether an outside call failed with `err` because the server is stopping, and not
@@ -305,6 +409,7 @@ pub const Store = struct {
         s.db.exec("DELETE FROM mem.records") catch return error.StoreFailed;
         s.mutex = .init;
         s.running = .{};
+        s.claims = .{};
         s.stopping = .init(false);
         s.memory_len = 0;
         s.mem_version = (try s.diskVersion()) + (1 << 40);
@@ -332,7 +437,7 @@ pub const Store = struct {
     }
 
     pub fn begin(s: *Store) Error!void {
-        s.db.exec("BEGIN IMMEDIATE") catch return error.StoreFailed;
+        s.db.exec(if (s.main == null) "BEGIN IMMEDIATE" else "BEGIN") catch return error.StoreFailed;
         errdefer s.rollback();
         if (try s.migrationCount() != s.migrations) {
             std.log.scoped(.bifrost).warn("the database was migrated by a newer version of the app: stop this one", .{});
@@ -394,6 +499,45 @@ pub const Store = struct {
         s.db.run("INSERT OR REPLACE INTO mem.records (tbl, id, version, body) VALUES (?, ?, ?, ?)", .{ table, id, ver, body }) catch return error.StoreFailed;
         s.mem_version = @max(s.mem_version, ver);
         s.db.run("UPDATE meta SET v = max(v, ?) WHERE k = 'version'", .{ver}) catch return error.StoreFailed;
+    }
+
+    // ---- claims of calls that are outside (claims.zig) ----
+
+    /// Remember what the call `op` with `idem_key` claims, on disk before it goes
+    /// outside. Not in a transaction.
+    pub fn saveHeld(s: *Store, arena: std.mem.Allocator, op: []const u8, idem_key: []const u8, items: []const claims_mod.Item, now_ns: i64) Error!void {
+        const json = try std.json.Stringify.valueAlloc(arena, items, .{});
+        s.db.run("INSERT OR REPLACE INTO held (op, idem_key, items, created_ns) VALUES (?, ?, ?, ?)", .{ op, idem_key, json, now_ns }) catch return error.StoreFailed;
+    }
+
+    /// The call ended.
+    pub fn dropHeld(s: *Store, op: []const u8, idem_key: []const u8) Error!void {
+        s.db.run("DELETE FROM held WHERE op = ? AND idem_key = ?", .{ op, idem_key }) catch return error.StoreFailed;
+    }
+
+    /// Give the stored claims to orphans until `until_ns`. Everything lives in `arena`.
+    /// Returns how many calls they are of.
+    pub fn loadHeld(s: *Store, arena: std.mem.Allocator, until_ns: i64) Error!usize {
+        var st = s.db.prepare("SELECT op, idem_key, items FROM held") catch return error.StoreFailed;
+        defer st.deinit();
+        var n: usize = 0;
+        while (st.step() catch return error.StoreFailed) : (n += 1) {
+            const h = try arena.create(claims_mod.Holder);
+            h.* = .{ .until_ns = until_ns };
+            const items = std.json.parseFromSliceLeaky([]const claims_mod.Item, arena, (try st.text(arena, 2)).?, .{ .allocate = .alloc_always }) catch return error.StoreFailed;
+            try s.claims.add(arena, h, try claims_mod.keyItem(arena, (try st.text(arena, 0)).?, (try st.text(arena, 1)).?));
+            for (items) |i| try s.claims.add(arena, h, i);
+        }
+        return n;
+    }
+
+    /// Forget the orphans of `loadHeld`; the stored claims stay.
+    pub fn dropOrphans(s: *Store, io: std.Io) void {
+        while (true) {
+            var at = s.claims.first;
+            while (at) |h| : (at = h.next) if (h.until_ns != null) break;
+            s.claims.release(io, at orelse return);
+        }
     }
 
     // ---- traces ----
@@ -568,6 +712,7 @@ pub const Store = struct {
         full = try s.pruneOne("DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE updated_ns < ?1 AND status NOT IN ('queued', 'running') LIMIT ?2)", before, n) or full;
         full = try s.pruneOne("DELETE FROM approvals WHERE id IN (SELECT id FROM approvals WHERE max(expires_ns, decided_ns) < ?1 LIMIT ?2)", before, n) or full;
         full = try s.pruneOne("DELETE FROM plans WHERE token IN (SELECT token FROM plans WHERE expires_ns < ?1 AND NOT EXISTS (SELECT 1 FROM jobs WHERE commit_token = token AND status IN ('queued', 'running')) LIMIT ?2)", plans_before, n) or full;
+        full = try s.pruneOne("DELETE FROM held WHERE (op, idem_key) IN (SELECT op, idem_key FROM held WHERE created_ns < ?1 LIMIT ?2)", plans_before, n) or full;
         full = try s.pruneOne("DELETE FROM budgets WHERE caller IN (SELECT caller FROM budgets WHERE window_start_ns < ?1 LIMIT ?2)", budget_before_ns, n) or full;
         return full;
     }
@@ -958,9 +1103,10 @@ pub fn jobForToken(s: *Store, arena: std.mem.Allocator, token: []const u8) Error
     return oneJob(s, arena, "commit_token = ?", .{token});
 }
 
-/// The oldest job still to run: `queued`, or `running` left behind by a stopped process.
+/// The next job to run: one left `running` by a stopped process, else the `queued` one that
+/// waits longest (`updated_ns`: one put back waits behind the others).
 pub fn nextJob(s: *Store, arena: std.mem.Allocator) Error!?Job {
-    return oneJob(s, arena, "status IN ('queued', 'running') ORDER BY created_ns, id", .{});
+    return oneJob(s, arena, "status IN ('queued', 'running') ORDER BY status = 'running' DESC, updated_ns, id", .{});
 }
 
 /// Jobs, newest first; only queued and running ones when `active_only`.
@@ -1183,12 +1329,13 @@ pub const Tx = struct {
     pub fn progress(tx: *Tx, p: Progress) void {
         const id = tx.job_id orelse return;
         const io = tx.io orelse return;
-        tx.store.running.report(io, id, @intCast(std.Io.Clock.real.now(io).nanoseconds), p);
+        (tx.store.main orelse tx.store).running.report(io, id, @intCast(std.Io.Clock.real.now(io).nanoseconds), p);
     }
 
     /// The JSON body of record `id` in `table`, or null when absent.
     pub fn get(tx: *Tx, table: []const u8, id: []const u8) Error!?[]const u8 {
         if (tx.pending(table, id)) |w| return if (w.kind == .delete) null else w.body;
+        try tx.readable(table);
         const found = try tx.store.load(tx.arena, table, id);
         try tx.noteRead(table, id, if (found) |f| f.version else 0);
         try tx.observed.append(tx.arena, .{
@@ -1209,6 +1356,7 @@ pub const Tx = struct {
 
     /// `list` starting after id `after` (exclusive): the next page of a cursor walk.
     pub fn listAfter(tx: *Tx, table: []const u8, after: ?[]const u8, limit: usize) Error![]const []const u8 {
+        try tx.readable(table);
         const rows = try tx.store.list(tx.arena, table, after, limit);
         try tx.observed.append(tx.arena, .{ .kind = .list, .table = table, .limit = limit, .after = after, .records = try tx.notOwn(table, rows) });
         return bodiesOf(tx.arena, rows);
@@ -1218,6 +1366,7 @@ pub const Tx = struct {
     /// `value_json` (a JSON value: `"\"RO\""`, `3`, `true`), ordered by id. Read like
     /// `list` (committed records, recorded for the trace).
     pub fn find(tx: *Tx, table: []const u8, field: []const u8, value_json: []const u8, limit: usize) Error![]const []const u8 {
+        try tx.readable(table);
         const rows = tx.store.select(tx.arena, table, .{ .where = &.{.{ .field = field, .value = value_json }}, .limit = limit }) catch |err| switch (err) {
             error.InvalidCursor => unreachable, // no cursor
             else => |e| return e,
@@ -1243,6 +1392,7 @@ pub const Tx = struct {
         // caller's list.
         var asked = sel;
         asked.where = try tx.arena.dupe(queries.Where, sel.where);
+        try tx.readable(table);
         const rows = try tx.store.select(tx.arena, table, more);
         try tx.observed.append(tx.arena, .{ .kind = .list, .table = table, .limit = more.limit, .select = asked, .records = try tx.notOwn(table, rows) });
         const page = rows[0..@min(rows.len, sel.limit)];
@@ -1280,6 +1430,7 @@ pub const Tx = struct {
                 break :blk std.json.parseFromSliceLeaky([]const u8, tx.arena, recorded[n].response, .{ .allocate = .alloc_always }) catch return error.ExternalFailed;
             } else blk: {
                 const hex = if (try tx.again(credential_service, request, false)) |a| a.response.? else fresh: {
+                    if (tx.needsMain()) return error.StoreFailed;
                     const io = tx.io orelse return error.ExternalFailed;
                     var raw: [32]u8 = undefined;
                     io.randomSecure(&raw) catch io.random(&raw);
@@ -1333,6 +1484,7 @@ pub const Tx = struct {
     /// `call credential.revoke`.
     pub fn revokeCredentials(tx: *Tx, subject: []const u8) Error!void {
         if (tx.mode == .live and tx.recorded_externals == null) {
+            if (tx.needsMain()) return error.StoreFailed;
             try tx.store.revokeCredentials(subject);
             try tx.notices.append(tx.arena, .{ .to = subject, .message = "", .revoked = true });
         }
@@ -1467,8 +1619,16 @@ pub const Tx = struct {
                 .request = request,
                 .key = key,
             };
+            if (tx.needsMain()) return error.ExternalFailed;
             if (tx.leaves) {
                 tx.halted = .{ .outside = .{ .request = req, .money = moves_money } };
+                return error.ExternalFailed;
+            }
+            // It keeps the store, so only claims stored by another process are left.
+            for (tx.observed.items) |o| {
+                const item: claims_mod.Item = .{ .table = o.table, .id = if (o.kind == .get) o.id else null };
+                if (tx.store.claims.conflict(tx.holder, item) == null) continue;
+                tx.halted = .{ .blocked = item };
                 return error.ExternalFailed;
             }
             break :blk ext.call(ext.ctx, req) catch |err| {
@@ -1498,7 +1658,7 @@ pub const Tx = struct {
     }
 
     fn record(tx: *Tx, w: Write) Error!void {
-        if (tx.halted != null) return error.StoreFailed;
+        if (tx.halted != null or tx.needsMain()) return error.StoreFailed;
         if (tx.mode == .live) {
             const item: claims_mod.Item = .{ .table = w.table, .id = w.id };
             if (tx.recorded_externals == null and tx.store.claims.conflict(tx.holder, item) != null) {
@@ -1508,6 +1668,20 @@ pub const Tx = struct {
             try tx.store.apply(w);
         }
         try tx.writes.append(tx.arena, w);
+    }
+
+    /// Whether this run is on a reader (`Store.openReaders`) and so cannot do what comes
+    /// next: it is stopped, and the call runs again with the store lock.
+    fn needsMain(tx: *Tx) bool {
+        if (tx.store.main == null) return false;
+        if (tx.halted == null) tx.halted = .main;
+        return true;
+    }
+
+    fn readable(tx: *Tx, table: []const u8) Error!void {
+        if (tx.store.main == null) return;
+        if (tx.halted != null) return error.StoreFailed;
+        if ((tx.store.unfamiliar or tx.store.isMemory(table)) and tx.needsMain()) return error.StoreFailed;
     }
 
     fn pending(tx: *const Tx, table: []const u8, id: []const u8) ?Write {
@@ -1537,6 +1711,9 @@ pub const Halt = union(enum) {
     outside: struct { request: root.ExternalRequest, money: bool },
     /// It would write what a call that is outside has claimed.
     blocked: claims_mod.Item,
+    /// It runs on a reader and needs the store itself: a write, an outside call, a table
+    /// in memory, or a record type used for the first time.
+    main,
 };
 
 /// The caller-visible effects of `writes`, then of the outside `calls`.

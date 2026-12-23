@@ -203,6 +203,11 @@ def run(s, name, point, n):
     if t:
         t.join()
     s.start()
+    if point[1] != "answered" and name in ("call", "commit"):
+        # Its caller has not come back yet, and the service may have acted: hands off.
+        status, other = s.request("/op/order.pay", body, f"other{n}")
+        if status != 503 or other["error"]["code"] != "records_in_doubt":
+            failures.append(f"{name}, killed {point[1]} {point[0]}: another call went on: {status} {json.dumps(other)[:200]}")
     answer = after()
     order = s.request("/op/order.get", {"id": oid})[1]["data"]
 
