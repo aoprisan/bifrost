@@ -3,6 +3,19 @@
 Record every deviation from `docs/agent-contract.md` and every toolchain or API choice
 here, newest first, one short entry each: date, decision, why.
 
+- 2026-12-23: `/mcp` serves MCP 2026-07-28 beside the versions with a handshake. That revision
+  removed `initialize`, sessions and `ping`, so a client that speaks nothing older could not use a
+  bifrost app at all.
+  - One endpoint, as the specification allows: a request that names its version in `params._meta`
+    is of the new era, everything else of the old. The contract's section 2.3 (2025-11-25, an
+    `Mcp-Session-Id` from `initialize`) holds as before.
+  - Headers are compared with the body, and a request where they differ is refused (`-32020`): a
+    gateway may have allowed the call by its header. An unknown version, also one named in the
+    header alone, gets `-32022` with the list of versions; such a header used to be ignored.
+  - `tools/list` may be kept for 5 minutes by anybody (`cacheScope` `public`). It is the same for
+    every caller and changes only when another build starts.
+  - Not offered: the tasks extension (jobs have their own documents, contract 2.1),
+    `subscriptions/listen` (tools do not change while a server runs) and `x-mcp-header`.
 - 2026-12-23: Scheduled ops: `.every_ms` (`host.Route.every_ns`), called by the server itself.
   - Work that is due at a time had no good place. A task's `Feed` writes are no call: not flushed to
     disk, not repeatable by key, not replayable, and what they read may have changed when they

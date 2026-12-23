@@ -5,6 +5,8 @@ versions: [docs/compatibility.md](docs/compatibility.md).
 
 ## Unreleased
 
+- `/mcp` also speaks MCP 2026-07-28, which has no handshake: `server/discover`, a version in every
+  request, checked `Mcp-Method` and `Mcp-Name` headers. Older clients work as before.
 - `examples/economy`: a game's economy with the API of fehu-economy, and `just economy`, which
   checks that both give the same answers ([docs/economy.md](docs/economy.md)).
 - Scheduled ops: with `.every_ms = 1000` the server calls an op itself once in each interval, for

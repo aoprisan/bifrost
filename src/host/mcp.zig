@@ -1,8 +1,15 @@
 //! MCP over Streamable HTTP at `/mcp`: one tool per operation.
 //!
-//! Supports `initialize`, `notifications/*`, `ping`, `tools/list` and `tools/call`, each
-//! answered with a single `application/json` JSON-RPC response (no SSE stream; `GET /mcp`
-//! is 405 as the transport allows). `tools/call` runs the operation through
+//! Two eras of the protocol share the endpoint. Clients up to 2025-11-25 open with
+//! `initialize` (and may `ping`). From 2026-07-28 on there is no handshake: every request
+//! names its version and the client's capabilities in `params._meta`, repeats version,
+//! method and tool name in headers, and may ask `server/discover` what the server speaks.
+//! A request that names its version in `_meta`, or a version that is not one of the old
+//! ones in `MCP-Protocol-Version`, is of the new era.
+//!
+//! In both, `tools/list`, `tools/call` and `notifications/*` work, each answered with a
+//! single `application/json` JSON-RPC response (no SSE stream; `GET /mcp` is 405 as the
+//! transport allows). `tools/call` runs the operation through
 //! `App.run`, so it gets the same store transaction, idempotency and errors as
 //! `POST /op/{name}`; ops that need an Idempotency-Key take it as
 //! `params._meta.idempotency_key` or as the `idempotency_key` argument. Tool names
@@ -12,6 +19,18 @@ const std = @import("std");
 const root = @import("root.zig");
 
 pub const protocol_versions = [_][]const u8{ "2025-11-25", "2025-06-18", "2025-03-26" };
+/// The version without a handshake.
+pub const modern_version = "2026-07-28";
+/// Every version, newest first: what `server/discover` and a refused version answer.
+pub const all_versions = [_][]const u8{modern_version} ++ protocol_versions;
+const meta_version = "io.modelcontextprotocol/protocolVersion";
+const meta_capabilities = "io.modelcontextprotocol/clientCapabilities";
+const meta_server = "io.modelcontextprotocol/serverInfo";
+/// How long a client may keep the tools: they only change when another build starts.
+const tools_ttl_ms = 5 * std.time.ms_per_min;
+const header_mismatch = -32020;
+const unsupported_version = -32022;
+
 pub const key_argument = "idempotency_key";
 
 const Value = std.json.Value;
@@ -41,6 +60,11 @@ pub fn handle(app: *const root.App, arena: std.mem.Allocator, req: root.Request,
         else => null,
     };
 
+    if (try modernRequest(arena, id, method, params, req)) |answer| switch (answer) {
+        .refused => |res| return res,
+        .accepted => return modern(app, arena, id, method, params.?, trace, req),
+    };
+
     if (std.mem.eql(u8, method, "initialize")) return initialize(app, arena, id, params);
     if (std.mem.eql(u8, method, "ping")) return rpcResult(arena, id, "{}");
     if (std.mem.eql(u8, method, "tools/list")) {
@@ -48,6 +72,97 @@ pub fn handle(app: *const root.App, arena: std.mem.Allocator, req: root.Request,
     }
     if (std.mem.eql(u8, method, "tools/call")) return callTool(app, arena, id, params orelse return rpcError(arena, 200, id, -32602, "tools/call needs params"), trace, req);
     return rpcError(arena, 200, id, -32601, "Method not found");
+}
+
+/// Whether `req` is of the era without a handshake, and if so, whether it may go on: null
+/// for a request of the old era.
+fn modernRequest(arena: std.mem.Allocator, id: Value, method: []const u8, params: ?std.json.ObjectMap, req: root.Request) !?union(enum) { accepted, refused: root.Response } {
+    const no_meta: std.json.ObjectMap = .empty;
+    const meta = if (params) |p| switch (p.get("_meta") orelse .null) {
+        .object => |m| m,
+        else => no_meta,
+    } else no_meta;
+    const in_header = header(req, "mcp-protocol-version");
+    const in_meta: ?[]const u8 = switch (meta.get(meta_version) orelse .null) {
+        .string => |v| v,
+        else => null,
+    };
+    if (in_meta == null) {
+        const h = in_header orelse return null;
+        // An old client opens with `initialize` whatever its header says.
+        if (known(&protocol_versions, h) or std.mem.eql(u8, method, "initialize")) return null;
+    }
+    const wanted = in_meta orelse in_header.?;
+    if (!std.mem.eql(u8, wanted, modern_version)) return .{ .refused = try unsupported(arena, id, wanted) };
+    if (in_meta == null or (meta.get(meta_capabilities) orelse .null) != .object)
+        return .{ .refused = try rpcError(arena, 400, id, -32602, "params._meta needs " ++ meta_version ++ " and " ++ meta_capabilities) };
+    // A transport without headers (tests) has nothing to compare.
+    if (req.headers != null) {
+        const wrong: ?[]const u8 = if (!same(in_header, wanted))
+            "MCP-Protocol-Version"
+        else if (!same(header(req, "mcp-method"), method))
+            "Mcp-Method"
+        else if (std.mem.eql(u8, method, "tools/call")) blk: {
+            const name = params.?.get("name") orelse break :blk null;
+            break :blk if (name == .string and !same(header(req, "mcp-name"), name.string)) "Mcp-Name" else null;
+        } else null;
+        if (wrong) |h| return .{ .refused = try rpcError(arena, 400, id, header_mismatch, try std.fmt.allocPrint(arena, "the {s} header is missing or says something else than the body", .{h})) };
+    }
+    return .accepted;
+}
+
+fn header(req: root.Request, name: []const u8) ?[]const u8 {
+    const hs = req.headers orelse return null;
+    return std.mem.trim(u8, hs.get(hs.ctx, name) orelse return null, " \t");
+}
+
+fn same(a: ?[]const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a orelse return false, b);
+}
+
+fn known(versions: []const []const u8, v: []const u8) bool {
+    for (versions) |k| if (std.mem.eql(u8, k, v)) return true;
+    return false;
+}
+
+fn unsupported(arena: std.mem.Allocator, id: Value, requested: []const u8) !root.Response {
+    const body = try std.json.Stringify.valueAlloc(arena, .{
+        .jsonrpc = "2.0",
+        .id = id,
+        .@"error" = .{
+            .code = unsupported_version,
+            .message = "Unsupported protocol version",
+            .data = .{ .supported = all_versions, .requested = requested },
+        },
+    }, .{});
+    return .{ .status = 400, .body = body };
+}
+
+/// A checked request of the era without a handshake.
+fn modern(app: *const root.App, arena: std.mem.Allocator, id: Value, method: []const u8, params: std.json.ObjectMap, trace: []const u8, req: root.Request) !root.Response {
+    const cached = try std.fmt.allocPrint(arena, "\"ttlMs\":{d},\"cacheScope\":\"public\"", .{tools_ttl_ms});
+    var res = if (std.mem.eql(u8, method, "server/discover"))
+        try rpcResult(arena, id, try std.fmt.allocPrint(arena, "{{\"supportedVersions\":{f},\"capabilities\":{{\"tools\":{{}}}},\"instructions\":{f},{s}}}", .{
+            std.json.fmt(all_versions, .{}), std.json.fmt(try instructions(app, arena), .{}), cached,
+        }))
+    else if (std.mem.eql(u8, method, "tools/list"))
+        try rpcResult(arena, id, try std.fmt.allocPrint(arena, "{{\"tools\":{s},{s}}}", .{ app.docs.mcp_tools, cached }))
+    else if (std.mem.eql(u8, method, "tools/call"))
+        try callTool(app, arena, id, params, trace, req)
+    else
+        return rpcError(arena, 404, id, -32601, "Method not found");
+
+    // What every result of this era carries.
+    var msg = try std.json.parseFromSliceLeaky(Value, arena, res.body, .{ .parse_numbers = false });
+    const result = msg.object.getPtr("result") orelse return res;
+    try result.object.put(arena, "resultType", .{ .string = "complete" });
+    const meta = try result.object.getOrPutValue(arena, "_meta", .{ .object = .empty });
+    var info: std.json.ObjectMap = .empty;
+    try info.put(arena, "name", .{ .string = app.docs.info.name });
+    try info.put(arena, "version", .{ .string = app.docs.info.version });
+    try meta.value_ptr.object.put(arena, meta_server, .{ .object = info });
+    res.body = try std.json.Stringify.valueAlloc(arena, msg, .{});
+    return res;
 }
 
 /// The route whose tool name (`toolName`) or op name is `tool`.
@@ -90,8 +205,8 @@ fn originAllowed(app: *const root.App, origin: []const u8) bool {
 fn initialize(app: *const root.App, arena: std.mem.Allocator, id: Value, params: ?std.json.ObjectMap) !root.Response {
     var version: []const u8 = protocol_versions[0];
     if (params) |p| if (p.get("protocolVersion")) |v| if (v == .string) {
-        for (protocol_versions) |known| if (std.mem.eql(u8, known, v.string)) {
-            version = known;
+        for (protocol_versions) |k| if (std.mem.eql(u8, k, v.string)) {
+            version = k;
         };
     };
     const info = app.docs.info;
@@ -99,7 +214,7 @@ fn initialize(app: *const root.App, arena: std.mem.Allocator, id: Value, params:
         .protocolVersion = version,
         .capabilities = .{ .tools = .{ .listChanged = false } },
         .serverInfo = .{ .name = info.name, .version = info.version },
-        .instructions = try std.fmt.allocPrint(arena, "{s}{s}Every tool is one operation; tools with side effects need a unique idempotency_key argument (reuse it to retry). Errors carry `next`: tools that help fix them.", .{ info.description, if (info.description.len > 0) "\n\n" else "" }),
+        .instructions = try instructions(app, arena),
     }, .{});
     var res = try rpcResult(arena, id, result);
     // Sessions carry no server state; the id only lets clients follow the protocol.
@@ -107,6 +222,11 @@ fn initialize(app: *const root.App, arena: std.mem.Allocator, id: Value, params:
     app.io.random(&bytes);
     res.mcp_session = try std.fmt.allocPrint(arena, "{x}", .{&bytes});
     return res;
+}
+
+fn instructions(app: *const root.App, arena: std.mem.Allocator) ![]const u8 {
+    const info = app.docs.info;
+    return std.fmt.allocPrint(arena, "{s}{s}Every tool is one operation; tools with side effects need a unique idempotency_key argument (reuse it to retry). Errors carry `next`: tools that help fix them.", .{ info.description, if (info.description.len > 0) "\n\n" else "" });
 }
 
 fn callTool(app: *const root.App, arena: std.mem.Allocator, id: Value, params: std.json.ObjectMap, trace: []const u8, req: root.Request) !root.Response {

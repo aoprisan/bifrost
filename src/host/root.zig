@@ -4306,6 +4306,85 @@ test "budgets: App.caller_of decides whose budget a call spends, for /op and /mc
     try testing.expectEqual(@as(u16, 429), b_after.status);
 }
 
+test "MCP 2026-07-28: no handshake, checked headers, and the old era beside it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try Store.open(":memory:");
+    defer store.close();
+    var sim: Sim = .init(1);
+    const app: App = .{ .io = sim.io(), .routes = &budget_routes, .store = &store };
+    const T = struct {
+        fn send(a: *const App, ar: std.mem.Allocator, hs: []const [2][]const u8, method: []const u8, params: []const u8) !struct { Response, std.json.Value } {
+            const with: TestHeaders = .{ .pairs = hs };
+            const body = try std.fmt.allocPrint(ar, "{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"{s}\",\"params\":{s}}}", .{ method, params });
+            const res = a.handle(ar, .{ .method = .POST, .path = "/mcp", .headers = with.headers(), .body = body });
+            return .{ res, try std.json.parseFromSliceLeaky(std.json.Value, ar, res.body, .{}) };
+        }
+        fn code(v: std.json.Value) i64 {
+            return v.object.get("error").?.object.get("code").?.integer;
+        }
+    };
+    const meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}";
+    const v: [2][]const u8 = .{ "mcp-protocol-version", "2026-07-28" };
+
+    const found, const f = try T.send(&app, arena, &.{ v, .{ "mcp-method", "server/discover" } }, "server/discover", "{" ++ meta ++ "}");
+    try testing.expectEqual(@as(u16, 200), found.status);
+    const result = f.object.get("result").?.object;
+    try testing.expectEqualStrings("2026-07-28", result.get("supportedVersions").?.array.items[0].string);
+    try testing.expectEqualStrings("complete", result.get("resultType").?.string);
+    try testing.expectEqualStrings("public", result.get("cacheScope").?.string);
+    try testing.expect(result.get("_meta").?.object.get("io.modelcontextprotocol/serverInfo") != null);
+    try testing.expect(found.mcp_session == null);
+
+    const call = "{\"name\":\"test_priced\",\"arguments\":{}," ++ meta ++ "}";
+    const called, const c = try T.send(&app, arena, &.{ v, .{ "mcp-method", "tools/call" }, .{ "mcp-name", "test_priced" } }, "tools/call", call);
+    try testing.expectEqual(@as(u16, 200), called.status);
+    try testing.expect(!c.object.get("result").?.object.get("isError").?.bool);
+    try testing.expectEqualStrings("complete", c.object.get("result").?.object.get("resultType").?.string);
+    // The trace stays beside the server's name.
+    try testing.expect(c.object.get("result").?.object.get("_meta").?.object.get("trace") != null);
+
+    // Headers that are missing or name something else than the body.
+    for ([_][]const [2][]const u8{
+        &.{ .{ "mcp-method", "tools/call" }, .{ "mcp-name", "test_priced" } },
+        &.{ .{ "mcp-protocol-version", "2025-11-25" }, .{ "mcp-method", "tools/call" }, .{ "mcp-name", "test_priced" } },
+        &.{ v, .{ "mcp-name", "test_priced" } },
+        &.{ v, .{ "mcp-method", "tools/list" }, .{ "mcp-name", "test_priced" } },
+        &.{ v, .{ "mcp-method", "tools/call" } },
+        &.{ v, .{ "mcp-method", "tools/call" }, .{ "mcp-name", "test_other" } },
+    }) |hs| {
+        const res, const e = try T.send(&app, arena, hs, "tools/call", call);
+        try testing.expectEqual(@as(u16, 400), res.status);
+        try testing.expectEqual(@as(i64, -32020), T.code(e));
+    }
+
+    // Another version, in the body or only in the header.
+    const future = "{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2099-01-01\",\"io.modelcontextprotocol/clientCapabilities\":{}}}";
+    for ([_][]const u8{ future, "{}" }) |params| {
+        const res, const e = try T.send(&app, arena, &.{ .{ "mcp-protocol-version", "2099-01-01" }, .{ "mcp-method", "tools/list" } }, "tools/list", params);
+        try testing.expectEqual(@as(u16, 400), res.status);
+        try testing.expectEqual(@as(i64, -32022), T.code(e));
+        try testing.expectEqualStrings("2099-01-01", e.object.get("error").?.object.get("data").?.object.get("requested").?.string);
+    }
+
+    // No capabilities, and methods that ended with the handshake.
+    const bare, const b = try T.send(&app, arena, &.{ v, .{ "mcp-method", "tools/list" } }, "tools/list", "{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}");
+    try testing.expectEqual(@as(u16, 400), bare.status);
+    try testing.expectEqual(@as(i64, -32602), T.code(b));
+    const ping, const p = try T.send(&app, arena, &.{ v, .{ "mcp-method", "ping" } }, "ping", "{" ++ meta ++ "}");
+    try testing.expectEqual(@as(u16, 404), ping.status);
+    try testing.expectEqual(@as(i64, -32601), T.code(p));
+
+    // The old era: a handshake, then requests that name the version in the header alone.
+    const opened, const o = try T.send(&app, arena, &.{}, "initialize", "{\"protocolVersion\":\"2025-11-25\"}");
+    try testing.expect(opened.mcp_session != null);
+    try testing.expectEqualStrings("2025-11-25", o.object.get("result").?.object.get("protocolVersion").?.string);
+    const listed, const l = try T.send(&app, arena, &.{.{ "mcp-protocol-version", "2025-11-25" }}, "tools/list", "{}");
+    try testing.expectEqual(@as(u16, 200), listed.status);
+    try testing.expect(l.object.get("result").?.object.get("resultType") == null);
+}
+
 test "budgets: cost in the envelope, 429 budget_exceeded, per caller, per window" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
