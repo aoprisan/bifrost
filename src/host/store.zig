@@ -738,16 +738,17 @@ pub const Store = struct {
     /// The subject a bearer token was issued to, or null when it is unknown or revoked.
     /// Marks the credential seen at `now_ns`.
     pub fn authenticate(s: *Store, arena: std.mem.Allocator, token: []const u8, now_ns: i64) Error!?[]const u8 {
-        const hash = try hashHex(arena, token);
-        var st = s.db.prepare("SELECT subject FROM credentials WHERE hash = ?") catch return error.StoreFailed;
-        defer st.deinit();
-        st.bindAll(.{hash}) catch return error.StoreFailed;
-        if (!(st.step() catch return error.StoreFailed)) return null;
-        const subject = (try st.text(arena, 0)) orelse return null;
+        // The read is over before the write begins. With one still open SQLite does not wait
+        // for the write lock (`busy_timeout`) but fails at once, and a reader connection holds
+        // that lock for a moment when it catches a commit half way.
+        const subject = (try s.subjectOf(arena, token)) orelse return null;
         s.sync(false);
         defer s.sync(true);
-        s.db.run("UPDATE credentials SET seen_ns = ? WHERE hash = ?", .{ now_ns, hash }) catch return error.StoreFailed;
+        try s.begin();
+        errdefer s.rollback();
+        s.db.run("UPDATE credentials SET seen_ns = ? WHERE hash = ?", .{ now_ns, try hashHex(arena, token) }) catch return error.StoreFailed;
         try s.markSeen(subject, now_ns);
+        try s.commit();
         return subject;
     }
 
@@ -2038,4 +2039,32 @@ test "declared indexes are used, kept in the database, and dropped when no longe
     // Names that cannot be quoted are refused, not run.
     try testing.expectError(error.StoreFailed, store.select(arena, "t", .{ .order_by = "a\"b", .limit = 1 }));
     try testing.expectError(error.StoreFailed, store.select(arena, "t' OR 1 --", .{ .limit = 1 }));
+}
+
+test "authenticate waits for another connection's short write lock" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var dir: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const file = try std.fmt.allocPrintSentinel(arena, "{s}/a.sqlite", .{dir[0..try tmp.dir.realPath(testing.io, &dir)]}, 0);
+    var s = try Store.open(file);
+    defer s.close();
+    try s.saveCredential(arena, "tok", "ana", 1);
+    var beside = try Store.open(file);
+    defer beside.close();
+    try beside.begin();
+    const H = struct {
+        fn letGo(other: *Store) void {
+            testing.io.sleep(.fromMilliseconds(100), .awake) catch {};
+            other.rollback();
+        }
+    };
+    var held = try testing.io.concurrent(H.letGo, .{&beside});
+    const who = s.authenticate(arena, "tok", 2);
+    held.await(testing.io);
+    try testing.expectEqualStrings("ana", (try who).?);
+    try testing.expectEqual(@as(usize, 1), try s.activeSince(2));
+    try testing.expectEqual(@as(?[]const u8, null), try s.authenticate(arena, "other", 3));
 }

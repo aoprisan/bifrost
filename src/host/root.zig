@@ -824,7 +824,14 @@ pub const App = struct {
         var who = req;
         who.peer = req.caller;
         if (app.caller_of) |f| who.caller = f(.{ .arena = arena, .peer = req.caller, .headers = req.headers });
-        app.authenticate(arena, &who) catch |err| log.warn("credential lookup failed: {s}", .{@errorName(err)});
+        // Not a 401: the token may be good, and a client would throw it away.
+        app.authenticate(arena, &who) catch |err| {
+            log.warn("credential lookup failed: {s}", .{@errorName(err)});
+            var p = Problem.framework(500, "internal", "Internal error");
+            p.detail = "the credential could not be checked; try again";
+            p.retryable = true;
+            return problemResponse(arena, trace, p) catch Response{ .status = 500, .body = oom_body };
+        };
         if (app.live) |l| if (std.mem.eql(u8, req.path, l.path)) return app.openLive(arena, who, l, trace) catch Response{ .status = 500, .body = oom_body };
         return app.route(arena, who, trace) catch |err| {
             var p = Problem.framework(500, "internal", "Internal error");
@@ -4538,6 +4545,26 @@ const auth_test = struct {
         .{ .name = "test.maybe", .call = echo, .auth = .optional },
     };
 };
+
+test "a credential that could not be checked is a 500 to retry, not a 401" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var store = try Store.open(":memory:");
+    defer store.close();
+    const app: App = .{ .io = testing.io, .routes = &auth_test.routes, .store = &store };
+    try store.saveCredential(arena, "tok", "ana", 1);
+    const tok: TestHeaders = .{ .pairs = &.{.{ "authorization", "Bearer tok" }} };
+    const me: Request = .{ .method = .POST, .path = "/op/test.me", .body = "{}", .headers = tok.headers() };
+    try testing.expectEqual(@as(u16, 200), app.handle(arena, me).status);
+    try store.db.exec("ALTER TABLE credentials RENAME TO gone");
+    const failed = app.handle(arena, me);
+    try testing.expectEqual(@as(u16, 500), failed.status);
+    try testing.expect(std.mem.indexOf(u8, failed.body, "\"retryable\":true") != null);
+    try store.db.exec("ALTER TABLE gone RENAME TO credentials");
+    try testing.expectEqual(@as(u16, 200), app.handle(arena, me).status);
+    try testing.expectEqual(@as(u16, 401), app.handle(arena, .{ .method = .POST, .path = "/op/test.me", .body = "{}" }).status);
+}
 
 test "calls are forgotten after the retry window; pending work and recent calls are not" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
